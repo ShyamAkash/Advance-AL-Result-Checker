@@ -37,7 +37,7 @@ function renderProgress(){
  $('rows-view').value=rowView;renderControls();
 }
 function cell(value){const td=document.createElement('td');td.textContent=value;return td;}
-function action(label,handler){const button=document.createElement('button');button.className='plain';button.textContent=label;button.addEventListener('click',handler);return button;}
+function action(label,handler,primary=false){const button=document.createElement('button');button.className=primary?'':'plain';button.textContent=label;button.addEventListener('click',handler);return button;}
 function statusLabel(value){return {complete:'Complete',partial:'Partial',incomplete:'Incomplete',pending:'Pending',error:'Error',invalid:'Invalid NIC'}[value]||value;}
 async function loadFiles(){
  const requested=listView,request=++filesRequest;
@@ -50,7 +50,7 @@ async function loadFiles(){
   const status=cell(''),label=document.createElement('span');label.className='status '+file.status;label.textContent=statusLabel(file.status);status.append(label);
   if(role==='admin'&&!file.excel_synced){const pending=document.createElement('span');pending.className='sync-pending';pending.textContent='Excel pending';status.append(pending);}row.append(status);
   const actions=cell('');actions.className='file-actions';
-  if(file.remaining)actions.append(action('Continue',()=>openFile(file.id)));
+  if(file.remaining)actions.append(action('Continue',()=>openFile(file.id),true));
   actions.append(action('Data',()=>openFile(file.id,true)),action('Download Excel ↓',()=>download('/api/files/'+file.id+'/excel',file.name)));
   if(role==='admin'&&!file.excel_synced)actions.append(action('Sync',async()=>{try{await api('/api/admin/files/'+file.id+'/sync',post({}));await loadFiles();}catch(error){notify(error.message,true);}}));
   if(role==='admin'){const remove=action('Delete',()=>deleteFile(file));remove.className='plain danger';actions.append(remove);}

@@ -1,6 +1,6 @@
 # Results
 
-A minimal FastAPI app for shared Sri Lankan A/L ICT result checking. Admins upload files; users complete unfinished files. The interface uses a black background, white text and red accents.
+A minimal FastAPI app for shared Sri Lankan A/L ICT result checking. Admins upload files; users complete unfinished files. The interface follows Quiz Helper’s dark palette: charcoal surfaces, muted grey borders, white text and orange-red rounded buttons.
 
 ## Vercel setup
 
