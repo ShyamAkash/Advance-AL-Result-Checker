@@ -1,6 +1,6 @@
 # Results
 
-A minimal FastAPI app for shared Sri Lankan A/L ICT result checking. Admins upload files; users complete unfinished files. The interface uses red, black and white.
+A minimal FastAPI app for shared Sri Lankan A/L ICT result checking. Admins upload files; users complete unfinished files. The interface uses a black background, white text and red accents.
 
 ## Vercel setup
 
