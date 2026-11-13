@@ -38,3 +38,9 @@ CREATE TABLE IF NOT EXISTS result_file_rows (
     PRIMARY KEY(file_id,ordinal),
     FOREIGN KEY(file_id,nic) REFERENCES result_items(file_id,nic) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS result_settings (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    official_page_enabled BOOLEAN NOT NULL DEFAULT FALSE
+);
+INSERT INTO result_settings(id) VALUES (1) ON CONFLICT (id) DO NOTHING;

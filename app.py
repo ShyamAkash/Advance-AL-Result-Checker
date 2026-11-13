@@ -10,14 +10,15 @@ import secrets
 import time
 import zipfile
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import psycopg
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from web.blobs import VercelBlobs, XLSX_TYPE, XLSM_TYPE
@@ -163,8 +164,22 @@ def logout(response: Response,session=Depends(authenticated),store=Depends(get_s
 
 
 @app.get('/api/files')
-def list_files(session=Depends(authenticated), store=Depends(get_store)):
-    return {'files':store.list_files(admin=session['role']=='admin')}
+def list_files(completed: bool=False, session=Depends(authenticated), store=Depends(get_store)):
+    return {'files':store.list_files(admin=session['role']=='admin', completed=completed)}
+
+
+@app.get('/api/settings')
+def get_settings(session=Depends(authenticated), store=Depends(get_store)):
+    return store.get_settings()
+
+
+class Settings(BaseModel):
+    official_page_enabled: StrictBool
+
+
+@app.put('/api/admin/settings')
+def set_settings(body: Settings, session=Depends(admin_session), store=Depends(get_store)):
+    return store.set_settings(body.official_page_enabled)
 
 
 @app.get('/api/files/{file_id}')
@@ -280,23 +295,43 @@ async def lookup(file_id: UUID,body: Verification,session=Depends(authenticated)
     return {'item':saved,'message':'Saved.' if saved['status']=='complete' else 'Partially saved.','excel_synced':synced}
 
 
+@app.get('/api/files/{file_id}/rows')
+def saved_rows(file_id: UUID, offset: int=Query(0,ge=0,le=MAX_ROWS),
+               view: Literal['saved','complete','all']='saved',
+               session=Depends(authenticated),store=Depends(get_store)):
+    rows=store.rows(file_id,offset,51,view=view)
+    return {'rows':rows[:50], 'has_more':len(rows)>50, 'offset':offset}
+
+
 @app.get('/api/admin/files/{file_id}/rows')
 def file_rows(file_id: UUID,offset:int=0,session=Depends(admin_session),store=Depends(get_store)):
     return {'rows':store.rows(file_id,max(0,offset),50)}
 
 
-@app.get('/api/admin/files/{file_id}/excel')
-def download_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
+@app.get('/api/files/{file_id}/excel')
+def download_excel(file_id: UUID,session=Depends(authenticated),store=Depends(get_store),blobs=Depends(get_blobs)):
     file=store.metadata(file_id)
-    if not try_snapshot(store,blobs,file_id):
-        raise HTTPException(503,'Excel sync pending. Retry Sync.')
+    synced=try_snapshot(store,blobs,file_id)
     try:
         content=blobs.get(file['source_url'])
     except Exception:
         raise HTTPException(503,'Workbook unavailable.') from None
+    if not synced:
+        # A failed Blob write must not block downloading saved partial results.
+        # Patch the uploaded workbook in memory, preserving the same formatting.
+        _,records=store.snapshot(file_id)
+        try:
+            content=update_workbook(content,records)
+        except Exception:
+            raise HTTPException(503,'Workbook update unavailable.') from None
     return StreamingResponse(io.BytesIO(content),media_type=workbook_type(file['name']),
         headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(file['name'],safe=''),
-                 'X-Excel-Synced':'true'})
+                 'X-Excel-Synced':str(synced).lower()})
+
+
+@app.get('/api/admin/files/{file_id}/excel')
+def admin_download_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
+    return download_excel(file_id,session,store,blobs)
 
 
 @app.get('/api/admin/files/{file_id}/original')
@@ -317,8 +352,10 @@ def sync_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_st
     return {'ok':True}
 
 
-@app.get('/api/helper-extension.zip',dependencies=[Depends(authenticated)])
-def helper():
+@app.get('/api/helper-extension.zip')
+def helper(session=Depends(authenticated),store=Depends(get_store)):
+    if not store.get_settings()['official_page_enabled']:
+        raise HTTPException(403,'Official page disabled.')
     output=io.BytesIO()
     with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as archive:
         for path in (ROOT/'extension').iterdir():

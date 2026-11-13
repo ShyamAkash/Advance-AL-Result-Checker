@@ -14,7 +14,8 @@
 <main id="app" hidden>
 <nav><span></span><button id="logout" class="plain">Sign out</button></nav>
 <section id="files-view">
-<header><h1 id="page-title">Files</h1></header>
+<header class="section-head"><h1 id="page-title">Files</h1><label id="admin-settings" class="setting" hidden><input id="official-page-enabled" type="checkbox">Official page</label></header>
+<div class="file-tabs"><button id="active-files" class="plain active" aria-pressed="true">In progress</button><button id="completed-files" class="plain" aria-pressed="false">Completed</button></div>
 <form id="upload-form" class="upload" hidden><input id="file" type="file" accept=".xlsx,.xlsm" required aria-label="Excel file"><input id="year" type="number" min="1900" max="2099" aria-label="Exam year" required><button id="upload" type="submit">Upload</button></form>
 <div class="table-wrap"><table><thead><tr><th>File</th><th>Progress</th><th>Status</th><th></th></tr></thead><tbody id="files-body"></tbody></table><p id="empty" hidden>No files.</p></div>
 </section>
@@ -22,14 +23,18 @@
 <div class="work-heading"><button id="back" class="plain">← Files</button><h1 id="file-name"></h1><span id="progress"></span></div>
 <div class="progress"><div id="progress-bar"></div></div>
 <div class="work-grid">
-<section class="check-panel"><div class="nic-line"><h2 id="nic">—</h2><span id="item-status"></span></div><div id="previous-result"></div>
-<div class="modes"><button id="mode-inline" class="plain active">CAPTCHA</button><button id="mode-helper" class="plain">Official page</button></div>
+<section id="check-panel" class="check-panel"><div class="nic-line"><h2 id="nic">—</h2><span id="item-status"></span></div><div id="previous-result"></div>
+<div id="modes" class="modes" hidden><button id="mode-inline" class="plain active">CAPTCHA</button><button id="mode-helper" class="plain" hidden>Official page</button></div>
 <div id="inline-panel"><div id="captcha"></div><button id="fetch-inline" disabled>Fetch</button></div>
 <div id="helper-panel" hidden><div class="actions"><button id="prepare" disabled>Open official page ↗</button><button id="fetch-helper" disabled>Fetch</button><button id="helper-guide" class="plain">Helper</button></div></div>
 <p id="work-message" role="status"></p>
 <div class="actions bottom-actions"><button id="next" class="outline">Next NIC →</button><button id="skip" class="plain" disabled>Skip</button></div>
 </section>
-<section id="admin-results" hidden><div class="section-head"><h2>Results</h2><button id="download-results" class="plain">Excel ↓</button></div><div class="table-wrap"><table><thead><tr><th>NIC</th><th>Student Name</th><th>District Rank</th><th>Island Rank</th><th>Z-Score</th><th>Subject Stream</th><th>ICT Grade</th><th>Status</th></tr></thead><tbody id="rows-body"></tbody></table></div><div class="pagination"><button id="previous-page" class="plain">←</button><button id="next-page" class="plain">→</button></div></section>
+<section id="file-results"><div class="section-head"><h2 id="data-title">Current data</h2><button id="download-results" class="plain">Download Excel ↓</button></div>
+<p id="data-progress" class="data-progress" aria-live="polite"></p>
+<div class="results-tools"><label for="rows-view">Show</label><select id="rows-view"><option value="saved">Filled</option><option value="complete">Completed</option><option value="all">All NICs</option></select></div>
+<div class="table-wrap"><table><thead><tr><th>NIC</th><th>Student Name</th><th>District Rank</th><th>Island Rank</th><th>Z-Score</th><th>Subject Stream</th><th>ICT Grade</th><th>Status</th></tr></thead><tbody id="rows-body"></tbody></table><p id="rows-empty" hidden>No data.</p></div>
+<div class="pagination"><span id="rows-page"></span><button id="previous-page" class="plain" aria-label="Previous page">←</button><button id="next-page" class="plain" aria-label="Next page">→</button></div></section>
 </div>
 </section>
 </main>

@@ -39,7 +39,9 @@ class PostgresQueueTests(unittest.TestCase):
         with psycopg.connect(cls.base) as conn:conn.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(cls.schema)))
 
     def setUp(self):
-        with self.store.transaction() as conn:conn.execute('TRUNCATE result_files CASCADE')
+        with self.store.transaction() as conn:
+            conn.execute('TRUNCATE result_files CASCADE')
+            conn.execute('UPDATE result_settings SET official_page_enabled=FALSE')
 
     def file(self,nics=None,records=None):
         file_id=uuid4()
@@ -134,6 +136,31 @@ class PostgresQueueTests(unittest.TestCase):
         first=self.file(['200012345678']);second=self.file(['912345678V'])
         self.store.claim(first,'a');self.store.claim(second,'a')
         self.assertIsNotNone(self.store.claim(first,'b'))
+
+    def test_completed_files_available_separately_without_joining_active_queue(self):
+        active=self.file(['200012345678']);done=self.file(records=[complete('912345678V')])
+        self.assertEqual([f['id'] for f in self.store.list_files(completed=True)],[str(done)])
+        self.assertEqual([f['id'] for f in self.store.list_files()],[str(active)])
+        self.assertIsNone(self.store.claim(done,'reader'))
+
+    def test_row_filters_return_saved_values_and_completed_records_only(self):
+        file=self.file(records=[record('200012345678'),record('912345678V',**{'Student Name':'Partial'}),complete('200112345678')])
+        self.assertEqual([r['nic'] for r in self.store.rows(file,view='saved')],['912345678V','200112345678'])
+        self.assertEqual([r['nic'] for r in self.store.rows(file,view='complete')],['200112345678'])
+        self.assertEqual(len(self.store.rows(file,view='all')),3)
+        self.assertEqual(self.store.rows(file,offset=1,limit=1,view='saved')[0]['nic'],'200112345678')
+        # A service error after a partial save must not hide the saved fields.
+        item=self.store.claim(file,'worker');self.store.finish(file,item['id'],'worker',item['lease_token'],error='offline')
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE result_items SET status='error' WHERE nic='912345678V'")
+        self.assertEqual(len(self.store.rows(file,view='saved')),2)
+
+    def test_official_page_defaults_off_and_setting_survives_reinitialization(self):
+        self.assertFalse(self.store.get_settings()['official_page_enabled'])
+        self.store.set_settings(True)
+        fresh=PostgresStore(self.store.dsn)
+        self.assertTrue(fresh.get_settings()['official_page_enabled'])
+        fresh.set_settings(False);self.assertFalse(self.store.get_settings()['official_page_enabled'])
 
     def blob(self, nics):
         book=Workbook();book.active.append(['Class list'])

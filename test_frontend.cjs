@@ -6,8 +6,8 @@ const source=fs.readFileSync(__dirname+'/web/static/app.js','utf8');
 function extract(start,end){return source.slice(source.indexOf(start),source.indexOf(end));}
 function context(){
  const elements=new Map();const c=vm.createContext({Date,JSON,encodeURIComponent,setTimeout,clearTimeout});
- c.$=id=>{if(!elements.has(id))elements.set(id,{disabled:false,textContent:'',style:{}});return elements.get(id);};
- c.current={id:'item',nic:'200012345678',lease_token:'lease',status:'pending',values:{}};c.workerId='worker';c.fileId='file';c.fileInfo={remaining:1,done:0,total:1};c.busy=false;c.healthy=true;c.token='human-token';c.polling=false;c.renewing=false;c.nextRenewAt=0;c.role='user';c.document={hidden:false};c.renderControls=()=>{};c.renderProgress=()=>{};c.loadRows=async()=>{};c.resetCaptcha=()=>{c.token='';};c.ensureCaptcha=()=>{};c.workMessage=message=>{c.message=message;};c.notify=()=>{};c.claim=async()=>{};c.post=body=>({body:JSON.stringify(body)});
+ c.$=id=>{if(!elements.has(id))elements.set(id,{disabled:false,textContent:'',style:{},hidden:false,children:[],classList:{toggle(){}},replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);},addEventListener(){},setAttribute(){},close(){this.open=false;}});return elements.get(id);};
+ c.filesKey='';c.rowsKey='';c.config={columns:['NIC','Student Name','District Rank','Island Rank','Z-Score','Subject Stream','ICT Grade'],official_page_enabled:false};c.dataOnly=false;c.offset=0;c.rowView='saved';c.rowsRequest=0;c.filesRequest=0;c.listView='active';c.settingsVersion=0;c.settingsSaving=false;c.mode='inline';c.officialEnabled=()=>c.config.official_page_enabled===true;c.loadSettings=async()=>{};c.current={id:'item',nic:'200012345678',lease_token:'lease',status:'pending',values:{}};c.workerId='worker';c.fileId='file';c.fileInfo={remaining:1,done:0,total:1};c.busy=false;c.healthy=true;c.token='human-token';c.polling=false;c.renewing=false;c.nextRenewAt=0;c.role='user';c.document={hidden:false,createElement:()=>({children:[],append(...items){this.children.push(...items);},addEventListener(type,fn){this[type]=fn;}})};c.renderControls=()=>{};c.renderProgress=()=>{};c.loadRows=async()=>{};c.resetCaptcha=()=>{c.token='';};c.ensureCaptcha=()=>{};c.workMessage=message=>{c.message=message;};c.notify=()=>{};c.claim=async()=>{};c.post=body=>({body:JSON.stringify(body)});
  vm.runInContext(extract('function assignment()','function showLogin()'),c);return c;
 }
 test('fetch controls reject stale or disconnected assignments',()=>{
@@ -44,4 +44,53 @@ test('heartbeat throttles requests between lease renewals',async()=>{
 test('late file refresh cannot overwrite another open file',async()=>{
  const c=context();c.api=async()=>{c.fileId='new-file';return {json:async()=>({name:'old-file'})};};
  vm.runInContext(extract('async function refresh()','async function release()'),c);await c.refresh();assert.notEqual(c.fileInfo.name,'old-file');assert.equal(c.polling,false);
+});
+
+test('users see a download action for partially filled files',async()=>{
+ const c=context();c.fileId=null;c.api=async()=>({json:async()=>({files:[{id:'partial',name:'Class.xlsx',remaining:1,done:1,total:2,status:'partial'}]})});
+ let downloaded;c.download=(url,name)=>{downloaded={url,name};};
+ vm.runInContext(extract('function cell(','async function loadRows()'),c);await c.loadFiles();
+ const actions=c.$('files-body').children[0].children[3].children;
+ assert.deepEqual(actions.map(a=>a.textContent),['Continue','Data','Download Excel ↓']);actions[2].click();
+ assert.equal(downloaded.url,'/api/files/partial/excel');assert.equal(downloaded.name,'Class.xlsx');
+});
+test('saved rows load for users and expose real pagination',async()=>{
+ const c=context();let path;c.api=async url=>{path=url;return {json:async()=>({rows:[{values:{NIC:'200012345678','Student Name':'Saved'},status:'partial'}],has_more:true})};};
+ vm.runInContext(extract('function cell(','async function loadFiles()'),c);
+ vm.runInContext(extract('async function loadRows()','async function refresh()'),c);await c.loadRows();
+ assert.equal(path,'/api/files/file/rows?offset=0&view=saved');assert.equal(c.$('rows-body').children.length,1);assert.equal(c.$('next-page').disabled,false);
+});
+test('late rows from a previous filter cannot replace the current view',async()=>{
+ const c=context();c.api=async()=>{c.rowView='complete';return {json:async()=>({rows:[{}],has_more:false})};};
+ vm.runInContext(extract('async function loadRows()','async function refresh()'),c);await c.loadRows();assert.equal(c.$('rows-body').children.length,0);
+});
+test('CAPTCHA footer shows the live counts for the whole file',()=>{
+ const c=context();c.fileInfo={name:'Class.xlsx',done:3,total:6,complete:2,partial:1,invalid:1,remaining:3};
+ vm.runInContext(extract('function renderProgress()','function cell('),c);c.renderProgress();
+ assert.equal(c.$('data-progress').textContent,'Completed 2 · Partial 1 · Invalid 1 · Remaining 3');assert.equal(c.$('data-title').textContent,'Current data');assert.equal(c.$('check-panel').hidden,false);
+});
+test('completed data can be opened without claiming a NIC',async()=>{
+ const c=context();c.busy=false;c.release=async()=>{};c.history={replaceState(){}};c.api=async()=>({json:async()=>({name:'Class.xlsx',remaining:0})});let claims=0;c.claim=async()=>{claims++;};
+ vm.runInContext(extract('async function openFile(','async function claim()'),c);await c.openFile('done',true);assert.equal(claims,0);assert.equal(c.dataOnly,true);assert.equal(c.rowView,'complete');
+});
+test('turning the official-page option off closes its UI for everyone',()=>{
+ const c=context();c.config.official_page_enabled=true;c.mode='helper';c.$('helper-dialog').open=true;c.switchMode=value=>{c.mode=value;};
+ vm.runInContext(extract('function applySettings(','async function loadSettings()'),c);c.applySettings({official_page_enabled:false});
+ assert.equal(c.mode,'inline');assert.equal(c.$('modes').hidden,true);assert.equal(c.$('mode-helper').hidden,true);assert.equal(c.$('helper-panel').hidden,true);assert.equal(c.$('helper-dialog').open,false);
+});
+test('official-page mode cannot be opened while disabled',()=>{
+ const c=context();vm.runInContext(extract('function switchMode(','function bridge('),c);c.switchMode('helper');assert.equal(c.mode,'inline');
+});
+test('only admins can save the official-page setting',async()=>{
+ const c=context();let requests=0;c.api=async()=>{requests++;};
+ vm.runInContext(extract('async function saveSettings()','function renderControls()'),c);await c.saveSettings();assert.equal(requests,0);
+});
+
+test('unchanged live polling keeps file action buttons in place',async()=>{
+ const c=context();c.fileId=null;c.api=async()=>({json:async()=>({files:[{id:'partial',name:'Class.xlsx',remaining:1,done:1,total:2,status:'partial'}]})});
+ vm.runInContext(extract('function cell(','async function loadRows()'),c);await c.loadFiles();const row=c.$('files-body').children[0];await c.loadFiles();assert.equal(c.$('files-body').children[0],row);
+});
+test('a stale settings poll cannot undo an admin toggle',async()=>{
+ const c=context();c.api=async()=>{c.settingsVersion++;c.config.official_page_enabled=true;return {json:async()=>({official_page_enabled:false})};};let applied=false;c.applySettings=()=>{applied=true;};
+ vm.runInContext(extract('async function loadSettings()','async function saveSettings()'),c);await c.loadSettings();assert.equal(applied,false);assert.equal(c.config.official_page_enabled,true);
 });

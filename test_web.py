@@ -156,6 +156,7 @@ class AuthAndApiTests(unittest.TestCase):
         self.store.finish.return_value={**self.item,'values':core.normalize_result(RESULT,NIC,'2025')['values'],'status':'complete'}
         self.store.create_file.return_value=self.info
         self.store.rows.return_value=[]
+        self.store.get_settings.return_value={'official_page_enabled':False}
         self.store.snapshot.return_value=({'revision':0,'excel_revision':0,'exam_year':'2025'},[])
         server.app.dependency_overrides[server.get_store]=lambda:self.store
         server.app.dependency_overrides[server.get_blobs]=lambda:self.blobs
@@ -202,8 +203,8 @@ class AuthAndApiTests(unittest.TestCase):
         self.assertEqual(self.client.post('/api/lookup',json={}).status_code,404)
 
     def test_user_list_excludes_completed_by_store_role(self):
-        self.signin();self.client.get('/api/files');self.store.list_files.assert_called_with(admin=False)
-        self.signin(True);self.client.get('/api/files');self.store.list_files.assert_called_with(admin=True)
+        self.signin();self.client.get('/api/files');self.store.list_files.assert_called_with(admin=False,completed=False)
+        self.signin(True);self.client.get('/api/files');self.store.list_files.assert_called_with(admin=True,completed=False)
 
     def test_admin_upload_saved_to_blob_and_database(self):
         self.signin(True);data=workbook([['NIC'],[NIC]])
@@ -235,11 +236,77 @@ class AuthAndApiTests(unittest.TestCase):
         self.assertIn('macroEnabled',response.headers['content-type'])
         self.blobs.get.assert_called_once_with('https://test/private')
 
-    def test_excel_download_does_not_generate_a_format_losing_fallback(self):
-        self.signin(True)
+    def test_partial_download_survives_blob_sync_failure_and_retains_format(self):
+        self.signin()
+        book=Workbook();book.active.append(['Class list']);book.active.append([NIC])
+        book.active.column_dimensions['B'].width=43;book.create_sheet('Notes')['A1']='Keep me'
+        template=io.BytesIO();book.save(template);book.close()
+        self.blobs.get.return_value=template.getvalue()
+        self.store.metadata.return_value={'name':'Class.xlsx','source_url':'https://test/private','source_path':'private'}
+        self.store.snapshot.return_value=({},[{'NIC':NIC,'Student Name':'Saved Student','ICT Grade':'A'}])
         with patch.object(server,'try_snapshot',return_value=False):
-            response=self.client.get(f'/api/admin/files/{self.file_id}/excel')
-        self.assertEqual(response.status_code,503);self.blobs.get.assert_not_called()
+            response=self.client.get(f'/api/files/{self.file_id}/excel')
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.headers['x-excel-synced'],'false')
+        result=load_workbook(io.BytesIO(response.content));self.addCleanup(result.close)
+        self.assertEqual(result.active['B2'].value,'Saved Student');self.assertEqual(result.active['G2'].value,'A')
+        self.assertIsNone(result.active['C2'].value);self.assertEqual(result.active.column_dimensions['B'].width,43)
+        self.assertEqual(result['Notes']['A1'].value,'Keep me')
+
+    def test_user_can_download_partial_excel_without_admin_access(self):
+        self.signin();data=workbook([['NIC'],[NIC,'Saved Student']])
+        self.store.metadata.return_value={'name':'partial.xlsx','source_url':'https://test/private','source_path':'private'}
+        self.blobs.get.return_value=data
+        response=self.client.get(f'/api/files/{self.file_id}/excel')
+        self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.content,data)
+        self.assertIn('partial.xlsx',response.headers['content-disposition'])
+
+    def test_download_still_reports_a_missing_blob(self):
+        self.signin();self.store.metadata.return_value={'name':'partial.xlsx','source_url':'https://test/private'}
+        self.blobs.get.side_effect=RuntimeError('offline')
+        self.assertEqual(self.client.get(f'/api/files/{self.file_id}/excel').status_code,503)
+
+    def test_users_can_browse_completed_files(self):
+        self.signin();response=self.client.get('/api/files?completed=true')
+        self.assertEqual(response.status_code,200);self.store.list_files.assert_called_with(admin=False,completed=True)
+
+    def test_users_can_read_saved_and_completed_rows_with_exact_pagination(self):
+        self.signin();self.store.rows.return_value=[self.item]*51
+        response=self.client.get(f'/api/files/{self.file_id}/rows?view=complete')
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(len(response.json()['rows']),50);self.assertTrue(response.json()['has_more'])
+        self.store.rows.assert_called_with(self.file_id,0,51,view='complete')
+        self.store.rows.return_value=[self.item]
+        response=self.client.get(f'/api/files/{self.file_id}/rows?offset=50&view=saved')
+        self.assertEqual(len(response.json()['rows']),1);self.assertFalse(response.json()['has_more'])
+        self.store.rows.assert_called_with(self.file_id,50,51,view='saved')
+
+    def test_rows_reject_invalid_filters_and_offsets(self):
+        self.signin()
+        for query in ['view=other','offset=-1','offset=10001']:
+            self.assertEqual(self.client.get(f'/api/files/{self.file_id}/rows?'+query).status_code,422)
+        self.store.rows.assert_not_called()
+
+    def test_new_shared_views_require_signin(self):
+        for path in ['/api/settings',f'/api/files/{self.file_id}/rows',f'/api/files/{self.file_id}/excel']:
+            self.assertEqual(self.client.get(path).status_code,401)
+
+    def test_only_admin_can_enable_official_page(self):
+        self.signin();self.assertFalse(self.client.get('/api/settings').json()['official_page_enabled'])
+        response=self.client.put('/api/admin/settings',json={'official_page_enabled':True})
+        self.assertEqual(response.status_code,403);self.store.set_settings.assert_not_called()
+        self.signin(True);self.store.set_settings.return_value={'official_page_enabled':True}
+        response=self.client.put('/api/admin/settings',json={'official_page_enabled':True})
+        self.assertEqual(response.status_code,200,response.text);self.assertTrue(response.json()['official_page_enabled'])
+        self.store.set_settings.assert_called_once_with(True)
+        self.assertEqual(self.client.put('/api/admin/settings',json={'official_page_enabled':'false'}).status_code,422)
+
+    def test_helper_download_follows_the_admin_setting(self):
+        self.signin();self.assertEqual(self.client.get('/api/helper-extension.zip').status_code,403)
+        self.store.get_settings.return_value={'official_page_enabled':True}
+        response=self.client.get('/api/helper-extension.zip');self.assertEqual(response.status_code,200)
+        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+            self.assertIn('ict-results-helper/manifest.json',archive.namelist())
 
     def test_missing_workbook_download_returns_not_found(self):
         self.signin(True);self.store.metadata.side_effect=MissingFile()

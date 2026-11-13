@@ -22,8 +22,8 @@ The required Neon and Blob credentials were not available in the implementation 
 
 ## Roles
 
-- **User password:** opens `/`. Users see only incomplete/partial files and can request a NIC, manually verify CAPTCHA and save the result. They cannot upload files, download workbooks, export files or access admin result tables.
-- **Admin password:** opens `/admin`. Admins can upload Excel files, view all files and results, download updated workbooks, and retry an Excel sync. Admin actions are enforced by the API, not only by hidden buttons.
+- **User password:** opens `/`. Users can continue incomplete/partial files, manually verify CAPTCHA, view saved and completed results, and download Excel files at any stage. They cannot upload files or change admin settings.
+- **Admin password:** opens `/admin`. Admins can upload Excel files, view all files and results, download updated workbooks, retry an Excel sync, and enable or disable the official-page section for everyone. Admin actions are enforced by the API, not only by hidden buttons.
 - The passwords must differ. Every login has its own signed session; every open tab also has its own worker ID. Older browser-only workspaces are no longer the source of shared progress.
 
 ## Input and migration
@@ -46,7 +46,9 @@ For a NIC-only workbook, the result fields start blank. The subject is always `I
 - Skipping releases the assignment and defers it for thirty seconds. Partial results and service errors are deferred for two minutes before retrying. If all remaining NICs are leased or deferred, the page shows `No available NICs.`
 - A partial response merges nonempty fields with previously saved fields; it does not erase values already collected. All six requested result fields must be present for a complete record.
 - Invalid NICs are terminal and remain labelled `Invalid NIC`. File progress counts completed and invalid records as processed. Admins can inspect the invalid rows and upload corrected source data if needed.
-- Fully processed files disappear from the user file list but remain visible to admins.
+- **In progress** lists files that still need work. **Completed** lists fully processed files for both roles. Each file has **Data** and **Download Excel** actions; partial files also have **Continue**.
+- **Data** opens a results view without claiming a NIC. Use **Filled**, **Completed** or **All NICs** to filter the table, with pagination for larger files.
+- The CAPTCHA page shows **Current data** below the controls: live completed/partial/invalid/remaining counts plus the file's saved rows. It refreshes every two seconds and immediately after a save. Downloads remain available before the file is complete.
 
 ## Database and Excel storage
 
@@ -56,13 +58,15 @@ Only result values in B:G of the first worksheet are replaced. NIC cells, existi
 
 A PostgreSQL per-file row lock serializes Blob updates and their revision bookkeeping so concurrent saves cannot overwrite newer results. The lock covers only saving, never manual CAPTCHA completion. Private Blob reads use Vercel's documented `cache=0` option to read the latest overwrite rather than a stale CDN copy.
 
-A Blob failure does not roll back a saved database result. Admins see `Excel pending` and can select **Sync**. Excel downloads sync the stored workbook and retain its uploaded filename and formatting; if sync fails, the download reports the error so a retry can recover. All completed data stays in Neon.
+A Blob failure does not roll back a saved database result. Admins see `Excel pending` and can select **Sync**. Excel downloads first attempt to sync the stored workbook and retain its uploaded filename and formatting. If the Blob write fails but the workbook can still be read, the download patches that workbook with the latest consistent database results in memory and returns it with `X-Excel-Synced: false`. The stored Blob remains pending for a later retry. If the workbook cannot be read, the app reports that error. All completed data stays in Neon.
 
 ## Manual CAPTCHA
 
 The app makes one normal HTTP request to the official results API for each human-completed CAPTCHA. It does not automate CAPTCHA solving. The official HTTP flow was verified with a manually completed challenge during earlier implementation.
 
-Use **CAPTCHA** to verify inside the app. If verification is unavailable on the deployed domain, use **Official page** and the included Chrome helper:
+Use **CAPTCHA** to verify inside the app. **Official page** and the Chrome-helper section are hidden by default. An admin can enable **Official page** with the checkbox at the top of `/admin`. This setting is saved in PostgreSQL, applies to all users, and updates on the next refresh; disabling it switches open helper panels back to CAPTCHA. The helper download is also disabled while the setting is off.
+
+When the option is enabled, the official-page flow is:
 
 1. Download the helper from **Helper**, extract it, and load the folder with **Load unpacked** at `chrome://extensions` in Developer mode.
 2. Pair the exact workspace origin in the helper popup. Reload the workspace.
@@ -97,7 +101,7 @@ For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a PostgreSQL te
 py -m unittest -v test_store
 ```
 
-The integration suite creates and removes an isolated schema. It tests simultaneous claims, duplicate NICs, repeated requests, lease expiry, stale writers, heartbeats, partial merges, terminal invalid records, shared completion status, and serialized overwrites of the uploaded workbook, preservation of formatting and other Excel ZIP parts, and recovery after Blob failure. It never uses the app's `DATABASE_URL` as a test fallback.
+The integration suite creates and removes an isolated schema. It tests simultaneous claims, duplicate NICs, repeated requests, lease expiry, stale writers, heartbeats, partial merges, terminal invalid records, shared completion status, and serialized overwrites of the uploaded workbook, preservation of formatting and other Excel ZIP parts, recovery after Blob failure, saved/completed row filters, completed-file browsing, and persistence of the admin setting. It never uses the app's `DATABASE_URL` as a test fallback.
 
 The old desktop app remains available separately:
 

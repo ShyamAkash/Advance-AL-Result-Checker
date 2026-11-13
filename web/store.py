@@ -131,10 +131,12 @@ class PostgresStore:
                                 [(file_id, i, record['NIC']) for i, record in enumerate(records)])
         return self.get_file(file_id)
 
-    def list_files(self, admin=False):
+    def list_files(self, admin=False, completed=False):
         with self.transaction() as conn:
             query = FILE_SUMMARY + ' GROUP BY f.id '
-            if not admin:
+            if completed:
+                query += " HAVING count(*) FILTER (WHERE i.status IN ('pending','partial','error'))=0 "
+            elif not admin:
                 query += " HAVING count(*) FILTER (WHERE i.status IN ('pending','partial','error'))>0 "
             rows = conn.execute(query + ' ORDER BY f.created_at DESC').fetchall()
         return [public_file(row) for row in rows]
@@ -146,12 +148,29 @@ class PostgresStore:
             raise MissingFile
         return public_file(row)
 
-    def rows(self, file_id, offset=0, limit=50):
+    def rows(self, file_id, offset=0, limit=50, view='all'):
         self.get_file(file_id)
         with self.transaction() as conn:
-            rows = conn.execute('''SELECT id,nic,data,status,note FROM result_items
-                WHERE file_id=%s ORDER BY position LIMIT %s OFFSET %s''', (file_id, limit, offset)).fetchall()
+            filters = {
+                'all': '',
+                'complete': " AND status='complete'",
+                'saved': " AND EXISTS (SELECT 1 FROM jsonb_each_text(data - 'NIC') AS field WHERE field.value<>'')",
+            }
+            condition = filters[view]
+            rows = conn.execute('SELECT id,nic,data,status,note FROM result_items WHERE file_id=%s' +
+                                condition + ' ORDER BY position LIMIT %s OFFSET %s', (file_id, limit, offset)).fetchall()
         return [public_item(row) for row in rows]
+
+    def get_settings(self):
+        with self.transaction() as conn:
+            row = conn.execute('SELECT official_page_enabled FROM result_settings WHERE id=1').fetchone()
+        return dict(row)
+
+    def set_settings(self, official_page_enabled):
+        with self.transaction() as conn:
+            row = conn.execute('UPDATE result_settings SET official_page_enabled=%s WHERE id=1 RETURNING official_page_enabled',
+                               (official_page_enabled,)).fetchone()
+        return dict(row)
 
     def claim(self, file_id, owner):
         with self.transaction() as conn:
