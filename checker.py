@@ -3,6 +3,7 @@ from __future__ import annotations
 import queue
 import re
 import threading
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -20,7 +21,9 @@ except ImportError as exc:
     ) from exc
 
 from selenium import webdriver
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import (
+    InvalidSessionIdException, NoSuchWindowException, TimeoutException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.select import Select
@@ -97,40 +100,45 @@ def normalize_lines(text: str) -> list[str]:
     return [normalize_spaces(line) for line in text.splitlines() if normalize_spaces(line)]
 
 
+RESULT_LABELS = (
+    "Examination", "Year", "Student Name", "Candidate Name", "Name",
+    "Index Number", "NIC Number", "District Rank", "Island Rank",
+    "Z-Score", "Z Score", "Subject Stream", "Stream", "School Name",
+    "School", "District", "Medium",
+)
+
+
+def label_match(line: str, label: str):
+    return re.match(rf"^{re.escape(label)}(?:$|\s*[:\-]\s*|\s+)", line, re.IGNORECASE)
+
+
 def find_labeled_value(lines: list[str], *labels: str) -> str | None:
     for label in labels:
-        label_upper = label.upper()
         for index, line in enumerate(lines):
-            line_upper = line.upper()
-            if line_upper.startswith(label_upper):
-                suffix = line[len(label):].strip(" :-\t")
-                if label_upper == "DISTRICT" and suffix.upper().startswith("RANK"):
-                    continue
-                if suffix:
-                    return suffix
-                if index + 1 < len(lines):
-                    return lines[index + 1]
-
-            match = re.search(
-                rf"^{re.escape(label)}(?:\s*[:\-]\s*|\s+)(.+)$",
-                line,
-                re.IGNORECASE,
-            )
-            if match:
-                value = normalize_spaces(match.group(1))
-                if label_upper == "DISTRICT" and value.upper().startswith("RANK"):
-                    continue
-                if value:
-                    return value
+            match = label_match(line, label)
+            if not match:
+                continue
+            suffix = line[match.end():].strip(" :-\t")
+            if label.upper() == "DISTRICT" and suffix.upper().startswith("RANK"):
+                continue
+            if suffix:
+                return suffix
+            if index + 1 < len(lines):
+                next_line = lines[index + 1]
+                # A missing value must not consume the following field's label.
+                if not any(label_match(next_line, known) for known in RESULT_LABELS):
+                    return next_line
     return None
 
 
-GRADE_TOKEN_PATTERN = re.compile(r"^(?:[A-Z]{1,3}[+-]?|\d{1,4})$")
+# A/L grades are letters. Numeric subject codes must never become ICT grades.
+GRADE_TOKEN_PATTERN = re.compile(r"^(?:[ABCFS]|AB|ABS|ABSENT|WH|WITHHELD)$")
 NON_SUBJECT_KEYS = {
     normalize_subject_key("Examination"),
     normalize_subject_key("Year"),
     normalize_subject_key("Name"),
     normalize_subject_key("Candidate Name"),
+    normalize_subject_key("Student Name"),
     normalize_subject_key("Index Number"),
     normalize_subject_key("NIC Number"),
     normalize_subject_key("District Rank"),
@@ -147,19 +155,20 @@ NON_SUBJECT_KEYS = {
 
 
 def extract_grade(candidate: str) -> str | None:
-    tokens = normalize_spaces(candidate).strip(" :-").split()
+    tokens = normalize_spaces(candidate).strip(" :-").upper().split()
     if not tokens:
         return None
 
-    if GRADE_TOKEN_PATTERN.fullmatch(tokens[0]):
-        return tokens[0]
     if GRADE_TOKEN_PATTERN.fullmatch(tokens[-1]):
         return tokens[-1]
+    if GRADE_TOKEN_PATTERN.fullmatch(tokens[0]):
+        return tokens[0]
     return None
 
 
 def strip_embedded_grade(candidate: str) -> str:
-    tokens = normalize_spaces(candidate).strip(" :-").split()
+    cleaned = re.sub(r"^\d{1,3}(?:\s*[-.:)]\s*|\s+)", "", normalize_spaces(candidate))
+    tokens = cleaned.strip(" :-").upper().split()
     if not tokens:
         return ""
 
@@ -222,27 +231,6 @@ def extract_subject_results(lines: list[str]) -> dict[str, str]:
 
         index += 1
 
-    if subject_results:
-        return subject_results
-
-    subject_candidates: list[str] = []
-    grade_candidates: list[str] = []
-
-    for line in search_lines:
-        if is_probable_subject_line(line):
-            subject_candidates.append(strip_embedded_grade(line))
-            continue
-
-        grade = extract_grade(line)
-        if grade:
-            grade_candidates.append(grade)
-
-    if subject_candidates and grade_candidates:
-        for subject_text, grade in zip(subject_candidates, grade_candidates):
-            subject_key = normalize_subject_key(subject_text)
-            if subject_key:
-                subject_results[subject_key] = grade
-
     return subject_results
 
 
@@ -250,14 +238,7 @@ def find_subject_grade(lines: list[str], subject_name: str) -> str | None:
     subject_key = normalize_subject_key(subject_name)
     subject_results = extract_subject_results(lines)
 
-    if subject_key in subject_results:
-        return subject_results[subject_key]
-
-    for found_subject_key, grade in subject_results.items():
-        if subject_key in found_subject_key or found_subject_key in subject_key:
-            return grade
-
-    return None
+    return subject_results.get(subject_key)
 
 
 def parse_results(text: str) -> dict[str, str | None]:
@@ -274,6 +255,8 @@ def parse_results(text: str) -> dict[str, str | None]:
 
 def load_input_sheet(input_path: Path) -> pd.DataFrame:
     # Read without assuming a header, so A1 can contain the first NIC.
+    if input_path.suffix.lower() not in {".xlsx", ".xlsm"}:
+        raise ValueError("Select an .xlsx or .xlsm workbook. Convert old .xls files to .xlsx first.")
     raw = pd.read_excel(input_path, header=None, usecols=[0], dtype=object)
     if raw.empty:
         raise ValueError("The first Excel column must contain NIC numbers.")
@@ -302,14 +285,36 @@ def apply_parsed_data(
 
 
 def save_results(df: pd.DataFrame, output_path: Path) -> None:
-    # Completed and partial files always use the same seven-column schema.
-    df.to_excel(output_path, columns=OUTPUT_COLUMNS, index=False)
+    # Replace only after a complete workbook is written; a failed save leaves
+    # the previous checkpoint intact. Close the temporary file first on Windows.
+    with tempfile.NamedTemporaryFile(
+        dir=output_path.parent, prefix=f".{output_path.stem}_", suffix=".xlsx", delete=False,
+    ) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        with pd.ExcelWriter(temporary_path, engine="openpyxl") as writer:
+            writer.book.create_sheet("Results")
+            df.to_excel(writer, sheet_name="Results", columns=OUTPUT_COLUMNS, index=False)
+            sheet = writer.sheets["Results"]
+            sheet.freeze_panes = "A2"
+            sheet.auto_filter.ref = sheet.dimensions
+            for column, width in zip("ABCDEFG", (18, 40, 16, 16, 14, 28, 14)):
+                sheet.column_dimensions[column].width = width
+        temporary_path.replace(output_path)
+    except PermissionError as exc:
+        raise PermissionError(
+            f"Cannot save {output_path.name}. Close it in Excel and check folder write access."
+        ) from exc
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def create_driver() -> webdriver.Chrome:
     options = webdriver.ChromeOptions()
     options.add_experimental_option("excludeSwitches", ["enable-logging"])
-    return webdriver.Chrome(options=options)
+    driver = webdriver.Chrome(options=options)
+    driver.set_page_load_timeout(30)
+    return driver
 
 
 def open_search_form(driver: webdriver.Chrome, exam_year: str) -> None:
@@ -357,7 +362,7 @@ def wait_for_results_or_skip(
     skip_event: threading.Event,
 ) -> str:
     deadline = time.perf_counter() + timeout_seconds
-    wait = WebDriverWait(driver, 1)
+    wait = WebDriverWait(driver, 1, poll_frequency=0.2)
 
     while time.perf_counter() < deadline:
         if stop_event.is_set():
@@ -369,11 +374,12 @@ def wait_for_results_or_skip(
 
         try:
             result_card = wait.until(
-                EC.presence_of_element_located(
+                EC.visibility_of_element_located(
                     (By.CSS_SELECTOR, ".card.border-info.watermark")
                 )
             )
-            return result_card.text
+            if result_card.text.strip():
+                return result_card.text
         except TimeoutException:
             continue
 
@@ -394,176 +400,115 @@ def scraping_worker(
 ) -> None:
     start_time = time.perf_counter()
     driver: webdriver.Chrome | None = None
+    output_path: Path | None = None
+    saved = False
+    total_rows = processed = succeeded = skipped = failed = 0
+    terminal_type = "complete"
+    terminal_payload: dict[str, object] = {"stopped": False}
 
     try:
         df = load_input_sheet(config.input_path)
         total_rows = len(df.index)
-
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        output_path = config.input_path.with_name(f"results_{timestamp}.xlsx")
+        save_results(df, output_path)
+        saved = True
         send_message(
-            worker_queue,
-            "status",
-            text=f"Loaded {total_rows} rows from {config.input_path.name}.",
+            worker_queue, "status",
+            text=f"Loaded {total_rows} NICs. Autosaving results to: {output_path}",
         )
-
-        # Performance optimization:
-        # - Validation happens before Selenium navigation, so bad NICs are rejected
-        #   immediately without opening the site.
-        # - One browser instance is reused for the entire batch instead of starting
-        #   Chrome for every row, which cuts the slowest setup cost dramatically.
-        driver = create_driver()
-        processed = 0
-        succeeded = 0
-        skipped = 0
-        failed = 0
 
         for row_index, row in df.iterrows():
             if stop_event.is_set():
-                raise StopRequested("Stop requested before processing the next row.")
+                raise StopRequested("Stopped. All previously processed NICs have been saved.")
 
             nic = normalize_nic(row.get("NIC"))
-            row_started = time.perf_counter()
             skip_event.clear()
-            send_message(worker_queue, "current", nic=nic or "<blank>")
+            send_message(worker_queue, "current", nic=nic)
 
             if not is_valid_nic(nic):
                 skipped += 1
-                processed += 1
-                send_message(
-                    worker_queue,
-                    "log",
-                    text=f"Skipped invalid NIC: {nic or '<blank>'}",
-                )
-                elapsed = time.perf_counter() - start_time
-                send_message(
-                    worker_queue,
-                    "progress",
-                    processed=processed,
-                    total=total_rows,
-                    succeeded=succeeded,
-                    skipped=skipped,
-                    failed=failed,
-                    elapsed=elapsed,
-                )
-                continue
-
-            try:
-                open_search_form(driver, config.exam_year)
-                nic_input = WebDriverWait(driver, 20).until(
-                    EC.presence_of_element_located(
-                        (By.CSS_SELECTOR, ".form-control.text-center")
+                send_message(worker_queue, "log", text=f"Skipped invalid NIC: {nic}")
+            else:
+                try:
+                    # Delay browser startup until there is a valid NIC to process.
+                    if driver is None:
+                        driver = create_driver()
+                    open_search_form(driver, config.exam_year)
+                    if stop_event.is_set():
+                        raise StopRequested("Stopped. All previously processed NICs have been saved.")
+                    if skip_event.is_set():
+                        raise SkipCurrentRow("Skipped while opening the search form.")
+                    nic_input = WebDriverWait(driver, 20).until(
+                        EC.presence_of_element_located(
+                            (By.CSS_SELECTOR, ".form-control.text-center")
+                        )
                     )
-                )
-                nic_input.clear()
-                nic_input.send_keys(nic)
+                    nic_input.clear()
+                    nic_input.send_keys(nic)
+                    send_message(
+                        worker_queue, "log",
+                        text=f"NIC {nic}: solve the captcha in Chrome and submit, or press 'Skip Current'.",
+                    )
+                    raw_text = wait_for_results_or_skip(
+                        driver, config.captcha_timeout, stop_event, skip_event,
+                    )
+                    parsed = parse_results(raw_text)
+                    if not any(parsed.values()):
+                        raise ValueError("The results card did not contain readable student details.")
+                    apply_parsed_data(df, row_index, parsed)
+                    missing = [column for column in OUTPUT_COLUMNS[1:] if not parsed[column]]
+                    if not parsed["Student Name"] or not parsed["ICT Grade"]:
+                        failed += 1
+                        send_message(worker_queue, "log", text=f"Incomplete result for {nic}; missing: {', '.join(missing)}")
+                    else:
+                        succeeded += 1
+                        send_message(worker_queue, "log", text=f"Completed {nic} | ICT Grade: {parsed['ICT Grade']}")
+                        if missing:
+                            send_message(worker_queue, "log", text=f"Unavailable fields for {nic}: {', '.join(missing)}")
 
-                send_message(
-                    worker_queue,
-                    "log",
-                    text=(
-                        f"NIC {nic}: solve the captcha in Chrome, submit the form, "
-                        f"or press 'Skip Current'."
-                    ),
-                )
+                except SkipCurrentRow as exc:
+                    skipped += 1
+                    send_message(worker_queue, "log", text=f"Skipped {nic}: {exc}")
+                except StopRequested:
+                    raise
+                except (InvalidSessionIdException, NoSuchWindowException) as exc:
+                    raise RuntimeError("Chrome was closed or disconnected. Results already saved are available below.") from exc
+                except Exception as exc:
+                    failed += 1
+                    send_message(worker_queue, "log", text=f"Error for {nic}: {exc}")
+                    if driver is None:
+                        raise RuntimeError("Chrome could not start. Check that Google Chrome is installed and an internet connection is available.") from exc
 
-                raw_text = wait_for_results_or_skip(
-                    driver,
-                    config.captcha_timeout,
-                    stop_event,
-                    skip_event,
-                )
-                parsed = parse_results(raw_text)
-                apply_parsed_data(df, row_index, parsed)
-
-                succeeded += 1
-                send_message(
-                    worker_queue,
-                    "log",
-                    text=(
-                        f"Completed {nic} | ICT Grade: "
-                        f"{parsed['ICT Grade'] or 'Not found'}"
-                    ),
-                )
-
-            except SkipCurrentRow as exc:
-                skipped += 1
-                send_message(worker_queue, "log", text=f"Skipped {nic}: {exc}")
-
-            except StopRequested:
-                raise
-
-            except Exception as exc:
-                failed += 1
-                send_message(worker_queue, "log", text=f"Error for {nic}: {exc}")
-
-            finally:
-                processed += 1
-                row_elapsed = time.perf_counter() - row_started
-                elapsed = time.perf_counter() - start_time
-
-                # Performance optimization:
-                # - The worker posts compact progress snapshots into a queue instead
-                #   of touching Tk widgets directly from the worker thread.
-                # - The GUI remains responsive because the main thread only performs
-                #   lightweight reads from the queue via after().
-                send_message(
-                    worker_queue,
-                    "progress",
-                    processed=processed,
-                    total=total_rows,
-                    succeeded=succeeded,
-                    skipped=skipped,
-                    failed=failed,
-                    elapsed=elapsed,
-                    last_row_seconds=row_elapsed,
-                )
-
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        output_path = config.input_path.with_name(f"completed_results_{timestamp}.xlsx")
-        save_results(df, output_path)
-
-        send_message(
-            worker_queue,
-            "complete",
-            output_path=str(output_path),
-            processed=processed,
-            total=total_rows,
-            succeeded=succeeded,
-            skipped=skipped,
-            failed=failed,
-            stopped=False,
-        )
+            # Save before reporting progress, including skipped and failed rows.
+            save_results(df, output_path)
+            processed += 1
+            send_message(
+                worker_queue, "progress", processed=processed, total=total_rows,
+                succeeded=succeeded, skipped=skipped, failed=failed,
+                elapsed=time.perf_counter() - start_time,
+            )
 
     except StopRequested as exc:
-        output_path = None
-        try:
-            if "df" in locals():
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                output_path = config.input_path.with_name(
-                    f"partial_results_{timestamp}.xlsx"
-                )
-                save_results(df, output_path)
-        except Exception:
-            output_path = None
-
-        send_message(
-            worker_queue,
-            "complete",
-            output_path=str(output_path) if output_path else "",
-            processed=locals().get("processed", 0),
-            total=locals().get("total_rows", 0),
-            succeeded=locals().get("succeeded", 0),
-            skipped=locals().get("skipped", 0),
-            failed=locals().get("failed", 0),
-            stopped=True,
-            reason=str(exc),
-        )
-
+        terminal_payload = {"stopped": True, "reason": str(exc)}
     except Exception as exc:
-        send_message(worker_queue, "fatal", text=str(exc))
-
+        terminal_type = "fatal"
+        terminal_payload = {"text": str(exc)}
+        if saved:
+            terminal_payload["text"] += f"\n\nLast saved results: {output_path}"
     finally:
         if driver is not None:
-            driver.quit()
+            try:
+                driver.quit()
+            except Exception as exc:
+                send_message(worker_queue, "log", text=f"Chrome cleanup: {exc}")
+        # Publish completion only after browser cleanup has finished.
+        send_message(
+            worker_queue, terminal_type, **terminal_payload,
+            output_path=str(output_path) if saved else "",
+            processed=processed, total=total_rows, succeeded=succeeded,
+            skipped=skipped, failed=failed, elapsed=time.perf_counter() - start_time,
+        )
 
 
 class ScraperApp(ctk.CTk):
@@ -577,6 +522,8 @@ class ScraperApp(ctk.CTk):
         ctk.set_appearance_mode("light")
         ctk.set_default_color_theme("green")
 
+        self._run_active = False
+        self._closing = False
         self.worker_thread: threading.Thread | None = None
         self.worker_queue: queue.Queue = queue.Queue()
         self.stop_event = threading.Event()
@@ -902,7 +849,7 @@ class ScraperApp(ctk.CTk):
     def browse_file(self) -> None:
         selected_file = filedialog.askopenfilename(
             title="Select Excel file",
-            filetypes=[("Excel files", "*.xlsx *.xls"), ("All files", "*.*")],
+            filetypes=[("Excel workbooks", "*.xlsx *.xlsm")],
         )
         if selected_file:
             self.file_path_var.set(selected_file)
@@ -915,7 +862,9 @@ class ScraperApp(ctk.CTk):
         self.log_text.configure(state="disabled")
 
     def start_scraping(self) -> None:
-        if self.worker_thread and self.worker_thread.is_alive():
+        if self._closing:
+            return
+        if self._run_active or (self.worker_thread and self.worker_thread.is_alive()):
             messagebox.showinfo("Scraper Running", "A scraping job is already in progress.")
             return
 
@@ -928,8 +877,8 @@ class ScraperApp(ctk.CTk):
             messagebox.showerror("Invalid Timeout", "Captcha timeout must be a whole number.")
             return
 
-        if not file_path.exists():
-            messagebox.showerror("Missing File", "Select a valid Excel file before starting.")
+        if not file_path.is_file() or file_path.suffix.lower() not in {".xlsx", ".xlsm"}:
+            messagebox.showerror("Missing File", "Select an .xlsx or .xlsm workbook before starting.")
             return
 
         if not exam_year.isdigit():
@@ -965,14 +914,15 @@ class ScraperApp(ctk.CTk):
         self.worker_thread = threading.Thread(
             target=scraping_worker,
             args=(config, self.worker_queue, self.stop_event, self.skip_event),
-            daemon=True,
+            daemon=False,
         )
         self.worker_thread.start()
         self.after(150, self.process_worker_messages)
 
     def set_running_state(self, is_running: bool) -> None:
-        running_state = "disabled" if is_running else "normal"
-        control_state = "normal" if is_running else "disabled"
+        self._run_active = is_running
+        running_state = "disabled" if is_running or self._closing else "normal"
+        control_state = "normal" if is_running and not self._closing else "disabled"
 
         self.start_button.configure(state=running_state)
         self.file_entry.configure(state=running_state)
@@ -985,7 +935,7 @@ class ScraperApp(ctk.CTk):
     def stop_scraping(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
             self.stop_event.set()
-            self.append_log("Stop requested. The current run will finish its current polling cycle.")
+            self.append_log("Stop requested. Finishing the current browser action and saving results.")
 
     def skip_current(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
@@ -1023,12 +973,15 @@ class ScraperApp(ctk.CTk):
                 elif message_type == "fatal":
                     self.set_running_state(False)
                     self.append_log(f"Fatal error: {message['text']}")
-                    messagebox.showerror("Scraping Failed", str(message["text"]))
+                    if not self._closing:
+                        messagebox.showerror("Scraping Failed", str(message["text"]))
 
         except queue.Empty:
             pass
 
-        if self.worker_thread and self.worker_thread.is_alive():
+        # Keep polling until the terminal message is consumed, even if the
+        # thread finishes between draining the queue and checking is_alive().
+        if self._run_active or not self.worker_queue.empty():
             self.after(150, self.process_worker_messages)
 
     def update_progress(
@@ -1066,6 +1019,13 @@ class ScraperApp(ctk.CTk):
     def finish_run(self, message: dict[str, object]) -> None:
         self.set_running_state(False)
         self.current_nic_var.set("Current NIC: -")
+        self.update_progress(
+            processed=int(message.get("processed", 0)), total=int(message.get("total", 0)),
+            succeeded=int(message.get("succeeded", 0)), skipped=int(message.get("skipped", 0)),
+            failed=int(message.get("failed", 0)), elapsed=float(message.get("elapsed", 0)),
+        )
+        if self._closing:
+            return
 
         output_path = str(message.get("output_path") or "")
         succeeded = int(message.get("succeeded", 0))
@@ -1097,16 +1057,28 @@ class ScraperApp(ctk.CTk):
             )
 
     def on_close(self) -> None:
+        if self._closing:
+            return
         if self.worker_thread and self.worker_thread.is_alive():
             should_close = messagebox.askyesno(
                 "Close Application",
-                "A scraping job is still running. Stop it and close the application?",
+                "A job is running. Stop, finish saving, and close the application?",
             )
             if not should_close:
                 return
+            self._closing = True
             self.stop_event.set()
+            self.set_running_state(True)
+            self.append_log("Stopping and waiting for results to finish saving before closing...")
+            self.after(100, self._finish_close)
+        else:
+            self.destroy()
 
-        self.destroy()
+    def _finish_close(self) -> None:
+        if self.worker_thread and self.worker_thread.is_alive():
+            self.after(100, self._finish_close)
+        else:
+            self.destroy()
 
 
 if __name__ == "__main__":
