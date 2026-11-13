@@ -23,7 +23,7 @@ The required Neon and Blob credentials were not available in the implementation 
 ## Roles
 
 - **User password:** opens `/`. Users can continue incomplete/partial files, manually verify CAPTCHA, view saved and completed results, and download Excel files at any stage. They cannot upload files or change admin settings.
-- **Admin password:** opens `/admin`. Admins can upload Excel files, view all files and results, download updated workbooks, retry an Excel sync, and enable or disable the official-page section for everyone. Admin actions are enforced by the API, not only by hidden buttons.
+- **Admin password:** opens `/admin`. Admins can upload Excel files, view all files and results, download updated workbooks, delete files after confirmation, retry an Excel sync, and enable or disable the official-page section for everyone. Admin actions are enforced by the API, not only by hidden buttons.
 - The passwords must differ. Every login has its own signed session; every open tab also has its own worker ID. Older browser-only workspaces are no longer the source of shared progress.
 
 ## Input and migration
@@ -49,6 +49,8 @@ For a NIC-only workbook, the result fields start blank. The subject is always `I
 - A partial response merges nonempty fields with previously saved fields; it does not erase values already collected. All six requested result fields must be present for a complete record.
 - Invalid NICs are terminal and remain labelled `Invalid NIC`. File progress counts completed and invalid records as processed. Admins can inspect the invalid rows and upload corrected source data if needed.
 - **In progress** lists files that still need work. **Completed** lists fully processed files for both roles. Each file has **Data** and **Download Excel** actions; partial files also have **Continue**.
+- Admin file lists include **Delete** in both tabs. It asks for confirmation naming the file and explaining that deletion is permanent. Cancel sends no deletion request. Confirm removes the uploaded workbook, older stored snapshots for that file, and its database results, row mappings and assignments. Users cannot delete files.
+- If Blob cleanup fails, the API reports an error and keeps the database record so an admin can retry deletion. A per-file lock prevents concurrent saves from recreating deleted workbooks. Workers viewing a deleted file return to the file list on refresh.
 - **Data** opens a results view without claiming a NIC. Use **Filled**, **Completed** or **All NICs** to filter the table, with pagination for larger files.
 - The CAPTCHA page shows **Current data** below the controls: live completed/partial/invalid/remaining counts plus the file's saved rows. It refreshes every two seconds and immediately after a save. Downloads remain available before the file is complete.
 
@@ -103,7 +105,7 @@ For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a PostgreSQL te
 py -m unittest -v test_store
 ```
 
-The integration suite creates and removes an isolated schema. It tests simultaneous claims, duplicate NICs, repeated requests, lease expiry, stale writers, heartbeats, partial merges, terminal invalid records, shared completion status, and serialized overwrites of the uploaded workbook, preservation of formatting and other Excel ZIP parts, recovery after Blob failure, saved/completed row filters, completed-file browsing, persistence of the admin setting, per-file title detection, first-row results in headerless workbooks, and upgrades from the previous database schema. It never uses the app's `DATABASE_URL` as a test fallback.
+The integration suite creates and removes an isolated schema. It tests simultaneous claims, duplicate NICs, repeated requests, lease expiry, stale writers, heartbeats, partial merges, terminal invalid records, shared completion status, and serialized overwrites of the uploaded workbook, preservation of formatting and other Excel ZIP parts, recovery after Blob failure, saved/completed row filters, completed-file browsing, persistence of the admin setting, per-file title detection, first-row results in headerless workbooks, upgrades from the previous database schema, cascading deletion, cleanup failure recovery, and deletion racing a workbook save. Frontend tests cover confirmation, cancellation and role restrictions. It never uses the app's `DATABASE_URL` as a test fallback.
 
 The old desktop app remains available separately:
 

@@ -53,8 +53,17 @@ async function loadFiles(){
   if(file.remaining)actions.append(action('Continue',()=>openFile(file.id)));
   actions.append(action('Data',()=>openFile(file.id,true)),action('Download Excel ↓',()=>download('/api/files/'+file.id+'/excel',file.name)));
   if(role==='admin'&&!file.excel_synced)actions.append(action('Sync',async()=>{try{await api('/api/admin/files/'+file.id+'/sync',post({}));await loadFiles();}catch(error){notify(error.message,true);}}));
+  if(role==='admin'){const remove=action('Delete',()=>deleteFile(file));remove.className='plain danger';actions.append(remove);}
   row.append(actions);return row;
  }));$('empty').hidden=!!files.length;
+}
+async function deleteFile(file){
+ if(role!=='admin'||busy)return;
+ if(!window.confirm('Delete "'+file.name+'" and all saved results?\nThis cannot be undone.'))return;
+ busy=true;filesRequest++;renderControls();
+ try{await api('/api/admin/files/'+file.id,{...post({confirmed:true}),method:'DELETE'});filesKey='';await loadFiles();notify('Deleted.');}
+ catch(error){if(error.status===404){filesKey='';await loadFiles().catch(e=>notify(e.message,true));notify('File already deleted.');}else notify(error.message,true);}
+ finally{busy=false;renderControls();}
 }
 async function loadRows(){
  if(!fileId)return;
@@ -66,7 +75,8 @@ async function loadRows(){
  $('rows-empty').hidden=!!data.rows.length;$('previous-page').disabled=offset===0;$('next-page').disabled=!data.has_more;
  $('rows-page').textContent=data.rows.length?(offset+1)+'–'+(offset+data.rows.length):'0';
 }
-async function refresh(){if(polling||!role||document.hidden)return;polling=true;try{await loadSettings();const requested=fileId;if(requested){const update=await(await api('/api/files/'+requested)).json();if(fileId!==requested)return;fileInfo=update;renderProgress();await loadRows();}else await loadFiles();}catch(error){notify(error.message,true);}finally{polling=false;}}
+function leaveDeletedFile(){current=null;fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;filesRequest++;filesKey='';rowsKey='';healthy=true;resetCaptcha();history.replaceState({},'',role==='admin'?'/admin':'/');$('work-view').hidden=true;$('files-view').hidden=false;}
+async function refresh(){if(polling||!role||document.hidden)return;polling=true;const requested=fileId;try{await loadSettings();if(requested){const update=await(await api('/api/files/'+requested)).json();if(fileId!==requested)return;fileInfo=update;renderProgress();await loadRows();}else await loadFiles();}catch(error){if(error.status===404&&requested&&fileId===requested&&!busy){leaveDeletedFile();await loadFiles().catch(e=>notify(e.message,true));notify('File deleted.');}else notify(error.message,true);}finally{polling=false;}}
 async function release(){const body=assignment(),previous=fileId;current=null;healthy=true;resetCaptcha();if(body&&previous){try{await api('/api/files/'+previous+'/release',post(body));}catch{}}renderControls();}
 async function openFile(id,readOnly=false){
  if(busy)return;busy=true;renderControls();await release();fileId=id;fileInfo=null;offset=0;dataOnly=readOnly;rowView=readOnly?'complete':'saved';rowsRequest++;filesRequest++;rowsKey='';

@@ -1,7 +1,8 @@
 from __future__ import annotations
 import os
+from uuid import UUID
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
-from vercel.blob.sync import put_blob, get_blob, delete_blob
+from vercel.blob.sync import put_blob, get_blob, delete_blob, query_blobs
 from web.store import StorageNotConfigured
 
 XLSM_TYPE = 'application/vnd.ms-excel.sheet.macroEnabled.12'
@@ -32,3 +33,17 @@ class VercelBlobs:
     def delete(self, path):
         self.ready()
         delete_blob(path)
+
+    def delete_file(self, file_id, known_paths):
+        self.ready()
+        file_id = str(UUID(str(file_id)))
+        paths = set(known_paths)
+        # Include older generated snapshots, even if no longer referenced by
+        # the current workbook pointer. Exact UUID directories isolate files.
+        for prefix in (f'uploads/{file_id}/', f'results/{file_id}/'):
+            for blob in query_blobs(prefix=prefix):
+                if blob.pathname.startswith(prefix):
+                    paths.add(blob.pathname)
+        paths = sorted(paths)
+        for start in range(0, len(paths), 1000):
+            delete_blob(paths[start:start+1000])

@@ -131,6 +131,18 @@ class PostgresStore:
                                 [(file_id, i, record['NIC']) for i, record in enumerate(records)])
         return self.get_file(file_id)
 
+    def delete_file(self, file_id, remove_blobs):
+        # Use the same file lock as publishing. Remove Blob objects before
+        # deleting the metadata so failed cleanup can be retried by an admin.
+        with self.transaction() as conn:
+            file = conn.execute('SELECT * FROM result_files WHERE id=%s FOR UPDATE', (file_id,)).fetchone()
+            if not file:
+                raise MissingFile
+            paths = list(dict.fromkeys(path for path in (file['source_path'], file['excel_path']) if path))
+            remove_blobs(file_id, paths)
+            # Foreign keys cascade to results, row mappings and active leases.
+            conn.execute('DELETE FROM result_files WHERE id=%s', (file_id,))
+
     def list_files(self, admin=False, completed=False):
         with self.transaction() as conn:
             query = FILE_SUMMARY + ' GROUP BY f.id '
@@ -223,6 +235,10 @@ class PostgresStore:
 
     def finish(self, file_id, item_id, owner, token, result=None, error=None, invalid=False):
         with self.transaction() as conn:
+            # File before item: match publishing/deletion and avoid deadlocks
+            # with cascading deletes while a result is being saved.
+            if not conn.execute('SELECT id FROM result_files WHERE id=%s FOR UPDATE', (file_id,)).fetchone():
+                raise MissingFile
             row = conn.execute('''SELECT * FROM result_items WHERE id=%s AND file_id=%s AND lease_owner=%s
                 AND lease_token=%s AND lease_until>clock_timestamp() FOR UPDATE''',
                 (item_id, file_id, owner, token)).fetchone()
@@ -263,7 +279,7 @@ class PostgresStore:
         # Keep the per-file lock until the Blob overwrite and metadata commit.
         # Other publishers wait here; result commits wait only during this save,
         # never while a person is completing CAPTCHA. Plain MVCC reads below
-        # do not acquire item locks (finish() locks items before the file).
+        # do not acquire item locks. Saves and deletion lock the file first.
         with self.transaction() as conn:
             file = conn.execute('SELECT * FROM result_files WHERE id=%s FOR UPDATE', (file_id,)).fetchone()
             if not file:

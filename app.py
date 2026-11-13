@@ -243,6 +243,26 @@ async def upload_file(file: UploadFile=File(...), year: str=Form('2025'),
     return {**result,'excel_synced':synced}
 
 
+class DeleteFile(BaseModel):
+    confirmed: StrictBool
+
+
+@app.delete('/api/admin/files/{file_id}')
+def delete_file(file_id: UUID, body: DeleteFile, session=Depends(admin_session),
+                store=Depends(get_store), blobs=Depends(get_blobs)):
+    if not body.confirmed:
+        raise HTTPException(400,'Confirm deletion.')
+    def remove_blobs(id, paths):
+        try:
+            blobs.delete_file(id, paths)
+        except StorageNotConfigured:
+            raise
+        except Exception:
+            raise HTTPException(503,'Could not delete stored files. Retry deletion.') from None
+    store.delete_file(file_id, remove_blobs)
+    return {'ok':True}
+
+
 class Worker(BaseModel):
     worker_id: UUID
 

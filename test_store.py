@@ -13,7 +13,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from openpyxl import Workbook, load_workbook
-from web.store import PostgresStore, LeaseLost
+from web.store import PostgresStore, LeaseLost, MissingFile
 from web.core import COLUMNS
 
 
@@ -195,6 +195,54 @@ class PostgresQueueTests(unittest.TestCase):
         restarted=PostgresStore(self.store.dsn);restarted.initialize()
         self.assertTrue(restarted.metadata(existing)['has_title_row'])
         self.assertFalse(restarted.metadata(new)['has_title_row'])
+
+    def test_delete_cascades_results_rows_and_leases_and_preserves_other_files(self):
+        target=self.file(['200012345678','200012345678','912345678V']);other=self.file(['200112345678'])
+        item=self.store.claim(target,'worker')
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE result_files SET excel_path='old-snapshot' WHERE id=%s",(target,))
+        cleanup=MagicMock();self.store.delete_file(target,cleanup)
+        cleanup.assert_called_once_with(target,['original','old-snapshot'])
+        with self.store.transaction() as conn:
+            self.assertEqual(conn.execute('SELECT count(*) AS n FROM result_items WHERE file_id=%s',(target,)).fetchone()['n'],0)
+            self.assertEqual(conn.execute('SELECT count(*) AS n FROM result_file_rows WHERE file_id=%s',(target,)).fetchone()['n'],0)
+        self.assertEqual(self.store.get_file(other)['remaining'],1)
+        with self.assertRaises(MissingFile):self.store.metadata(target)
+        with self.assertRaises(MissingFile):self.store.finish(target,item['id'],'worker',item['lease_token'],complete(item['nic']))
+        with self.assertRaises(MissingFile):self.store.claim(target,'another-worker')
+
+    def test_delete_failure_retains_metadata_and_results_for_retry(self):
+        target=self.file(records=[complete('200012345678')])
+        cleanup=MagicMock(side_effect=RuntimeError('Blob unavailable'))
+        with self.assertRaises(RuntimeError):self.store.delete_file(target,cleanup)
+        self.assertEqual(self.store.get_file(target)['complete'],1)
+        self.assertEqual(self.store.snapshot(target)[1][0]['ICT Grade'],'A')
+        self.store.delete_file(target,MagicMock())
+        with self.assertRaises(MissingFile):self.store.get_file(target)
+
+    def test_delete_waits_for_publisher_and_prevents_later_blob_recreation(self):
+        import app
+        target=self.file(['200012345678']);blobs=self.blob(['200012345678'])
+        entered=threading.Event();release=threading.Event();deleting=threading.Event()
+        original_put=blobs.put.side_effect
+        def slow_put(*args,**kwargs):
+            entered.set()
+            if not release.wait(10):raise RuntimeError('test timed out')
+            return original_put(*args,**kwargs)
+        blobs.put.side_effect=slow_put
+        cleanup=MagicMock()
+        def delete():
+            deleting.set();self.store.delete_file(target,cleanup)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            publishing=pool.submit(app.publish_snapshot,self.store,blobs,target)
+            try:
+                self.assertTrue(entered.wait(10));removing=pool.submit(delete)
+                self.assertTrue(deleting.wait(10));self.assertFalse(removing.done())
+            finally:release.set()
+            self.assertTrue(publishing.result(10));removing.result(10)
+        cleanup.assert_called_once_with(target,['original'])
+        self.assertFalse(app.try_snapshot(self.store,blobs,target));self.assertEqual(blobs.put.call_count,1)
+        with self.assertRaises(MissingFile):self.store.metadata(target)
 
     def blob(self, nics, has_title_row=True):
         book=Workbook()

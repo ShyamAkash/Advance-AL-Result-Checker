@@ -94,3 +94,28 @@ test('a stale settings poll cannot undo an admin toggle',async()=>{
  const c=context();c.api=async()=>{c.settingsVersion++;c.config.official_page_enabled=true;return {json:async()=>({official_page_enabled:false})};};let applied=false;c.applySettings=()=>{applied=true;};
  vm.runInContext(extract('async function loadSettings()','async function saveSettings()'),c);await c.loadSettings();assert.equal(applied,false);assert.equal(c.config.official_page_enabled,true);
 });
+
+test('only admin file lists have a delete action',async()=>{
+ const c=context();c.role='admin';c.fileId=null;c.api=async()=>({json:async()=>({files:[{id:'one',name:'Class.xlsx',remaining:1,done:0,total:1,status:'incomplete',excel_synced:true}]})});
+ vm.runInContext(extract('function cell(','async function loadRows()'),c);await c.loadFiles();
+ assert.equal(c.$('files-body').children[0].children[3].children.at(-1).textContent,'Delete');
+});
+test('cancelling deletion confirms the filename and sends no request',async()=>{
+ const c=context();c.role='admin';let prompt,requests=0;c.window={confirm:message=>{prompt=message;return false;}};c.api=async()=>{requests++;};
+ vm.runInContext(extract('async function deleteFile(','async function loadRows()'),c);await c.deleteFile({id:'one',name:'Class.xlsx'});
+ assert.match(prompt,/Class.xlsx/);assert.match(prompt,/all saved results/);assert.match(prompt,/cannot be undone/);assert.equal(requests,0);assert.equal(c.busy,false);
+});
+test('confirmed deletion sends DELETE and refreshes the file list',async()=>{
+ const c=context();c.role='admin';c.window={confirm:()=>true};let sent,loads=0;c.api=async(url,options)=>{sent={url,options};};c.loadFiles=async()=>{loads++;};
+ vm.runInContext(extract('async function deleteFile(','async function loadRows()'),c);await c.deleteFile({id:'one',name:'Class.xlsx'});
+ assert.equal(sent.url,'/api/admin/files/one');assert.equal(sent.options.method,'DELETE');assert.equal(JSON.parse(sent.options.body).confirmed,true);assert.equal(loads,1);assert.equal(c.busy,false);
+});
+test('users cannot invoke deletion even if they change the page controls',async()=>{
+ const c=context();let confirmations=0,requests=0;c.window={confirm:()=>{confirmations++;return true;}};c.api=async()=>{requests++;};
+ vm.runInContext(extract('async function deleteFile(','async function loadRows()'),c);await c.deleteFile({id:'one',name:'Class.xlsx'});assert.equal(confirmations,0);assert.equal(requests,0);
+});
+test('deleted active files return workers to the file list',async()=>{
+ const c=context();c.api=async()=>{throw Object.assign(new Error('File not found.'),{status:404});};let loads=0;c.loadFiles=async()=>{loads++;};c.history={replaceState(){}};
+ vm.runInContext(extract('function leaveDeletedFile()','async function release()'),c);await c.refresh();
+ assert.equal(c.fileId,null);assert.equal(c.current,null);assert.equal(c.$('work-view').hidden,true);assert.equal(c.$('files-view').hidden,false);assert.equal(loads,1);
+});

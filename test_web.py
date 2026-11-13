@@ -229,6 +229,37 @@ class AuthAndApiTests(unittest.TestCase):
     def assignment(self,**extra):
         return {'worker_id':str(self.worker),'item_id':str(self.item_id),'lease_token':str(self.token),**extra}
 
+    def test_delete_requires_admin_and_confirmation(self):
+        url=f'/api/admin/files/{self.file_id}'
+        self.assertEqual(self.client.request('DELETE',url,json={'confirmed':True}).status_code,401)
+        self.signin();self.assertEqual(self.client.request('DELETE',url,json={'confirmed':True}).status_code,403)
+        self.signin(True)
+        self.assertEqual(self.client.delete(url).status_code,422)
+        self.assertEqual(self.client.request('DELETE',url,json={'confirmed':False}).status_code,400)
+        self.assertEqual(self.client.request('DELETE',url,json={'confirmed':'true'}).status_code,422)
+        self.store.delete_file.assert_not_called();self.blobs.delete_file.assert_not_called()
+
+    def test_confirmed_admin_delete_cleans_storage_through_the_store_lock(self):
+        self.signin(True)
+        self.store.delete_file.side_effect=lambda id,remove:remove(id,['original','old-snapshot'])
+        response=self.client.request('DELETE',f'/api/admin/files/{self.file_id}',json={'confirmed':True})
+        self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.json(),{'ok':True})
+        self.assertEqual(self.store.delete_file.call_args.args[0],self.file_id)
+        self.blobs.delete_file.assert_called_once_with(self.file_id,['original','old-snapshot'])
+
+    def test_delete_of_missing_file_returns_not_found(self):
+        self.signin(True);self.store.delete_file.side_effect=MissingFile()
+        response=self.client.request('DELETE',f'/api/admin/files/{self.file_id}',json={'confirmed':True})
+        self.assertEqual(response.status_code,404);self.blobs.delete_file.assert_not_called()
+
+    def test_blob_delete_failure_reports_retry_without_success(self):
+        self.signin(True)
+        self.store.delete_file.side_effect=lambda id,remove:remove(id,['original'])
+        self.blobs.delete_file.side_effect=RuntimeError('private token details')
+        response=self.client.request('DELETE',f'/api/admin/files/{self.file_id}',json={'confirmed':True})
+        self.assertEqual(response.status_code,503);self.assertIn('Retry deletion',response.json()['detail'])
+        self.assertNotIn('private token details',response.text)
+
     def test_password_selects_role(self):
         self.assertEqual(self.signin().json()['redirect'],'/')
         self.assertEqual(self.client.get('/api/config').json()['role'],'user')
@@ -464,6 +495,25 @@ class BlobSdkTests(unittest.TestCase):
             self.assertFalse(put.call_args.kwargs['add_random_suffix'])
             blobs.get('https://test.private.blob.vercel-storage.com/file.xlsx?version=1')
             get.assert_called_with('https://test.private.blob.vercel-storage.com/file.xlsx?version=1&cache=0',access='private')
+
+    def test_delete_removes_only_one_files_objects_in_bounded_batches(self):
+        from types import SimpleNamespace
+        from web.blobs import VercelBlobs
+        import web.blobs as module
+        id=uuid4();prefix=f'results/{id}/';source=f'uploads/{id}/original.xlsx'
+        snapshots=[SimpleNamespace(pathname=prefix+str(i)+'.xlsx') for i in range(1001)]
+        def listing(*,prefix):
+            if prefix.startswith('uploads/'):
+                return iter([SimpleNamespace(pathname=source),SimpleNamespace(pathname='uploads/another-file/original.xlsx')])
+            return iter(snapshots)
+        with patch.dict(os.environ,{'BLOB_READ_WRITE_TOKEN':'test-token'}),patch.object(module,'query_blobs',side_effect=listing) as query,patch.object(module,'delete_blob') as delete:
+            VercelBlobs().delete_file(id,[source,source,prefix+'0.xlsx'])
+            self.assertEqual([call.kwargs['prefix'] for call in query.call_args_list],[f'uploads/{id}/',prefix])
+            batches=[call.args[0] for call in delete.call_args_list]
+            self.assertEqual([len(batch) for batch in batches],[1000,2])
+            targets=[path for batch in batches for path in batch]
+            self.assertEqual(len(targets),len(set(targets)));self.assertIn(source,targets)
+            self.assertNotIn('uploads/another-file/original.xlsx',targets)
 
     def test_missing_token_blocks_blob_operations(self):
         from web.blobs import VercelBlobs
