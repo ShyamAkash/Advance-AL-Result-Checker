@@ -239,15 +239,20 @@ class PostgresStore:
             raise MissingFile
         return dict(row)
 
-    def mark_snapshot(self, file_id, revision, blob):
-        # Row locking makes replacing the pointer monotonic. Callers can remove
-        # the previous immutable object only after this transaction commits.
+    @contextmanager
+    def workbook_update(self, file_id):
+        # Keep the per-file lock until the Blob overwrite and metadata commit.
+        # Other publishers wait here; result commits wait only during this save,
+        # never while a person is completing CAPTCHA. Plain MVCC reads below
+        # do not acquire item locks (finish() locks items before the file).
         with self.transaction() as conn:
-            current = conn.execute('SELECT excel_revision,excel_path FROM result_files WHERE id=%s FOR UPDATE', (file_id,)).fetchone()
-            if not current:
+            file = conn.execute('SELECT * FROM result_files WHERE id=%s FOR UPDATE', (file_id,)).fetchone()
+            if not file:
                 raise MissingFile
-            if current['excel_revision'] >= revision:
-                return False, None
-            conn.execute('UPDATE result_files SET excel_revision=%s,excel_url=%s,excel_path=%s WHERE id=%s',
-                         (revision, blob['url'], blob['pathname'], file_id))
-            return True, current['excel_path']
+            rows = conn.execute('''SELECT i.data FROM result_file_rows r JOIN result_items i
+                ON i.file_id=r.file_id AND i.nic=r.nic WHERE r.file_id=%s ORDER BY r.ordinal''', (file_id,)).fetchall()
+            yield dict(file), [row['data'] for row in rows], conn
+
+    def mark_workbook(self, conn, file_id, revision, blob):
+        conn.execute('UPDATE result_files SET excel_revision=%s,excel_url=%s,excel_path=%s WHERE id=%s',
+                     (revision, blob['url'], blob['pathname'], file_id))

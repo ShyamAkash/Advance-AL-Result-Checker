@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 import app as server
 from web import core, official
-from web.store import PostgresStore, LeaseLost, StorageNotConfigured
+from web.store import PostgresStore, LeaseLost, MissingFile, StorageNotConfigured
 
 NIC='200012345678'
 RESULT={'year':'2025','name':'Example Student','nic':NIC,'districtRank':'15','islandRank':'120',
@@ -23,10 +23,10 @@ def workbook(rows):
     output=io.BytesIO();book.save(output);book.close();return output.getvalue()
 
 class CoreTests(unittest.TestCase):
-    def test_headerless_numeric_and_old_nics(self):
-        self.assertEqual(core.import_nics(workbook([[200012345678],['912345678v']])),[NIC,'912345678V'])
+    def test_title_then_numeric_and_old_nics(self):
+        self.assertEqual(core.import_nics(workbook([['Student list'],[200012345678],['912345678v']])),[NIC,'912345678V'])
 
-    def test_optional_header_blanks_leading_zeros_and_extra_columns(self):
+    def test_header_blanks_leading_zeros_and_extra_columns(self):
         self.assertEqual(core.import_nics(workbook([['NIC','Ignored'],['001234567890','Ignore'],[None,'Ignore'],[' 912-345678v ']])),['001234567890','912345678V'])
 
     def test_empty_rejected(self):
@@ -39,7 +39,7 @@ class CoreTests(unittest.TestCase):
         with patch.object(core,'MAX_UPLOAD_BYTES',10),self.assertRaises(ValueError):core.import_nics(b'x'*11)
 
     def test_row_limit(self):
-        with patch.object(core,'MAX_ROWS',2),self.assertRaises(ValueError):core.import_nics(workbook([[NIC],[NIC],[NIC]]))
+        with patch.object(core,'MAX_ROWS',2),self.assertRaises(ValueError):core.import_nics(workbook([['Title'],[NIC],[NIC],[NIC]]))
 
     def test_structured_result(self):
         result=core.normalize_result(RESULT,NIC,'2025')
@@ -80,6 +80,63 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(sheet['B2'].data_type,'s')
         self.assertEqual(sheet.freeze_panes,'A2')
         self.assertEqual(sheet.auto_filter.ref,'A1:G2')
+
+
+class WorkbookUpdateTests(unittest.TestCase):
+    def test_first_row_always_skipped_even_when_it_looks_like_a_nic(self):
+        self.assertEqual(core.import_nics(workbook([[NIC],['912345678V']])), ['912345678V'])
+
+    def test_styles_layout_blank_rows_duplicates_and_other_parts_survive(self):
+        from openpyxl.styles import Font, PatternFill, Border, Side, Alignment
+        book=Workbook();sheet=book.active;sheet.title='Students'
+        sheet.append(['Student list']);sheet.append(['001234567890']);sheet.append([None,'Keep blank row'])
+        sheet.append(['912345678V']);sheet.append(['001234567890'])
+        sheet['H2']='=SUM(1,2)';sheet['B2'].font=Font(name='Arial',bold=True,size=16)
+        sheet['B2'].fill=PatternFill('solid',fgColor='AA0000')
+        sheet['B2'].border=Border(bottom=Side(style='thick'));sheet['B2'].alignment=Alignment(wrap_text=True)
+        sheet['E2'].number_format='0.0000';sheet['A2'].number_format='@'
+        sheet.row_dimensions[2].height=42;sheet.column_dimensions['B'].width=43
+        sheet.freeze_panes='B2';sheet.auto_filter.ref='A1:H5';sheet.print_options.horizontalCentered=True
+        sheet.merge_cells('I1:J1');sheet['I1']='Retain merge'
+        extra=book.create_sheet('Notes');extra['A1']='=Students!H2';book.active=1
+        output=io.BytesIO();book.save(output);book.close();original=output.getvalue()
+        # Unknown extension and macro parts must also survive byte-for-byte.
+        output=io.BytesIO(original)
+        with zipfile.ZipFile(output,'a') as z:z.writestr('xl/vbaProject.bin',b'unchanged-macro');z.writestr('customXml/item1.xml',b'<custom>untouched</custom>')
+        original=output.getvalue()
+        updated=core.update_workbook(original,[{'NIC':'001234567890','Student Name':'=Untrusted()','Z-Score':'2.7000','ICT Grade':'A'}, {'NIC':'912345678V','Student Name':'Other'}])
+        with zipfile.ZipFile(io.BytesIO(original)) as before, zipfile.ZipFile(io.BytesIO(updated)) as after:
+            self.assertEqual(before.namelist(),after.namelist())
+            for name in before.namelist():
+                if name!='xl/worksheets/sheet1.xml': self.assertEqual(before.read(name),after.read(name),name)
+        result=load_workbook(io.BytesIO(updated));self.addCleanup(result.close);sheet=result['Students']
+        self.assertEqual(sheet['A1'].value,'Student list');self.assertEqual(sheet['B1'].value,'Student Name')
+        self.assertEqual(sheet['A2'].value,'001234567890');self.assertEqual(sheet['A2'].number_format,'@')
+        self.assertEqual(sheet['B2'].value,'=Untrusted()');self.assertEqual(sheet['B2'].data_type,'s')
+        self.assertEqual(sheet['B2'].font.name,'Arial');self.assertEqual(sheet['B2'].font.sz,16)
+        self.assertTrue(sheet['B2'].alignment.wrap_text);self.assertEqual(sheet['B2'].border.bottom.style,'thick')
+        self.assertEqual(sheet['B2'].fill.fgColor.rgb,'00AA0000');self.assertEqual(sheet['E2'].number_format,'0.0000')
+        self.assertEqual(sheet['B3'].value,'Keep blank row');self.assertEqual(sheet['B4'].value,'Other')
+        self.assertEqual(sheet['B5'].value,'=Untrusted()');self.assertEqual(sheet['H2'].value,'=SUM(1,2)')
+        self.assertEqual(sheet.row_dimensions[2].height,42);self.assertEqual(sheet.column_dimensions['B'].width,43)
+        self.assertEqual(sheet.freeze_panes,'B2');self.assertEqual(sheet.auto_filter.ref,'A1:H5')
+        self.assertTrue(sheet.print_options.horizontalCentered);self.assertIn('I1:J1',sheet.merged_cells)
+        self.assertEqual(result.active.title,'Notes');self.assertEqual(result['Notes']['A1'].value,'=Students!H2')
+
+    def test_merged_title_is_preserved(self):
+        book=Workbook();book.active.merge_cells('A1:G1');book.active['A1']='Class list';book.active['A2']=NIC
+        data=io.BytesIO();book.save(data);book.close()
+        result=load_workbook(io.BytesIO(core.update_workbook(data.getvalue(),[{'NIC':NIC,'ICT Grade':'A'}])))
+        self.addCleanup(result.close);self.assertEqual(result.active['A1'].value,'Class list')
+        self.assertIn('A1:G1',result.active.merged_cells);self.assertEqual(result.active['G2'].value,'A')
+
+    def test_merged_result_cells_rejected_before_overwriting_workbook(self):
+        book=Workbook();book.active.append(['NIC']);book.active.append([NIC]);book.active.merge_cells('B2:C2')
+        data=io.BytesIO();book.save(data);book.close()
+        with self.assertRaisesRegex(ValueError,'Unmerge result cells'):
+            core.import_records(data.getvalue())
+        with self.assertRaisesRegex(ValueError,'Unmerge result cells'):
+            core.update_workbook(data.getvalue(),[{'NIC':NIC,'Student Name':'Student'}])
 
 
 class AuthAndApiTests(unittest.TestCase):
@@ -129,13 +186,13 @@ class AuthAndApiTests(unittest.TestCase):
 
     def test_anonymous_cannot_read_or_upload(self):
         self.assertEqual(self.client.get('/api/files').status_code,401)
-        self.assertEqual(self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([[NIC]]))}).status_code,401)
+        self.assertEqual(self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([['NIC'],[NIC]]))}).status_code,401)
 
     def test_user_cannot_upload_download_original_or_read_rows(self):
         self.signin()
         for path in [f'/api/admin/files/{self.file_id}/original',f'/api/admin/files/{self.file_id}/excel',f'/api/admin/files/{self.file_id}/rows']:
             self.assertEqual(self.client.get(path).status_code,403)
-        self.assertEqual(self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([[NIC]]))}).status_code,403)
+        self.assertEqual(self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([['NIC'],[NIC]]))}).status_code,403)
         self.blobs.put.assert_not_called()
 
     def test_old_client_import_and_arbitrary_export_removed(self):
@@ -158,15 +215,36 @@ class AuthAndApiTests(unittest.TestCase):
 
     def test_failed_blob_upload_does_not_create_database_file(self):
         self.signin(True);self.blobs.put.side_effect=RuntimeError('no Blob')
-        response=self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([[NIC]]))})
+        response=self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([['NIC'],[NIC]]))})
         self.assertEqual(response.status_code,503);self.store.create_file.assert_not_called()
 
     def test_failed_database_insert_cleans_only_new_upload(self):
         import psycopg
         self.signin(True);self.store.create_file.side_effect=psycopg.OperationalError('secret database URL')
-        response=self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([[NIC]]))})
+        response=self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([['NIC'],[NIC]]))})
         self.assertEqual(response.status_code,503);self.assertNotIn('secret database URL',response.text)
         self.blobs.delete.assert_called_once_with('test')
+
+    def test_excel_download_reads_updated_blob_with_original_filename(self):
+        self.signin(True);data=workbook([['NIC'],[NIC]])
+        self.store.metadata.return_value={'name':'Class results.xlsm','source_url':'https://test/private','source_path':'private'}
+        self.blobs.get.return_value=data
+        response=self.client.get(f'/api/admin/files/{self.file_id}/excel')
+        self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.content,data)
+        self.assertIn('Class%20results.xlsm',response.headers['content-disposition'])
+        self.assertIn('macroEnabled',response.headers['content-type'])
+        self.blobs.get.assert_called_once_with('https://test/private')
+
+    def test_excel_download_does_not_generate_a_format_losing_fallback(self):
+        self.signin(True)
+        with patch.object(server,'try_snapshot',return_value=False):
+            response=self.client.get(f'/api/admin/files/{self.file_id}/excel')
+        self.assertEqual(response.status_code,503);self.blobs.get.assert_not_called()
+
+    def test_missing_workbook_download_returns_not_found(self):
+        self.signin(True);self.store.metadata.side_effect=MissingFile()
+        self.assertEqual(self.client.get(f'/api/admin/files/{self.file_id}/excel').status_code,404)
+        self.blobs.get.assert_not_called()
 
     def test_separate_logins_have_separate_worker_owners(self):
         self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker)});first=self.store.claim.call_args.args[1]
@@ -235,6 +313,11 @@ class BlobSdkTests(unittest.TestCase):
             self.assertEqual(put.call_args.kwargs['access'],'private')
             self.assertEqual(blobs.get('private'),b'workbook')
             get.assert_called_once_with('private',access='private')
+            blobs.put('private',b'updated',overwrite=True)
+            self.assertTrue(put.call_args.kwargs['allow_overwrite'])
+            self.assertFalse(put.call_args.kwargs['add_random_suffix'])
+            blobs.get('https://test.private.blob.vercel-storage.com/file.xlsx?version=1')
+            get.assert_called_with('https://test.private.blob.vercel-storage.com/file.xlsx?version=1&cache=0',access='private')
 
     def test_missing_token_blocks_blob_operations(self):
         from web.blobs import VercelBlobs

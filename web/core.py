@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import re
+import posixpath
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 
+from lxml import etree
 from openpyxl import Workbook, load_workbook
+from openpyxl.utils.cell import range_boundaries, get_column_letter
 
 SUBJECT = 'INFORMATION & COMMUNICATION TECHNOLOGY'
 COLUMNS = ['NIC', 'Student Name', 'District Rank', 'Island Rank', 'Z-Score', 'Subject Stream', 'ICT Grade']
@@ -25,6 +28,23 @@ def valid_nic(value: str) -> bool:
     return bool(re.fullmatch(r'(?:[0-9]{12}|[0-9]{9}[VX])', value))
 
 
+def _worksheet_xml(archive):
+    parser = etree.XMLParser(resolve_entities=False, no_network=True)
+    ns = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+    workbook = etree.fromstring(archive.read('xl/workbook.xml'), parser)
+    sheet_id = workbook.find('s:sheets/s:sheet', ns).get(
+        '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id')
+    relationships = etree.fromstring(archive.read('xl/_rels/workbook.xml.rels'), parser)
+    target = next(item.get('Target') for item in relationships if item.get('Id') == sheet_id)
+    path = target.lstrip('/') if target.startswith('/') else posixpath.normpath('xl/'+target)
+    return path, etree.fromstring(archive.read(path), parser)
+
+
+def _merged_ranges(sheet):
+    return [range_boundaries(item.get('ref')) for item in sheet.findall(
+        '{*}mergeCells/{*}mergeCell')]
+
+
 def import_records(content: bytes) -> list[dict]:
     if len(content) > MAX_UPLOAD_BYTES:
         raise ValueError('The workbook must be smaller than 3 MB.')
@@ -32,22 +52,24 @@ def import_records(content: bytes) -> list[dict]:
         with ZipFile(BytesIO(content)) as archive:
             if sum(item.file_size for item in archive.infolist()) > 30 * 1024 * 1024:
                 raise ValueError('This workbook expands beyond the supported size.')
+            _, sheet_xml = _worksheet_xml(archive)
+            merges = _merged_ranges(sheet_xml)
         book = load_workbook(BytesIO(content), read_only=True, data_only=True)
     except (BadZipFile, KeyError, OSError) as exc:
         raise ValueError('Upload an .xlsx or .xlsm workbook.') from exc
     try:
         records = []
-        first = True
-        full_header = False
-        for row in book.worksheets[0].iter_rows(min_col=1, max_col=7, values_only=True):
+        sheet = book.worksheets[0]
+        header = next(sheet.iter_rows(min_row=1, max_row=1, min_col=1, max_col=7, values_only=True))
+        full_header = [str(value or '').strip() for value in header] == COLUMNS
+        # Row 1 is always the title/header, regardless of its wording.
+        for index, row in enumerate(sheet.iter_rows(min_row=2, min_col=1, max_col=7, values_only=True), 2):
             nic = normalize_nic(row[0])
             if not nic:
                 continue
-            if first and nic in {'NIC', 'NICNUMBER', 'NICNUMBERS'}:
-                full_header = [str(value or '').strip() for value in row] == COLUMNS
-                first = False
-                continue
-            first = False
+            if any(left <= 7 and right >= 2 and top <= index <= bottom
+                   for left, top, right, bottom in merges):
+                raise ValueError('Unmerge result cells in columns B:G below the title row.')
             record = {column: '' for column in COLUMNS}
             record['NIC'] = nic
             if full_header:
@@ -136,3 +158,86 @@ def export_workbook(rows: list[dict]) -> bytes:
     book.save(output)
     book.close()
     return output.getvalue()
+
+
+def update_workbook(content: bytes, records: list[dict]) -> bytes:
+    """Patch values in the first worksheet; preserve all other OOXML parts.
+
+    Editing the ZIP's worksheet XML avoids reserializing styles, drawings,
+    macros, charts and unsupported Excel extensions through openpyxl.
+    """
+    if len(records) > MAX_ROWS:
+        raise ValueError('Too many rows to update.')
+    values = {normalize_nic(record['NIC']): record for record in records}
+    book = load_workbook(BytesIO(content), read_only=True, data_only=True)
+    try:
+        positions = [(index, normalize_nic(row[0])) for index, row in enumerate(
+            book.worksheets[0].iter_rows(min_row=2, min_col=1, max_col=1, values_only=True), 2)
+            if normalize_nic(row[0]) in values]
+    finally:
+        book.close()
+    ns = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+    tag = lambda name: '{'+ns['s']+'}'+name
+    with ZipFile(BytesIO(content)) as archive:
+        path, sheet = _worksheet_xml(archive)
+        data = sheet.find('s:sheetData', ns)
+        rows = {int(row.get('r')): row for row in data}
+        merges = _merged_ranges(sheet)
+
+        def merged(column, row):
+            return any(a <= column <= c and b <= row <= d for a, b, c, d in merges)
+
+        def write(row_number, column, value):
+            row = rows.get(row_number)
+            if row is None:
+                row = etree.Element(tag('row'), r=str(row_number))
+                following = next((r for r in data if int(r.get('r')) > row_number), None)
+                if following is None: data.append(row)
+                else: data.insert(data.index(following), row)
+                rows[row_number] = row
+            address = get_column_letter(column)+str(row_number)
+            cell = next((c for c in row if c.tag == tag('c') and c.get('r') == address), None)
+            if cell is None:
+                cell = etree.Element(tag('c'), r=address)
+                following = next((c for c in row if c.tag == tag('c') and
+                    range_boundaries(c.get('r'))[0] > column), None)
+                if following is None:
+                    following = next((c for c in row if c.tag != tag('c')), None)
+                if following is None: row.append(cell)
+                else: row.insert(row.index(following), cell)
+                row.attrib.pop('spans', None)
+            # Keep style indices and cell metadata; replace only the value.
+            for child in list(cell):
+                if child.tag in {tag('f'), tag('v'), tag('is')}: cell.remove(child)
+            cell.attrib.pop('t', None)
+            if value:
+                cell.set('t', 'inlineStr')
+                inline = etree.Element(tag('is'))
+                node = etree.SubElement(inline, tag('t'))
+                node.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+                node.text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]', '', text(value))[:32000]
+                cell.insert(0, inline)
+
+        # Retain existing title/header labels, including merged titles.
+        first = rows.get(1)
+        for column, label in enumerate(COLUMNS, 1):
+            address = get_column_letter(column)+'1'
+            cell = next((c for c in first if c.get('r') == address), None) if first is not None else None
+            if not merged(column, 1) and (cell is None or not any(
+                    c.tag in {tag('v'), tag('is'), tag('f')} for c in cell)):
+                write(1, column, label)
+        for index, nic in positions:
+            for column, label in enumerate(COLUMNS[1:], 2):
+                if merged(column, index):
+                    raise ValueError('Unmerge result cells in columns B:G below the title row.')
+                write(index, column, values[nic].get(label, ''))
+        dimension = sheet.find('s:dimension', ns)
+        if dimension is not None:
+            left, top, right, bottom = range_boundaries(dimension.get('ref'))
+            dimension.set('ref', f'{get_column_letter(min(left, 1))}{min(top, 1)}:{get_column_letter(max(right, 7))}{max(bottom, 1)}')
+        output = BytesIO()
+        with ZipFile(output, 'w') as result:
+            result.comment = archive.comment
+            for entry in archive.infolist():
+                result.writestr(entry, etree.tostring(sheet, encoding='utf-8') if entry.filename == path else archive.read(entry.filename))
+        return output.getvalue()

@@ -22,13 +22,13 @@ The required Neon and Blob credentials were not available in the implementation 
 
 ## Roles
 
-- **User password:** opens `/`. Users see only incomplete/partial files and can request a NIC, manually verify CAPTCHA and save the result. They cannot upload files, download originals, export files or access admin result tables.
-- **Admin password:** opens `/admin`. Admins can upload Excel files, view all files and results, download originals and current result workbooks, and retry an Excel sync. Admin actions are enforced by the API, not only by hidden buttons.
+- **User password:** opens `/`. Users see only incomplete/partial files and can request a NIC, manually verify CAPTCHA and save the result. They cannot upload files, download workbooks, export files or access admin result tables.
+- **Admin password:** opens `/admin`. Admins can upload Excel files, view all files and results, download updated workbooks, and retry an Excel sync. Admin actions are enforced by the API, not only by hidden buttons.
 - The passwords must differ. Every login has its own signed session; every open tab also has its own worker ID. Older browser-only workspaces are no longer the source of shared progress.
 
 ## Input and migration
 
-Admins upload `.xlsx` or `.xlsm` files, up to 3 MB and 10,000 nonblank NIC rows. NICs come from column A of the first worksheet, with or without a NIC header. Blank rows are ignored. Store NICs with leading zeros as Excel text.
+Admins upload `.xlsx` or `.xlsm` files, up to 3 MB and 10,000 nonblank NIC rows. NICs come from column A of the first worksheet, with row 1 reserved for a title/header. NICs start at A2; row 1 is always skipped. Blank NIC rows are ignored for assignments and retained in the workbook. Result cells B:G below the title must be unmerged. Store NICs with leading zeros as Excel text.
 
 An existing completed or partially completed workbook can also be uploaded to carry previous work into Neon. Its header must contain these exact seven columns in order:
 
@@ -41,7 +41,7 @@ For a NIC-only workbook, the result fields start blank. The subject is always `I
 
 - Files and results are stored in PostgreSQL. Progress refreshes from the server every two seconds while the page is visible.
 - A transaction claims one NIC with `FOR UPDATE SKIP LOCKED`. Only one worker can hold an unexpired assignment for that NIC within the file.
-- Duplicate NIC rows share one work item. Exports preserve the original row order and duplicate rows; file progress counts distinct NICs.
+- Duplicate NIC rows share one work item. Workbook updates preserve the original row positions and duplicate rows; file progress counts distinct NICs.
 - Claims last five minutes and renew every thirty seconds while the client is available. Disconnects eventually free the claim. Expired or replaced lease tokens cannot save results, even if the old client submits late.
 - Skipping releases the assignment and defers it for thirty seconds. Partial results and service errors are deferred for two minutes before retrying. If all remaining NICs are leased or deferred, the page shows `No available NICs.`
 - A partial response merges nonempty fields with previously saved fields; it does not erase values already collected. All six requested result fields must be present for a complete record.
@@ -50,11 +50,13 @@ For a NIC-only workbook, the result fields start blank. The subject is always `I
 
 ## Database and Excel storage
 
-The original uploaded workbook is saved unchanged in private Vercel Blob storage before its file record is committed. Results are committed to Neon before producing the Excel snapshot.
+The uploaded workbook is saved in private Vercel Blob storage. Results are committed to Neon first, then written back to **the same uploaded Blob pathname**. There is no separate regenerated result workbook. Existing deployments switch back to the uploaded workbook on the next save, Sync or Excel download.
 
-A current seven-column result workbook is saved to private Blob storage after each result. Immutable upload paths plus a monotonically increasing database pointer prevent an older concurrent upload from replacing a newer snapshot. The previous result snapshot is removed after the newer pointer commits; the original upload is retained.
+Only result values in B:G of the first worksheet are replaced. NIC cells, existing title/header labels, blank rows, duplicate rows and other worksheets remain in place. Empty, unmerged header cells are filled with the seven output column names. The implementation patches the worksheet XML inside the Excel ZIP instead of recreating the workbook, preserving styles, widths, heights, number formats, drawings, macros and other workbook parts. `.xlsm` files retain their extension and macro content. Values from the results service are written as literal text.
 
-A Blob failure does not roll back a saved database result. Admins see `Excel pending` and can select **Sync**. Excel downloads always generate a consistent workbook from database results, even if the stored Blob snapshot is behind. Exports have filters, a frozen header, and red/black/white formatting.
+A PostgreSQL per-file row lock serializes Blob updates and their revision bookkeeping so concurrent saves cannot overwrite newer results. The lock covers only saving, never manual CAPTCHA completion. Private Blob reads use Vercel's documented `cache=0` option to read the latest overwrite rather than a stale CDN copy.
+
+A Blob failure does not roll back a saved database result. Admins see `Excel pending` and can select **Sync**. Excel downloads sync the stored workbook and retain its uploaded filename and formatting; if sync fails, the download reports the error so a retry can recover. All completed data stays in Neon.
 
 ## Manual CAPTCHA
 
@@ -95,7 +97,7 @@ For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a PostgreSQL te
 py -m unittest -v test_store
 ```
 
-The integration suite creates and removes an isolated schema. It tests simultaneous claims, duplicate NICs, repeated requests, lease expiry, stale writers, heartbeats, partial merges, terminal invalid records, shared completion status, and concurrent Excel snapshot ordering. It never uses the app's `DATABASE_URL` as a test fallback.
+The integration suite creates and removes an isolated schema. It tests simultaneous claims, duplicate NICs, repeated requests, lease expiry, stale writers, heartbeats, partial merges, terminal invalid records, shared completion status, and serialized overwrites of the uploaded workbook, preservation of formatting and other Excel ZIP parts, and recovery after Blob failure. It never uses the app's `DATABASE_URL` as a test fallback.
 
 The old desktop app remains available separately:
 

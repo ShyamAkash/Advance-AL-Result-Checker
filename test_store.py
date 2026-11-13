@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from web.store import PostgresStore, LeaseLost
 from web.core import COLUMNS
 
@@ -135,32 +135,73 @@ class PostgresQueueTests(unittest.TestCase):
         self.store.claim(first,'a');self.store.claim(second,'a')
         self.assertIsNotNone(self.store.claim(first,'b'))
 
-    def test_slow_old_excel_snapshot_cannot_replace_newer_snapshot(self):
-        file=self.file(['200012345678'])
-        newest={'url':'https://test/new','pathname':'new'};old={'url':'https://test/old','pathname':'old'}
-        self.assertTrue(self.store.mark_snapshot(file,2,newest)[0])
-        self.assertFalse(self.store.mark_snapshot(file,1,old)[0])
-        metadata=self.store.metadata(file);self.assertEqual(metadata['excel_path'],'new');self.assertEqual(metadata['excel_revision'],2)
+    def blob(self, nics):
+        book=Workbook();book.active.append(['Class list'])
+        for nic in nics:book.active.append([nic])
+        book.active.column_dimensions['B'].width=42
+        data=io.BytesIO();book.save(data);book.close()
+        blobs=MagicMock();blobs.get.return_value=data.getvalue()
+        def put(path, content, content_type, *, overwrite):
+            self.assertEqual(path,'original');self.assertTrue(overwrite)
+            blobs.get.return_value=content
+            return {'url':'https://test/original','pathname':'original'}
+        blobs.put.side_effect=put
+        return blobs
+
+    def test_concurrent_overwrites_are_serialized_and_include_newest_results(self):
+        import app
+        file=self.file(['200012345678','912345678V']);blobs=self.blob(['200012345678','912345678V'])
+        first=self.store.claim(file,'a');second=self.store.claim(file,'b')
+        self.store.finish(file,first['id'],'a',first['lease_token'],complete(first['nic']))
+        entered=threading.Event();release=threading.Event();finishing=threading.Event()
+        original_put=blobs.put.side_effect
+        def slow_put(*args,**kwargs):
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(10):raise RuntimeError('test timed out')
+            return original_put(*args,**kwargs)
+        blobs.put.side_effect=slow_put
+        def finish_second():
+            finishing.set()
+            self.store.finish(file,second['id'],'b',second['lease_token'],complete(second['nic']))
+            return app.publish_snapshot(self.store,blobs,file)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            old=pool.submit(app.publish_snapshot,self.store,blobs,file)
+            try:
+                self.assertTrue(entered.wait(10))
+                new=pool.submit(finish_second);self.assertTrue(finishing.wait(10))
+                another=pool.submit(app.publish_snapshot,self.store,blobs,file)
+                self.assertFalse(old.done());self.assertFalse(new.done())
+            finally:release.set()
+            self.assertTrue(old.result(10));self.assertTrue(new.result(10));self.assertTrue(another.result(10))
+        metadata=self.store.metadata(file)
+        self.assertEqual(metadata['excel_path'],'original');self.assertEqual(metadata['excel_revision'],2)
+        book=load_workbook(io.BytesIO(blobs.get.return_value));self.addCleanup(book.close)
+        self.assertEqual(book.active['G2'].value,'A');self.assertEqual(book.active['G3'].value,'A')
+        self.assertEqual(book.active.column_dimensions['B'].width,42)
+        blobs.delete.assert_not_called()
 
     def test_database_commit_survives_blob_failure_then_sync_recovers(self):
         import app
         file=self.file(['200012345678']);item=self.store.claim(file,'a');self.store.finish(file,item['id'],'a',item['lease_token'],complete(item['nic']))
-        blobs=MagicMock();blobs.put.side_effect=RuntimeError('offline')
+        blobs=self.blob(['200012345678']);put=blobs.put.side_effect;blobs.put.side_effect=RuntimeError('offline')
         self.assertFalse(app.try_snapshot(self.store,blobs,file));self.assertEqual(self.store.get_file(file)['complete'],1)
-        blobs.put.side_effect=None;blobs.put.return_value={'url':'https://test/latest','pathname':'latest'}
+        self.assertFalse(self.store.get_file(file)['excel_synced'])
+        blobs.put.side_effect=put
         self.assertTrue(app.publish_snapshot(self.store,blobs,file));self.assertTrue(self.store.get_file(file)['excel_synced'])
-        content=blobs.put.call_args.args[1]
-        book=load_workbook(io.BytesIO(content));self.addCleanup(book.close)
-        self.assertEqual([c.value for c in book.active[1]],COLUMNS);self.assertEqual(book.active['G2'].value,'A')
+        book=load_workbook(io.BytesIO(blobs.get.return_value));self.addCleanup(book.close)
+        self.assertEqual(book.active['A1'].value,'Class list');self.assertEqual(book.active['G2'].value,'A')
+        self.assertEqual(book.active.column_dimensions['B'].width,42)
 
-    def test_previous_snapshot_cleanup_never_deletes_original_upload(self):
+    def test_existing_snapshot_migrates_back_to_uploaded_blob(self):
         import app
-        file=self.file(['200012345678']);blobs=MagicMock();blobs.put.return_value={'url':'https://test/one','pathname':'one'}
-        app.publish_snapshot(self.store,blobs,file)
-        item=self.store.claim(file,'a');self.store.finish(file,item['id'],'a',item['lease_token'],complete(item['nic']))
-        blobs.put.return_value={'url':'https://test/two','pathname':'two'}
-        app.publish_snapshot(self.store,blobs,file)
-        blobs.delete.assert_called_with('one');self.assertNotIn('original',[call.args[0] for call in blobs.delete.call_args_list])
+        file=self.file(['200012345678']);blobs=self.blob(['200012345678'])
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE result_files SET excel_revision=revision,excel_url='https://test/old',excel_path='old'")
+        self.assertTrue(app.publish_snapshot(self.store,blobs,file))
+        self.assertEqual(self.store.metadata(file)['excel_path'],'original');blobs.put.assert_called_once();blobs.delete.assert_not_called()
+        # Already current: no extra read or write to Blob.
+        self.assertTrue(app.publish_snapshot(self.store,blobs,file));self.assertEqual(blobs.put.call_count,1)
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

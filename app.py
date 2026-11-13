@@ -20,8 +20,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from web.blobs import VercelBlobs, XLSX_TYPE
-from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, export_workbook, import_records
+from web.blobs import VercelBlobs, XLSX_TYPE, XLSM_TYPE
+from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_records
 from web.official import OfficialError, fetch_official
 from web.store import LeaseLost, MissingFile, PostgresStore, StorageNotConfigured
 
@@ -172,23 +172,19 @@ def get_file(file_id: UUID, session=Depends(authenticated), store=Depends(get_st
     return store.get_file(file_id)
 
 
+def workbook_type(name):
+    return XLSM_TYPE if Path(name).suffix.lower() == '.xlsm' else XLSX_TYPE
+
+
 def publish_snapshot(store, blobs, file_id):
-    file, records = store.snapshot(file_id)
-    if file['excel_revision']>=file['revision']:
-        return True
-    content = export_workbook(records)
-    blob = blobs.put(f'results/{file_id}/{file["revision"]}-{uuid4().hex}.xlsx',content)
-    try:
-        changed, previous = store.mark_snapshot(file_id,file['revision'],blob)
-    except Exception:
-        try: blobs.delete(blob['pathname'])
-        except Exception: pass
-        raise
-    discard = previous if changed else blob['pathname']
-    if discard:
-        try: blobs.delete(discard)
-        except Exception: pass
-    return store.get_file(file_id)['excel_synced']
+    with store.workbook_update(file_id) as (file, records, conn):
+        # Existing deployments may still point at a generated result snapshot.
+        if file['excel_revision'] >= file['revision'] and file['excel_path'] == file['source_path']:
+            return True
+        content = update_workbook(blobs.get(file['source_url']), records)
+        blob = blobs.put(file['source_path'], content, workbook_type(file['name']), overwrite=True)
+        store.mark_workbook(conn, file_id, file['revision'], blob)
+    return True
 
 
 def try_snapshot(store, blobs, file_id):
@@ -219,7 +215,7 @@ async def upload_file(file: UploadFile=File(...), year: str=Form('2025'),
     await run_in_threadpool(store.initialize)
     file_id=uuid4()
     try:
-        source=await run_in_threadpool(blobs.put,f'uploads/{file_id}/original{extension}',content,'application/octet-stream')
+        source=await run_in_threadpool(blobs.put,f'uploads/{file_id}/original{extension}',content,workbook_type(name))
     except Exception:
         raise HTTPException(503,'Could not save upload to Blob.') from None
     try:
@@ -291,21 +287,25 @@ def file_rows(file_id: UUID,offset:int=0,session=Depends(admin_session),store=De
 
 @app.get('/api/admin/files/{file_id}/excel')
 def download_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
-    file,records=store.snapshot(file_id)
-    content=export_workbook(records)
-    synced=try_snapshot(store,blobs,file_id)
-    return StreamingResponse(io.BytesIO(content),media_type=XLSX_TYPE,
-        headers={'Content-Disposition':f'attachment; filename="Results_{file["exam_year"]}.xlsx"',
-                 'X-Excel-Synced':str(synced).lower()})
+    file=store.metadata(file_id)
+    if not try_snapshot(store,blobs,file_id):
+        raise HTTPException(503,'Excel sync pending. Retry Sync.')
+    try:
+        content=blobs.get(file['source_url'])
+    except Exception:
+        raise HTTPException(503,'Workbook unavailable.') from None
+    return StreamingResponse(io.BytesIO(content),media_type=workbook_type(file['name']),
+        headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(file['name'],safe=''),
+                 'X-Excel-Synced':'true'})
 
 
 @app.get('/api/admin/files/{file_id}/original')
 def download_original(file_id: UUID,session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
     file=store.metadata(file_id)
     try:
-        content=blobs.get(file['source_path'])
+        content=blobs.get(file['source_url'])
     except Exception:
-        raise HTTPException(503,'Original file unavailable.') from None
+        raise HTTPException(503,'Workbook unavailable.') from None
     return StreamingResponse(io.BytesIO(content),media_type='application/octet-stream',
         headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(file['name'],safe='')})
 
