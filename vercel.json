@@ -1,0 +1,5 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "fastapi",
+  "functions": { "app.py": { "maxDuration": 60, "excludeFiles": "{Legacy/**,__pycache__/**,test_*.py,checker.py,requirements-desktop.txt,Template.xlsx,test_frontend.cjs}" } }
+}

@@ -1,0 +1,3 @@
+'use strict';
+chrome.storage.local.get('dashboardOrigin').then(data=>{document.getElementById('origin').value=data.dashboardOrigin||'';});
+document.getElementById('pair').addEventListener('click',async()=>{try{const url=new URL(document.getElementById('origin').value);const local=['localhost','127.0.0.1'].includes(url.hostname)&&url.protocol==='http:';if(!local&&!(url.protocol==='https:'&&url.hostname.endsWith('.vercel.app')))throw new Error('Use your https://*.vercel.app workspace URL, or http://localhost for development.');await chrome.storage.local.set({dashboardOrigin:url.origin});document.getElementById('status').textContent='Paired. Reload your dashboard to connect.';}catch(error){document.getElementById('status').textContent=error.message;}});
