@@ -40,7 +40,7 @@ def data_status(data):
 
 
 FILE_SUMMARY = '''
-SELECT f.id,f.name,f.exam_year,f.revision,f.excel_revision,f.created_at,
+SELECT f.id,f.name,f.exam_year,f.has_title_row,f.revision,f.excel_revision,f.created_at,
     count(i.id)::int AS total,
     count(*) FILTER (WHERE i.status='complete')::int AS complete,
     count(*) FILTER (WHERE i.status='invalid')::int AS invalid,
@@ -106,7 +106,7 @@ class PostgresStore:
                 conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
             yield conn
 
-    def create_file(self, file_id, name, year, source, records):
+    def create_file(self, file_id, name, year, source, records, *, has_title_row=True):
         # A unique item for each NIC prevents duplicate rows being handed to
         # different workers. The original row order is retained separately.
         items = {}
@@ -119,8 +119,8 @@ class PostgresStore:
             else:
                 items[nic] = {'id': uuid4(), 'position': position, 'data': data}
         with self.transaction() as conn:
-            conn.execute('INSERT INTO result_files(id,name,exam_year,source_url,source_path) VALUES (%s,%s,%s,%s,%s)',
-                         (file_id, name, year, source['url'], source['pathname']))
+            conn.execute('INSERT INTO result_files(id,name,exam_year,source_url,source_path,has_title_row) VALUES (%s,%s,%s,%s,%s,%s)',
+                         (file_id, name, year, source['url'], source['pathname'], has_title_row))
             with conn.cursor() as cur:
                 cur.executemany('''INSERT INTO result_items(id,file_id,nic,position,data,status,note)
                     VALUES (%s,%s,%s,%s,%s,%s,%s)''',

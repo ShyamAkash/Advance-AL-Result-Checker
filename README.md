@@ -28,9 +28,11 @@ The required Neon and Blob credentials were not available in the implementation 
 
 ## Input and migration
 
-Admins upload `.xlsx` or `.xlsm` files, up to 3 MB and 10,000 nonblank NIC rows. NICs come from column A of the first worksheet, with row 1 reserved for a title/header. NICs start at A2; row 1 is always skipped. Blank NIC rows are ignored for assignments and retained in the workbook. Result cells B:G below the title must be unmerged. Store NICs with leading zeros as Excel text.
+Admins upload `.xlsx` or `.xlsm` files, up to 3 MB and 10,000 nonblank NIC rows. NICs come from column A of the first worksheet. Each upload is checked separately: if A1 normalizes to a valid NIC (12 digits, or 9 digits followed by V/X), row 1 is included as data; otherwise row 1 is treated as a title/header and NICs start at A2. This decision is saved as `result_files.has_title_row` and reused for every workbook update and download. Blank NIC rows are ignored for assignments and retained in the workbook. Result cells B:G in NIC rows must be unmerged. Store NICs with leading zeros as Excel text.
 
-An existing completed or partially completed workbook can also be uploaded to carry previous work into Neon. Its header must contain these exact seven columns in order:
+Existing files already in the database are automatically marked `has_title_row = true` when the new column is added on the first database request after redeployment. The migration is idempotent: later restarts keep the saved flags on new headerless uploads. **No manual SQL queries are required.**
+
+An existing completed or partially completed workbook can also be uploaded to carry previous work into Neon. In a titled workbook, the result headers B:G must match the names below (A1 may retain the original title). A headerless workbook reads the same seven columns from row 1:
 
 | NIC | Student Name | District Rank | Island Rank | Z-Score | Subject Stream | ICT Grade |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -54,7 +56,7 @@ For a NIC-only workbook, the result fields start blank. The subject is always `I
 
 The uploaded workbook is saved in private Vercel Blob storage. Results are committed to Neon first, then written back to **the same uploaded Blob pathname**. There is no separate regenerated result workbook. Existing deployments switch back to the uploaded workbook on the next save, Sync or Excel download.
 
-Only result values in B:G of the first worksheet are replaced. NIC cells, existing title/header labels, blank rows, duplicate rows and other worksheets remain in place. Empty, unmerged header cells are filled with the seven output column names. The implementation patches the worksheet XML inside the Excel ZIP instead of recreating the workbook, preserving styles, widths, heights, number formats, drawings, macros and other workbook parts. `.xlsm` files retain their extension and macro content. Values from the results service are written as literal text.
+Only result values in B:G of the first worksheet are replaced. NIC cells, existing title/header labels, blank rows, duplicate rows and other worksheets remain in place. For files marked as having a title/header, empty, unmerged header cells are filled with the seven output column names. Headerless files keep the first student in row 1; no title row is inserted, and results are written into B1:G1 for that student. The implementation patches the worksheet XML inside the Excel ZIP instead of recreating the workbook, preserving styles, widths, heights, number formats, drawings, macros and other workbook parts. `.xlsm` files retain their extension and macro content. Values from the results service are written as literal text.
 
 A PostgreSQL per-file row lock serializes Blob updates and their revision bookkeeping so concurrent saves cannot overwrite newer results. The lock covers only saving, never manual CAPTCHA completion. Private Blob reads use Vercel's documented `cache=0` option to read the latest overwrite rather than a stale CDN copy.
 
@@ -101,7 +103,7 @@ For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a PostgreSQL te
 py -m unittest -v test_store
 ```
 
-The integration suite creates and removes an isolated schema. It tests simultaneous claims, duplicate NICs, repeated requests, lease expiry, stale writers, heartbeats, partial merges, terminal invalid records, shared completion status, and serialized overwrites of the uploaded workbook, preservation of formatting and other Excel ZIP parts, recovery after Blob failure, saved/completed row filters, completed-file browsing, and persistence of the admin setting. It never uses the app's `DATABASE_URL` as a test fallback.
+The integration suite creates and removes an isolated schema. It tests simultaneous claims, duplicate NICs, repeated requests, lease expiry, stale writers, heartbeats, partial merges, terminal invalid records, shared completion status, and serialized overwrites of the uploaded workbook, preservation of formatting and other Excel ZIP parts, recovery after Blob failure, saved/completed row filters, completed-file browsing, persistence of the admin setting, per-file title detection, first-row results in headerless workbooks, and upgrades from the previous database schema. It never uses the app's `DATABASE_URL` as a test fallback.
 
 The old desktop app remains available separately:
 

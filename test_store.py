@@ -162,8 +162,43 @@ class PostgresQueueTests(unittest.TestCase):
         self.assertTrue(fresh.get_settings()['official_page_enabled'])
         fresh.set_settings(False);self.assertFalse(self.store.get_settings()['official_page_enabled'])
 
-    def blob(self, nics):
-        book=Workbook();book.active.append(['Class list'])
+    def test_title_flag_is_persisted_per_file_and_used_to_update_blob(self):
+        import app
+        nics=['200012345678','912345678V'];file_id=uuid4()
+        records=[record(nic) for nic in nics]
+        created=self.store.create_file(file_id,'no-title.xlsx','2025',{'url':'https://test/original','pathname':'original'},records,has_title_row=False)
+        self.assertFalse(created['has_title_row']);self.assertFalse(self.store.metadata(file_id)['has_title_row'])
+        self.assertFalse(self.store.list_files()[0]['has_title_row'])
+        blobs=self.blob(nics,has_title_row=False)
+        assigned=self.store.claim(file_id,'worker')
+        self.assertEqual(assigned['nic'],nics[0])
+        self.store.finish(file_id,assigned['id'],'worker',assigned['lease_token'],complete(assigned['nic']))
+        self.assertTrue(app.publish_snapshot(self.store,blobs,file_id))
+        book=load_workbook(io.BytesIO(blobs.get.return_value));self.addCleanup(book.close)
+        self.assertEqual(book.active['A1'].value,nics[0]);self.assertEqual(book.active['G1'].value,'A')
+        self.assertEqual(book.active['A2'].value,nics[1]);self.assertEqual(book.active.max_row,2)
+        # A different file can still have titles in the same workspace.
+        with_title=self.file(['200112345678'])
+        self.assertTrue(self.store.metadata(with_title)['has_title_row'])
+
+    def test_migration_marks_existing_files_as_titled_once(self):
+        existing=self.file(['200012345678'])
+        # This suite owns an isolated disposable schema. Simulate the schema
+        # used before has_title_row existed, with a file already uploaded.
+        with self.store.transaction() as conn:
+            conn.execute('ALTER TABLE result_files DROP COLUMN has_title_row')
+        migrated=PostgresStore(self.store.dsn);migrated.initialize()
+        self.assertTrue(migrated.metadata(existing)['has_title_row'])
+        new=uuid4()
+        migrated.create_file(new,'no-title.xlsx','2025',{'url':'https://test/new','pathname':'new'},[record('912345678V')],has_title_row=False)
+        # Repeated startup must not mark future headerless files as titled.
+        restarted=PostgresStore(self.store.dsn);restarted.initialize()
+        self.assertTrue(restarted.metadata(existing)['has_title_row'])
+        self.assertFalse(restarted.metadata(new)['has_title_row'])
+
+    def blob(self, nics, has_title_row=True):
+        book=Workbook()
+        if has_title_row:book.active.append(['Class list'])
         for nic in nics:book.active.append([nic])
         book.active.column_dimensions['B'].width=42
         data=io.BytesIO();book.save(data);book.close()

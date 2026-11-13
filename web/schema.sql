@@ -2,6 +2,7 @@ CREATE TABLE IF NOT EXISTS result_files (
     id UUID PRIMARY KEY,
     name TEXT NOT NULL,
     exam_year TEXT NOT NULL,
+    has_title_row BOOLEAN NOT NULL DEFAULT TRUE,
     source_url TEXT NOT NULL,
     source_path TEXT NOT NULL,
     revision BIGINT NOT NULL DEFAULT 0,
@@ -10,6 +11,10 @@ CREATE TABLE IF NOT EXISTS result_files (
     excel_path TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Existing uploads used row 1 as a title before this flag was introduced.
+-- Adding the column backfills TRUE once; reruns preserve headerless uploads.
+ALTER TABLE result_files ADD COLUMN IF NOT EXISTS has_title_row BOOLEAN NOT NULL DEFAULT TRUE;
+
 CREATE TABLE IF NOT EXISTS result_items (
     id UUID PRIMARY KEY,
     file_id UUID NOT NULL REFERENCES result_files(id) ON DELETE CASCADE,

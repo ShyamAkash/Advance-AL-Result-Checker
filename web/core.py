@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import posixpath
+from dataclasses import dataclass
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 
@@ -45,7 +46,13 @@ def _merged_ranges(sheet):
         '{*}mergeCells/{*}mergeCell')]
 
 
-def import_records(content: bytes) -> list[dict]:
+@dataclass(frozen=True)
+class WorkbookImport:
+    records: list[dict]
+    has_title_row: bool
+
+
+def import_workbook(content: bytes) -> WorkbookImport:
     if len(content) > MAX_UPLOAD_BYTES:
         raise ValueError('The workbook must be smaller than 3 MB.')
     try:
@@ -61,27 +68,34 @@ def import_records(content: bytes) -> list[dict]:
         records = []
         sheet = book.worksheets[0]
         header = next(sheet.iter_rows(min_row=1, max_row=1, min_col=1, max_col=7, values_only=True))
-        full_header = [str(value or '').strip() for value in header] == COLUMNS
-        # Row 1 is always the title/header, regardless of its wording.
-        for index, row in enumerate(sheet.iter_rows(min_row=2, min_col=1, max_col=7, values_only=True), 2):
+        # Detect once at upload. Subsequent writes use the stored file flag.
+        has_title_row = not valid_nic(normalize_nic(header[0]))
+        start_row = 2 if has_title_row else 1
+        result_headers = [str(value or '').strip() for value in header[1:]] == COLUMNS[1:]
+        read_results = not has_title_row or result_headers
+        for index, row in enumerate(sheet.iter_rows(min_row=start_row, min_col=1, max_col=7, values_only=True), start_row):
             nic = normalize_nic(row[0])
             if not nic:
                 continue
             if any(left <= 7 and right >= 2 and top <= index <= bottom
                    for left, top, right, bottom in merges):
-                raise ValueError('Unmerge result cells in columns B:G below the title row.')
+                raise ValueError('Unmerge result cells in columns B:G in NIC rows.')
             record = {column: '' for column in COLUMNS}
             record['NIC'] = nic
-            if full_header:
+            if read_results:
                 record.update({column: text(row[index]) for index, column in enumerate(COLUMNS[1:], 1)})
             records.append(record)
             if len(records) > MAX_ROWS:
                 raise ValueError(f'Import up to {MAX_ROWS:,} NICs at a time.')
         if not records:
             raise ValueError('No NICs in column A.')
-        return records
+        return WorkbookImport(records=records, has_title_row=has_title_row)
     finally:
         book.close()
+
+
+def import_records(content: bytes) -> list[dict]:
+    return import_workbook(content).records
 
 
 def import_nics(content: bytes) -> list[str]:
@@ -160,7 +174,7 @@ def export_workbook(rows: list[dict]) -> bytes:
     return output.getvalue()
 
 
-def update_workbook(content: bytes, records: list[dict]) -> bytes:
+def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=True) -> bytes:
     """Patch values in the first worksheet; preserve all other OOXML parts.
 
     Editing the ZIP's worksheet XML avoids reserializing styles, drawings,
@@ -169,10 +183,11 @@ def update_workbook(content: bytes, records: list[dict]) -> bytes:
     if len(records) > MAX_ROWS:
         raise ValueError('Too many rows to update.')
     values = {normalize_nic(record['NIC']): record for record in records}
+    start_row = 2 if has_title_row else 1
     book = load_workbook(BytesIO(content), read_only=True, data_only=True)
     try:
         positions = [(index, normalize_nic(row[0])) for index, row in enumerate(
-            book.worksheets[0].iter_rows(min_row=2, min_col=1, max_col=1, values_only=True), 2)
+            book.worksheets[0].iter_rows(min_row=start_row, min_col=1, max_col=1, values_only=True), start_row)
             if normalize_nic(row[0]) in values]
     finally:
         book.close()
@@ -218,18 +233,21 @@ def update_workbook(content: bytes, records: list[dict]) -> bytes:
                 node.text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]', '', text(value))[:32000]
                 cell.insert(0, inline)
 
-        # Retain existing title/header labels, including merged titles.
-        first = rows.get(1)
-        for column, label in enumerate(COLUMNS, 1):
-            address = get_column_letter(column)+'1'
-            cell = next((c for c in first if c.get('r') == address), None) if first is not None else None
-            if not merged(column, 1) and (cell is None or not any(
-                    c.tag in {tag('v'), tag('is'), tag('f')} for c in cell)):
-                write(1, column, label)
+        # A headerless file keeps its first student in row 1. Never insert a
+        # header or redetect the layout when writing saved results.
+        if has_title_row:
+            # Retain existing title/header labels, including merged titles.
+            first = rows.get(1)
+            for column, label in enumerate(COLUMNS, 1):
+                address = get_column_letter(column)+'1'
+                cell = next((c for c in first if c.get('r') == address), None) if first is not None else None
+                if not merged(column, 1) and (cell is None or not any(
+                        c.tag in {tag('v'), tag('is'), tag('f')} for c in cell)):
+                    write(1, column, label)
         for index, nic in positions:
             for column, label in enumerate(COLUMNS[1:], 2):
                 if merged(column, index):
-                    raise ValueError('Unmerge result cells in columns B:G below the title row.')
+                    raise ValueError('Unmerge result cells in columns B:G in NIC rows.')
                 write(index, column, values[nic].get(label, ''))
         dimension = sheet.find('s:dimension', ns)
         if dimension is not None:

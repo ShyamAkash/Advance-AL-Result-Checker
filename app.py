@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from web.blobs import VercelBlobs, XLSX_TYPE, XLSM_TYPE
-from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_records
+from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_workbook
 from web.official import OfficialError, fetch_official
 from web.store import LeaseLost, MissingFile, PostgresStore, StorageNotConfigured
 
@@ -196,7 +196,7 @@ def publish_snapshot(store, blobs, file_id):
         # Existing deployments may still point at a generated result snapshot.
         if file['excel_revision'] >= file['revision'] and file['excel_path'] == file['source_path']:
             return True
-        content = update_workbook(blobs.get(file['source_url']), records)
+        content = update_workbook(blobs.get(file['source_url']), records, has_title_row=file['has_title_row'])
         blob = blobs.put(file['source_path'], content, workbook_type(file['name']), overwrite=True)
         store.mark_workbook(conn, file_id, file['revision'], blob)
     return True
@@ -222,7 +222,7 @@ async def upload_file(file: UploadFile=File(...), year: str=Form('2025'),
         raise HTTPException(400, 'Invalid year.')
     content=await file.read(MAX_UPLOAD_BYTES+1)
     try:
-        records=await run_in_threadpool(import_records,content)
+        imported=await run_in_threadpool(import_workbook,content)
     except Exception as exc:
         raise HTTPException(400,str(exc) if isinstance(exc,ValueError) else 'Invalid Excel file.') from None
     blobs.ready()
@@ -234,7 +234,7 @@ async def upload_file(file: UploadFile=File(...), year: str=Form('2025'),
     except Exception:
         raise HTTPException(503,'Could not save upload to Blob.') from None
     try:
-        result=await run_in_threadpool(store.create_file,file_id,name,year,source,records)
+        result=await run_in_threadpool(store.create_file,file_id,name,year,source,imported.records,has_title_row=imported.has_title_row)
     except Exception:
         try: await run_in_threadpool(blobs.delete,source['pathname'])
         except Exception: pass
@@ -321,7 +321,7 @@ def download_excel(file_id: UUID,session=Depends(authenticated),store=Depends(ge
         # Patch the uploaded workbook in memory, preserving the same formatting.
         _,records=store.snapshot(file_id)
         try:
-            content=update_workbook(content,records)
+            content=update_workbook(content,records,has_title_row=file['has_title_row'])
         except Exception:
             raise HTTPException(503,'Workbook update unavailable.') from None
     return StreamingResponse(io.BytesIO(content),media_type=workbook_type(file['name']),

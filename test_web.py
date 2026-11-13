@@ -41,6 +41,34 @@ class CoreTests(unittest.TestCase):
     def test_row_limit(self):
         with patch.object(core,'MAX_ROWS',2),self.assertRaises(ValueError):core.import_nics(workbook([['Title'],[NIC],[NIC],[NIC]]))
 
+    def test_detects_layout_for_each_upload(self):
+        with_title=core.import_workbook(workbook([['Class list'],[NIC]]))
+        without_title=core.import_workbook(workbook([[NIC],['912345678V']]))
+        self.assertTrue(with_title.has_title_row);self.assertEqual(len(with_title.records),1)
+        self.assertFalse(without_title.has_title_row);self.assertEqual(len(without_title.records),2)
+        self.assertTrue(core.import_workbook(workbook([['NIC'],[NIC]])).has_title_row)
+
+    def test_normalized_old_numeric_and_leading_zero_nics_start_in_row_one(self):
+        for nic in [200012345678,' 912-345678v ','001234567890']:
+            imported=core.import_workbook(workbook([[nic]]))
+            self.assertFalse(imported.has_title_row)
+            self.assertEqual(imported.records[0]['NIC'],core.normalize_nic(nic))
+
+    def test_blank_first_row_keeps_later_nics(self):
+        imported=core.import_workbook(workbook([[None],[NIC]]))
+        self.assertTrue(imported.has_title_row);self.assertEqual(imported.records[0]['NIC'],NIC)
+
+    def test_headerless_first_row_counts_toward_import_limit(self):
+        with patch.object(core,'MAX_ROWS',1),self.assertRaises(ValueError):
+            core.import_workbook(workbook([[NIC],['912345678V']]))
+
+    def test_existing_values_in_both_layouts_can_resume(self):
+        record=[NIC,'Student','15','120','2.3456','Physical Science','A']
+        for rows in [[record],[core.COLUMNS,record],[['Class list',*core.COLUMNS[1:]],record]]:
+            imported=core.import_workbook(workbook(rows))
+            self.assertEqual(imported.records[0]['ICT Grade'],'A')
+            self.assertEqual(imported.records[0]['Student Name'],'Student')
+
     def test_structured_result(self):
         result=core.normalize_result(RESULT,NIC,'2025')
         self.assertEqual(result['status'],'complete')
@@ -83,8 +111,8 @@ class CoreTests(unittest.TestCase):
 
 
 class WorkbookUpdateTests(unittest.TestCase):
-    def test_first_row_always_skipped_even_when_it_looks_like_a_nic(self):
-        self.assertEqual(core.import_nics(workbook([[NIC],['912345678V']])), ['912345678V'])
+    def test_first_row_nic_is_imported_instead_of_skipped(self):
+        self.assertEqual(core.import_nics(workbook([[NIC],['912345678V']])), [NIC,'912345678V'])
 
     def test_styles_layout_blank_rows_duplicates_and_other_parts_survive(self):
         from openpyxl.styles import Font, PatternFill, Border, Side, Alignment
@@ -122,6 +150,37 @@ class WorkbookUpdateTests(unittest.TestCase):
         self.assertEqual(sheet.freeze_panes,'B2');self.assertEqual(sheet.auto_filter.ref,'A1:H5')
         self.assertTrue(sheet.print_options.horizontalCentered);self.assertIn('I1:J1',sheet.merged_cells)
         self.assertEqual(result.active.title,'Notes');self.assertEqual(result['Notes']['A1'].value,'=Students!H2')
+
+    def test_headerless_updates_row_one_without_inserting_headers(self):
+        from openpyxl.styles import Font
+        book=Workbook();sheet=book.active;sheet.append(['001234567890']);sheet.append([None,'Keep blank row']);sheet.append([NIC]);sheet.append(['001234567890'])
+        sheet['B1'].font=Font(bold=True,name='Arial');sheet.row_dimensions[1].height=42
+        sheet.column_dimensions['B'].width=43;book.create_sheet('Notes')['A1']='Keep notes'
+        data=io.BytesIO();book.save(data);book.close()
+        rows=[{'NIC':'001234567890','Student Name':'First Student','ICT Grade':'A'},{'NIC':NIC,'Student Name':'Second Student'}]
+        updated=core.update_workbook(data.getvalue(),rows,has_title_row=False)
+        result=load_workbook(io.BytesIO(updated));self.addCleanup(result.close);sheet=result.active
+        self.assertEqual(sheet.max_row,4);self.assertEqual(sheet['A1'].value,'001234567890')
+        self.assertEqual(sheet['B1'].value,'First Student');self.assertEqual(sheet['G1'].value,'A')
+        self.assertTrue(sheet['B1'].font.bold);self.assertEqual(sheet.row_dimensions[1].height,42)
+        self.assertEqual(sheet.column_dimensions['B'].width,43);self.assertEqual(sheet['B2'].value,'Keep blank row')
+        self.assertEqual(sheet['B3'].value,'Second Student');self.assertEqual(sheet['B4'].value,'First Student')
+        self.assertEqual(result['Notes']['A1'].value,'Keep notes')
+        imported=core.import_workbook(updated)
+        self.assertFalse(imported.has_title_row);self.assertEqual(imported.records[0]['ICT Grade'],'A')
+
+    def test_stored_title_flag_is_used_even_when_a1_looks_like_a_nic(self):
+        original=workbook([[NIC],['912345678V']])
+        updated=core.update_workbook(original,[{'NIC':NIC,'Student Name':'Do not write into title'},{'NIC':'912345678V','Student Name':'Student'}],has_title_row=True)
+        book=load_workbook(io.BytesIO(updated));self.addCleanup(book.close)
+        self.assertEqual(book.active['A1'].value,NIC);self.assertEqual(book.active['B1'].value,'Student Name')
+        self.assertEqual(book.active['B2'].value,'Student')
+
+    def test_first_row_result_merges_are_rejected_for_headerless_files(self):
+        book=Workbook();book.active.append([NIC]);book.active.merge_cells('B1:C1')
+        data=io.BytesIO();book.save(data);book.close()
+        with self.assertRaisesRegex(ValueError,'Unmerge result cells'):
+            core.import_workbook(data.getvalue())
 
     def test_merged_title_is_preserved(self):
         book=Workbook();book.active.merge_cells('A1:G1');book.active['A1']='Class list';book.active['A2']=NIC
@@ -213,6 +272,26 @@ class AuthAndApiTests(unittest.TestCase):
         self.assertEqual(self.blobs.put.call_args.args[1],data)
         self.assertTrue(self.blobs.put.call_args.args[0].startswith('uploads/'))
         self.assertEqual(self.store.create_file.call_args.args[-1][0]['NIC'],NIC)
+        self.assertTrue(self.store.create_file.call_args.kwargs['has_title_row'])
+
+    def test_headerless_upload_saves_its_detected_layout_and_first_nic(self):
+        self.signin(True)
+        response=self.client.post('/api/admin/files',files={'file':('without-header.xlsx',workbook([[NIC],['912345678V']]))})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertFalse(self.store.create_file.call_args.kwargs['has_title_row'])
+        self.assertEqual([row['NIC'] for row in self.store.create_file.call_args.args[-1]],[NIC,'912345678V'])
+
+    def test_headerless_partial_download_uses_the_stored_layout(self):
+        self.signin()
+        self.store.metadata.return_value={'has_title_row':False,'name':'Class.xlsx','source_url':'https://test/private'}
+        self.blobs.get.return_value=workbook([[NIC],['912345678V']])
+        self.store.snapshot.return_value=({},[{'NIC':NIC,'Student Name':'First Student','ICT Grade':'A'},{'NIC':'912345678V'}])
+        with patch.object(server,'try_snapshot',return_value=False):
+            response=self.client.get(f'/api/files/{self.file_id}/excel')
+        self.assertEqual(response.status_code,200,response.text)
+        book=load_workbook(io.BytesIO(response.content));self.addCleanup(book.close)
+        self.assertEqual(book.active['A1'].value,NIC);self.assertEqual(book.active['B1'].value,'First Student')
+        self.assertEqual(book.active['G1'].value,'A');self.assertEqual(book.active['A2'].value,'912345678V')
 
     def test_failed_blob_upload_does_not_create_database_file(self):
         self.signin(True);self.blobs.put.side_effect=RuntimeError('no Blob')
@@ -228,7 +307,7 @@ class AuthAndApiTests(unittest.TestCase):
 
     def test_excel_download_reads_updated_blob_with_original_filename(self):
         self.signin(True);data=workbook([['NIC'],[NIC]])
-        self.store.metadata.return_value={'name':'Class results.xlsm','source_url':'https://test/private','source_path':'private'}
+        self.store.metadata.return_value={'has_title_row':True,'name':'Class results.xlsm','source_url':'https://test/private','source_path':'private'}
         self.blobs.get.return_value=data
         response=self.client.get(f'/api/admin/files/{self.file_id}/excel')
         self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.content,data)
@@ -242,7 +321,7 @@ class AuthAndApiTests(unittest.TestCase):
         book.active.column_dimensions['B'].width=43;book.create_sheet('Notes')['A1']='Keep me'
         template=io.BytesIO();book.save(template);book.close()
         self.blobs.get.return_value=template.getvalue()
-        self.store.metadata.return_value={'name':'Class.xlsx','source_url':'https://test/private','source_path':'private'}
+        self.store.metadata.return_value={'has_title_row':True,'name':'Class.xlsx','source_url':'https://test/private','source_path':'private'}
         self.store.snapshot.return_value=({},[{'NIC':NIC,'Student Name':'Saved Student','ICT Grade':'A'}])
         with patch.object(server,'try_snapshot',return_value=False):
             response=self.client.get(f'/api/files/{self.file_id}/excel')
@@ -255,14 +334,14 @@ class AuthAndApiTests(unittest.TestCase):
 
     def test_user_can_download_partial_excel_without_admin_access(self):
         self.signin();data=workbook([['NIC'],[NIC,'Saved Student']])
-        self.store.metadata.return_value={'name':'partial.xlsx','source_url':'https://test/private','source_path':'private'}
+        self.store.metadata.return_value={'has_title_row':True,'name':'partial.xlsx','source_url':'https://test/private','source_path':'private'}
         self.blobs.get.return_value=data
         response=self.client.get(f'/api/files/{self.file_id}/excel')
         self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.content,data)
         self.assertIn('partial.xlsx',response.headers['content-disposition'])
 
     def test_download_still_reports_a_missing_blob(self):
-        self.signin();self.store.metadata.return_value={'name':'partial.xlsx','source_url':'https://test/private'}
+        self.signin();self.store.metadata.return_value={'has_title_row':True,'name':'partial.xlsx','source_url':'https://test/private'}
         self.blobs.get.side_effect=RuntimeError('offline')
         self.assertEqual(self.client.get(f'/api/files/{self.file_id}/excel').status_code,503)
 
