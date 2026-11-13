@@ -25,7 +25,7 @@ def valid_nic(value: str) -> bool:
     return bool(re.fullmatch(r'(?:[0-9]{12}|[0-9]{9}[VX])', value))
 
 
-def import_nics(content: bytes) -> list[str]:
+def import_records(content: bytes) -> list[dict]:
     if len(content) > MAX_UPLOAD_BYTES:
         raise ValueError('The workbook must be smaller than 3 MB.')
     try:
@@ -34,23 +34,36 @@ def import_nics(content: bytes) -> list[str]:
                 raise ValueError('This workbook expands beyond the supported size.')
         book = load_workbook(BytesIO(content), read_only=True, data_only=True)
     except (BadZipFile, KeyError, OSError) as exc:
-        raise ValueError('This is not a readable .xlsx or .xlsm workbook.') from exc
+        raise ValueError('Upload an .xlsx or .xlsm workbook.') from exc
     try:
-        nics = []
-        for row in book.worksheets[0].iter_rows(min_col=1, max_col=1, values_only=True):
+        records = []
+        first = True
+        full_header = False
+        for row in book.worksheets[0].iter_rows(min_col=1, max_col=7, values_only=True):
             nic = normalize_nic(row[0])
             if not nic:
                 continue
-            if not nics and nic in {'NIC', 'NICNUMBER', 'NICNUMBERS'}:
+            if first and nic in {'NIC', 'NICNUMBER', 'NICNUMBERS'}:
+                full_header = [str(value or '').strip() for value in row] == COLUMNS
+                first = False
                 continue
-            nics.append(nic)
-            if len(nics) > MAX_ROWS:
+            first = False
+            record = {column: '' for column in COLUMNS}
+            record['NIC'] = nic
+            if full_header:
+                record.update({column: text(row[index]) for index, column in enumerate(COLUMNS[1:], 1)})
+            records.append(record)
+            if len(records) > MAX_ROWS:
                 raise ValueError(f'Import up to {MAX_ROWS:,} NICs at a time.')
-        if not nics:
-            raise ValueError('Put NIC numbers in column A of the first worksheet.')
-        return nics
+        if not records:
+            raise ValueError('No NICs in column A.')
+        return records
     finally:
         book.close()
+
+
+def import_nics(content: bytes) -> list[str]:
+    return [record['NIC'] for record in import_records(content)]
 
 
 def text(value) -> str:
@@ -116,7 +129,7 @@ def export_workbook(rows: list[dict]) -> bytes:
     from openpyxl.styles import Font, PatternFill, Alignment
     for cell in sheet[1]:
         cell.font = Font(bold=True, color='FFFFFF')
-        cell.fill = PatternFill('solid', fgColor='176854')
+        cell.fill = PatternFill('solid', fgColor='FF0000')
         cell.alignment = Alignment(vertical='center')
     sheet.row_dimensions[1].height = 27
     output = BytesIO()

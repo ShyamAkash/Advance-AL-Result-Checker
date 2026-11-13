@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import os
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import UUID, uuid4
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from web.core import COLUMNS, valid_nic
+
+LEASE_SECONDS = 300
+SCHEMA = Path(__file__).with_name('schema.sql').read_text()
+
+
+class StorageNotConfigured(Exception):
+    pass
+
+
+class MissingFile(Exception):
+    pass
+
+
+class LeaseLost(Exception):
+    pass
+
+
+def clean_data(nic: str, data: dict | None = None):
+    data = data or {}
+    return {column: nic if column == 'NIC' else str(data.get(column) or '').strip()[:32000] for column in COLUMNS}
+
+
+def data_status(data):
+    if all(data.get(column) for column in COLUMNS[1:]):
+        return 'complete'
+    return 'partial' if any(data.get(column) for column in COLUMNS[1:]) else 'pending'
+
+
+FILE_SUMMARY = '''
+SELECT f.id,f.name,f.exam_year,f.revision,f.excel_revision,f.created_at,
+    count(i.id)::int AS total,
+    count(*) FILTER (WHERE i.status='complete')::int AS complete,
+    count(*) FILTER (WHERE i.status='invalid')::int AS invalid,
+    count(*) FILTER (WHERE i.status='partial')::int AS partial,
+    count(*) FILTER (WHERE i.status='error')::int AS errors,
+    count(*) FILTER (WHERE i.status IN ('pending','partial','error'))::int AS remaining,
+    count(*) FILTER (WHERE i.lease_until>clock_timestamp())::int AS active
+FROM result_files f JOIN result_items i ON i.file_id=f.id
+'''
+
+
+def public_file(row):
+    row = dict(row)
+    row['id'] = str(row['id'])
+    row['done'] = row['complete'] + row['invalid']
+    row['status'] = 'complete' if not row['remaining'] else 'partial' if row['done'] or row['partial'] else 'incomplete'
+    row['excel_synced'] = row['excel_revision'] >= row['revision']
+    return row
+
+
+def public_item(row):
+    if row is None:
+        return None
+    return {'id': str(row['id']), 'nic': row['nic'], 'values': row['data'],
+            'status': row['status'], 'note': row['note'],
+            'lease_token': str(row['lease_token']) if row.get('lease_token') else None,
+            'lease_until': row.get('lease_until')}
+
+
+class PostgresStore:
+    def __init__(self, dsn=None):
+        self._dsn = dsn
+        self._initialized = False
+        self._init_lock = threading.Lock()
+
+    @property
+    def dsn(self):
+        value = self._dsn or os.environ.get('DATABASE_URL')
+        if not value:
+            raise StorageNotConfigured('Set DATABASE_URL.')
+        return value
+
+    def connect(self):
+        return psycopg.connect(self.dsn, connect_timeout=10, row_factory=dict_row,
+                               prepare_threshold=None, application_name='results-desk')
+
+    def initialize(self):
+        if self._initialized:
+            return
+        with self._init_lock:
+            if self._initialized:
+                return
+            with self.connect() as conn:
+                conn.execute('SELECT pg_advisory_xact_lock(7639041202671)')
+                conn.execute(SCHEMA, prepare=False)
+            self._initialized = True
+
+    @contextmanager
+    def transaction(self, snapshot=False):
+        self.initialize()
+        with self.connect() as conn:
+            if snapshot:
+                conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
+            yield conn
+
+    def create_file(self, file_id, name, year, source, records):
+        # A unique item for each NIC prevents duplicate rows being handed to
+        # different workers. The original row order is retained separately.
+        items = {}
+        for position, record in enumerate(records):
+            nic = record['NIC']
+            data = clean_data(nic, record)
+            if nic in items:
+                existing = items[nic]['data']
+                existing.update({k: v for k, v in data.items() if v})
+            else:
+                items[nic] = {'id': uuid4(), 'position': position, 'data': data}
+        with self.transaction() as conn:
+            conn.execute('INSERT INTO result_files(id,name,exam_year,source_url,source_path) VALUES (%s,%s,%s,%s,%s)',
+                         (file_id, name, year, source['url'], source['pathname']))
+            with conn.cursor() as cur:
+                cur.executemany('''INSERT INTO result_items(id,file_id,nic,position,data,status,note)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s)''',
+                    [(item['id'], file_id, nic, item['position'], Jsonb(item['data']),
+                      data_status(item['data']) if valid_nic(nic) else 'invalid',
+                      '' if valid_nic(nic) else 'Invalid NIC.') for nic, item in items.items()])
+                cur.executemany('INSERT INTO result_file_rows(file_id,ordinal,nic) VALUES (%s,%s,%s)',
+                                [(file_id, i, record['NIC']) for i, record in enumerate(records)])
+        return self.get_file(file_id)
+
+    def list_files(self, admin=False):
+        with self.transaction() as conn:
+            query = FILE_SUMMARY + ' GROUP BY f.id '
+            if not admin:
+                query += " HAVING count(*) FILTER (WHERE i.status IN ('pending','partial','error'))>0 "
+            rows = conn.execute(query + ' ORDER BY f.created_at DESC').fetchall()
+        return [public_file(row) for row in rows]
+
+    def get_file(self, file_id):
+        with self.transaction() as conn:
+            row = conn.execute(FILE_SUMMARY + ' WHERE f.id=%s GROUP BY f.id', (file_id,)).fetchone()
+        if not row:
+            raise MissingFile
+        return public_file(row)
+
+    def rows(self, file_id, offset=0, limit=50):
+        self.get_file(file_id)
+        with self.transaction() as conn:
+            rows = conn.execute('''SELECT id,nic,data,status,note FROM result_items
+                WHERE file_id=%s ORDER BY position LIMIT %s OFFSET %s''', (file_id, limit, offset)).fetchall()
+        return [public_item(row) for row in rows]
+
+    def claim(self, file_id, owner):
+        with self.transaction() as conn:
+            if not conn.execute('SELECT 1 FROM result_files WHERE id=%s', (file_id,)).fetchone():
+                raise MissingFile
+            # Serialise duplicate requests from one tab without locking other
+            # workers. Transaction locks are compatible with Neon pooling.
+            conn.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))', (owner,))
+            conn.execute('''UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL
+                WHERE lease_owner=%s AND (file_id<>%s OR lease_until<=clock_timestamp())''', (owner, file_id))
+            current = conn.execute('''SELECT * FROM result_items WHERE file_id=%s AND lease_owner=%s
+                AND lease_until>clock_timestamp() FOR UPDATE''', (file_id, owner)).fetchone()
+            if current:
+                return public_item(current)
+            token = uuid4()
+            row = conn.execute('''WITH next_item AS (
+                SELECT id FROM result_items WHERE file_id=%s
+                  AND status IN ('pending','partial','error') AND next_attempt_at<=clock_timestamp()
+                  AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+                ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'error' THEN 1 ELSE 2 END,position
+                FOR UPDATE SKIP LOCKED LIMIT 1
+            ) UPDATE result_items i SET lease_owner=%s,lease_token=%s,
+                lease_until=clock_timestamp()+(%s * interval '1 second')
+              FROM next_item n WHERE i.id=n.id RETURNING i.*''',
+              (file_id, owner, token, LEASE_SECONDS)).fetchone()
+            return public_item(row)
+
+    def lease(self, file_id, item_id, owner, token):
+        with self.transaction() as conn:
+            row = conn.execute('''UPDATE result_items SET lease_until=clock_timestamp()+(%s * interval '1 second')
+                WHERE id=%s AND file_id=%s AND lease_owner=%s AND lease_token=%s
+                    AND lease_until>clock_timestamp() RETURNING *''',
+                (LEASE_SECONDS, item_id, file_id, owner, token)).fetchone()
+            if not row:
+                raise LeaseLost
+            return public_item(row)
+
+    def release(self, file_id, item_id, owner, token, defer=False):
+        with self.transaction() as conn:
+            row = conn.execute('''UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL,
+                next_attempt_at=CASE WHEN %s THEN clock_timestamp()+interval '30 seconds' ELSE next_attempt_at END
+                WHERE id=%s AND file_id=%s AND lease_owner=%s AND lease_token=%s RETURNING id''',
+                (defer, item_id, file_id, owner, token)).fetchone()
+            return bool(row)
+
+    def release_session(self, session_id):
+        with self.transaction() as conn:
+            conn.execute('UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL WHERE lease_owner LIKE %s',
+                         (session_id+':%',))
+
+    def finish(self, file_id, item_id, owner, token, result=None, error=None, invalid=False):
+        with self.transaction() as conn:
+            row = conn.execute('''SELECT * FROM result_items WHERE id=%s AND file_id=%s AND lease_owner=%s
+                AND lease_token=%s AND lease_until>clock_timestamp() FOR UPDATE''',
+                (item_id, file_id, owner, token)).fetchone()
+            if not row:
+                raise LeaseLost
+            data = clean_data(row['nic'], row['data'])
+            if result:
+                data.update({key: str(value).strip()[:32000] for key, value in result.items()
+                             if key in COLUMNS[1:] and value is not None and str(value).strip()})
+            status = 'invalid' if invalid else 'error' if error else data_status(data)
+            note = 'Invalid NIC.' if invalid else error or ('Missing: ' + ', '.join(c for c in COLUMNS[1:] if not data[c]) if status=='partial' else '')
+            updated = conn.execute('''UPDATE result_items SET data=%s,status=%s,note=%s,attempts=attempts+1,
+                lease_owner=NULL,lease_token=NULL,lease_until=NULL,
+                next_attempt_at=clock_timestamp()+(%s * interval '1 second'),updated_at=clock_timestamp()
+                WHERE id=%s RETURNING *''',
+                (Jsonb(data), status, note, 120 if status in ('partial','error') else 0, item_id)).fetchone()
+            conn.execute('UPDATE result_files SET revision=revision+1 WHERE id=%s', (file_id,))
+            return public_item(updated)
+
+    def snapshot(self, file_id):
+        with self.transaction(snapshot=True) as conn:
+            file = conn.execute('SELECT * FROM result_files WHERE id=%s', (file_id,)).fetchone()
+            if not file:
+                raise MissingFile
+            rows = conn.execute('''SELECT i.data FROM result_file_rows r JOIN result_items i
+                ON i.file_id=r.file_id AND i.nic=r.nic WHERE r.file_id=%s ORDER BY r.ordinal''', (file_id,)).fetchall()
+        return dict(file), [row['data'] for row in rows]
+
+    def metadata(self, file_id):
+        with self.transaction() as conn:
+            row = conn.execute('SELECT * FROM result_files WHERE id=%s', (file_id,)).fetchone()
+        if not row:
+            raise MissingFile
+        return dict(row)
+
+    def mark_snapshot(self, file_id, revision, blob):
+        # Row locking makes replacing the pointer monotonic. Callers can remove
+        # the previous immutable object only after this transaction commits.
+        with self.transaction() as conn:
+            current = conn.execute('SELECT excel_revision,excel_path FROM result_files WHERE id=%s FOR UPDATE', (file_id,)).fetchone()
+            if not current:
+                raise MissingFile
+            if current['excel_revision'] >= revision:
+                return False, None
+            conn.execute('UPDATE result_files SET excel_revision=%s,excel_url=%s,excel_path=%s WHERE id=%s',
+                         (revision, blob['url'], blob['pathname'], file_id))
+            return True, current['excel_path']

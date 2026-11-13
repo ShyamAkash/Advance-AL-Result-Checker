@@ -1,65 +1,38 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#176854"><title>A/L Results Desk · ictfromabc</title>
-  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/app.js" defer></script>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#ffffff"><title>Files</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css"><script src="/static/app.js" defer></script>
 </head>
 <body>
-  <div id="toast" class="toast" role="status" hidden></div>
-  <section id="login-view" class="login-view" hidden>
-    <form id="login-form" class="login-card">
-      <span class="brand-mark">abc</span><p class="eyebrow">ICTFROMABC</p>
-      <h1>Your results workspace.</h1><p class="muted">Sign in to check and organise A/L ICT results.</p>
-      <label for="password">Workspace password</label><input id="password" type="password" required autocomplete="current-password">
-      <button class="primary" type="submit">Open workspace <span><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10"/></svg></span></button><p id="login-error" class="error" role="alert"></p>
-    </form>
-  </section>
-  <div id="workspace" hidden>
-    <header class="topbar"><a class="brand" href="/"><span class="brand-mark">abc</span><span>ictfromabc<span class="brand-sub">RESULTS DESK</span></span></a>
-      <div class="top-actions"><span id="save-state" class="save-state" role="status">Saved on this device</span><button id="logout" class="text-button" hidden>Sign out</button></div>
-    </header>
-    <main>
-      <section class="page-heading"><div><p class="eyebrow">G.C.E. ADVANCED LEVEL</p><h1>Every result. In one place.</h1><p class="muted">Import NICs, verify each student, and leave with an organised ICT results sheet.</p></div><div class="year-chip"><span class="dot"></span><span id="year-label">2025 · After rescrutiny</span></div></section>
-      <section class="stats" aria-label="Progress summary">
-        <article><span>Total students</span><strong id="count-total">0</strong><small>Your imported NIC list</small></article>
-        <article><span>Completed</span><strong id="count-complete" class="green">0</strong><small>All requested fields available</small></article>
-        <article><span>Remaining</span><strong id="count-pending">0</strong><small>Ready to check</small></article>
-        <article><span>Needs attention</span><strong id="count-attention">0</strong><small>Incomplete, failed or invalid</small></article>
-      </section>
-      <div class="work-grid">
-        <aside>
-          <section class="card import-card"><div class="section-title"><span class="step">01</span><h2>Import your list</h2></div>
-            <label class="upload-zone" id="upload-zone" for="excel-input"><span class="upload-icon"><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M12 16V4m-4 4 4-4 4 4M5 15v5h14v-5"/></svg></span><strong>Drop your Excel file here</strong><span>or choose a file</span><small>.xlsx or .xlsm · NICs in column A</small></label><input id="excel-input" type="file" accept=".xlsx,.xlsm" hidden>
-            <div id="file-meta" class="file-meta">A NIC header is optional. Blank rows are ignored.</div>
-            <div class="fixed-subject"><span class="eyebrow">SUBJECT · FIXED</span><strong>INFORMATION &amp; COMMUNICATION TECHNOLOGY</strong></div>
-            <div class="backup-actions"><button id="backup" class="secondary">Download backup</button><button id="restore" class="text-button">Restore backup</button><input id="backup-input" type="file" accept=".json,application/json" hidden></div>
-            <p class="micro">Progress saves in this browser. Use a backup to move it to another device.</p>
-          </section>
-          <section class="card help-card"><span class="eyebrow">A LITTLE LESS REPETITION</span><h3>One check, even for duplicates.</h3><p>Completed results are reused for matching NICs in this list. Verification stays manual.</p><button id="helper-guide" class="text-button">About the Chrome helper ↗</button></section>
-        </aside>
-        <div class="main-column">
-          <section class="card verification-card"><div class="section-title"><span class="step">02</span><h2>Verify &amp; collect</h2><span id="run-badge" class="badge neutral">Not started</span></div>
-            <div class="progress-track"><div id="progress-fill"></div></div>
-            <div class="active-row"><div><span class="eyebrow">CURRENT NIC</span><strong id="active-nic">Import a list to begin</strong><span id="active-position" class="muted">Your first student will appear here.</span></div><div class="run-actions"><button id="start" class="primary">Start checking <span>→</span></button><button id="pause" class="secondary" disabled>Pause</button></div></div>
-            <div class="verification-tabs" role="group" aria-label="Verification method"><button id="mode-inline" class="tab active">Verify here</button><button id="mode-helper" class="tab">Use official page <span id="helper-status" class="mini-dot"></span></button></div>
-            <div id="inline-verification" class="verification-body"><div><h3>Complete the CAPTCHA below</h3><p class="muted">Then fetch this student's result. A new verification is needed for each lookup.</p><div id="captcha"></div><p id="captcha-state" class="micro">Start checking to load verification.</p></div><button id="fetch-inline" class="primary fetch-button" disabled>Fetch result <span><svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M5 15 15 5M5 5h10v10"/></svg></span></button></div>
-            <div id="helper-verification" class="verification-body" hidden><div><h3>Verify on the official exam page</h3><p class="muted">Prepare the form, complete its CAPTCHA, then return here. Leave the official Submit button untouched.</p><div class="helper-actions"><button id="prepare-official" class="secondary">1. Prepare official page ↗</button><button id="fetch-helper" class="primary">2. Fetch verified result</button></div><p id="helper-note" class="micro">The Chrome helper must be installed and paired with this workspace.</p></div></div>
-            <div class="verification-footer"><label class="checkbox"><input id="auto-next" type="checkbox" checked> Move to the next student after each result</label><button id="skip" class="text-button" disabled>Skip this student →</button></div>
-          </section>
-          <section class="card results-card"><div class="results-header"><div><p class="eyebrow">YOUR WORKSPACE</p><h2>Student results <span id="table-count" class="muted">0</span></h2></div><button id="export" class="primary" disabled>Export Excel <span>↓</span></button></div>
-            <div class="table-tools"><input id="search" type="search" placeholder="Search NIC or student name…" aria-label="Search students"><select id="status-filter" aria-label="Filter status"><option value="all">All statuses</option><option value="pending">Pending</option><option value="complete">Completed</option><option value="partial">Incomplete</option><option value="failed">Failed</option><option value="invalid">Invalid NIC</option><option value="skipped">Skipped</option></select><button id="retry" class="secondary">Retry unfinished</button></div>
-            <div class="table-wrap"><table><thead><tr><th>NIC / Student</th><th>District rank</th><th>Island rank</th><th>Z-score</th><th>Stream</th><th>ICT</th><th>Status</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody id="results-body"></tbody></table><div id="empty-state" class="empty-state"><div class="empty-symbol">▤</div><h3>A clear view of every student.</h3><p>Upload your NIC list to get started. Your results and progress will appear here.</p></div></div>
-            <div class="table-footer"><span id="page-info">No students yet</span><div><button id="page-prev" class="icon-button" aria-label="Previous page">←</button><button id="page-next" class="icon-button" aria-label="Next page">→</button></div></div>
-          </section>
-          <details class="card activity-card"><summary>Activity <span id="last-activity" class="muted">Ready when you are</span></summary><ol id="activity-log"></ol></details>
-        </div>
-      </div>
-      <footer class="page-footer"><span>ictfromabc · A/L ICT Results Desk</span><span>Manual verification. Automatic organisation.</span></footer>
-    </main>
-  </div>
-  <dialog id="helper-dialog"><button id="close-dialog" class="dialog-close" aria-label="Close">×</button><span class="eyebrow">CHROME HELPER</span><h2>Keep verification on the official page.</h2><p>If CAPTCHA verification is unavailable on this domain, the helper connects this workspace with the official exam page in your Chrome browser.</p><ol><li>Download and extract the helper.</li><li>Open <code>chrome://extensions</code>, enable Developer mode, and select <strong>Load unpacked</strong>.</li><li>Select the extracted <strong>ict-results-helper</strong> folder.</li><li>Open the helper's toolbar popup and pair this workspace URL:</li></ol><input id="dashboard-origin" readonly aria-label="Workspace URL"><a class="primary download-link" href="/api/helper-extension.zip">Download Chrome helper ↓</a><p class="micro">The helper only relays verification to the workspace you pair. It never solves CAPTCHA or stores verification tokens.</p></dialog>
+<div id="notice" role="status" hidden></div>
+<section id="login" class="login" hidden>
+<form id="login-form"><label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required autofocus><button type="submit">Sign in</button><p id="login-error" role="alert"></p></form>
+</section>
+<main id="app" hidden>
+<nav><span></span><button id="logout" class="plain">Sign out</button></nav>
+<section id="files-view">
+<header><h1 id="page-title">Files</h1></header>
+<form id="upload-form" class="upload" hidden><input id="file" type="file" accept=".xlsx,.xlsm" required aria-label="Excel file"><input id="year" type="number" min="1900" max="2099" aria-label="Exam year" required><button id="upload" type="submit">Upload</button></form>
+<div class="table-wrap"><table><thead><tr><th>File</th><th>Progress</th><th>Status</th><th></th></tr></thead><tbody id="files-body"></tbody></table><p id="empty" hidden>No files.</p></div>
+</section>
+<section id="work-view" hidden>
+<div class="work-heading"><button id="back" class="plain">← Files</button><h1 id="file-name"></h1><span id="progress"></span></div>
+<div class="progress"><div id="progress-bar"></div></div>
+<div class="work-grid">
+<section class="check-panel"><div class="nic-line"><h2 id="nic">—</h2><span id="item-status"></span></div><div id="previous-result"></div>
+<div class="modes"><button id="mode-inline" class="plain active">CAPTCHA</button><button id="mode-helper" class="plain">Official page</button></div>
+<div id="inline-panel"><div id="captcha"></div><button id="fetch-inline" disabled>Fetch</button></div>
+<div id="helper-panel" hidden><div class="actions"><button id="prepare" disabled>Open official page ↗</button><button id="fetch-helper" disabled>Fetch</button><button id="helper-guide" class="plain">Helper</button></div></div>
+<p id="work-message" role="status"></p>
+<div class="actions bottom-actions"><button id="next" class="outline">Next NIC →</button><button id="skip" class="plain" disabled>Skip</button></div>
+</section>
+<section id="admin-results" hidden><div class="section-head"><h2>Results</h2><button id="download-results" class="plain">Excel ↓</button></div><div class="table-wrap"><table><thead><tr><th>NIC</th><th>Student Name</th><th>District Rank</th><th>Island Rank</th><th>Z-Score</th><th>Subject Stream</th><th>ICT Grade</th><th>Status</th></tr></thead><tbody id="rows-body"></tbody></table></div><div class="pagination"><button id="previous-page" class="plain">←</button><button id="next-page" class="plain">→</button></div></section>
+</div>
+</section>
+</main>
+<dialog id="helper-dialog"><div class="section-head"><h2>Chrome helper</h2><button id="close-helper" class="plain" aria-label="Close">×</button></div><ol><li><a href="/api/helper-extension.zip">Download</a> and extract.</li><li>Open <code>chrome://extensions</code>. Enable Developer mode.</li><li>Load the extracted folder.</li><li>Pair this URL in the helper popup, then reload:</li></ol><input id="origin" readonly aria-label="Workspace URL"><p>Complete the official CAPTCHA without pressing Submit. Return here and fetch.</p></dialog>
 </body>
 </html>

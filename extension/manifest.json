@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "ictfromabc Results Helper",
+  "name": "Results Helper",
   "version": "1.0.0",
   "description": "Connect a paired results workspace with manual CAPTCHA verification on the official exam page.",
   "permissions": ["storage", "tabs"],

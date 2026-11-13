@@ -3,26 +3,24 @@ import os
 import time
 import unittest
 import zipfile
-from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
-
 import app as server
-from web import core
+from web import core, official
+from web.store import PostgresStore, LeaseLost, StorageNotConfigured
 
-NIC = '200012345678'
-RESULT = {'examination':'G.C.E. A/L','year':'2025','name':'Example Student','nic':NIC,
-          'districtRank':'15','islandRank':'120','zScore':'2.3456','stream':'Physical Science',
-          'subjectResults':[{'subjectName':core.SUBJECT,'subjectResult':'A'}], 'studentInfo':[]}
-
+NIC='200012345678'
+RESULT={'year':'2025','name':'Example Student','nic':NIC,'districtRank':'15','islandRank':'120',
+        'zScore':'2.3456','stream':'Physical Science','subjectResults':[{'subjectName':core.SUBJECT,'subjectResult':'A'}],'studentInfo':[]}
 
 def workbook(rows):
     book=Workbook()
-    for row in rows: book.active.append(row)
+    for row in rows:book.active.append(row)
     output=io.BytesIO();book.save(output);book.close();return output.getvalue()
-
 
 class CoreTests(unittest.TestCase):
     def test_headerless_numeric_and_old_nics(self):
@@ -84,109 +82,198 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(sheet.auto_filter.ref,'A1:G2')
 
 
-class ApiTests(unittest.TestCase):
+class AuthAndApiTests(unittest.TestCase):
     def setUp(self):
-        env=patch.dict(os.environ,{'APP_PASSWORD':'','VERCEL':''});env.start();self.addCleanup(env.stop)
-        self.client=TestClient(server.app)
-        self.addCleanup(self.client.close)
+        env=patch.dict(os.environ,{'APP_PASSWORD':'test-user-password','ADMIN_PASSWORD':'test-admin-password','VERCEL':''})
+        env.start();self.addCleanup(env.stop)
+        self.store=MagicMock(spec=PostgresStore)
+        self.blobs=MagicMock()
+        self.blobs.put.return_value={'url':'https://test.private.blob.vercel-storage.com/test','pathname':'test'}
+        self.file_id=uuid4();self.item_id=uuid4();self.worker=uuid4();self.token=uuid4()
+        self.info={'id':str(self.file_id),'name':'test.xlsx','exam_year':'2025','total':1,'done':0,'remaining':1,'revision':0,'excel_synced':True}
+        self.item={'id':str(self.item_id),'nic':NIC,'values':{c:'' for c in core.COLUMNS},'status':'pending','note':'','lease_token':str(self.token),'lease_until':None}
+        self.store.get_file.return_value=self.info
+        self.store.list_files.return_value=[self.info]
+        self.store.claim.return_value=self.item
+        self.store.lease.return_value=self.item
+        self.store.finish.return_value={**self.item,'values':core.normalize_result(RESULT,NIC,'2025')['values'],'status':'complete'}
+        self.store.create_file.return_value=self.info
+        self.store.rows.return_value=[]
+        self.store.snapshot.return_value=({'revision':0,'excel_revision':0,'exam_year':'2025'},[])
+        server.app.dependency_overrides[server.get_store]=lambda:self.store
+        server.app.dependency_overrides[server.get_blobs]=lambda:self.blobs
+        self.addCleanup(server.app.dependency_overrides.clear)
+        self.client=TestClient(server.app,raise_server_exceptions=False);self.addCleanup(self.client.close)
+        snap=patch.object(server,'try_snapshot',return_value=True);snap.start();self.addCleanup(snap.stop)
 
-    def payload(self,**changes):return {'nic':NIC,'year':'2025','captcha_token':'human-test-token',**changes}
+    def signin(self,admin=False):
+        return self.client.post('/api/session',json={'password':'test-admin-password' if admin else 'test-user-password'})
 
-    def test_home_and_assets(self):
-        self.assertEqual(self.client.get('/').status_code,200)
-        for path in ['app.js','style.css','favicon.svg']:self.assertEqual(self.client.get('/static/'+path).status_code,200)
+    def assignment(self,**extra):
+        return {'worker_id':str(self.worker),'item_id':str(self.item_id),'lease_token':str(self.token),**extra}
 
-    def test_config_does_not_expose_password(self):
-        with patch.dict(os.environ,{'APP_PASSWORD':'private-test-password'}):
-            response=self.client.get('/api/config')
-            self.assertNotIn('private-test-password',response.text)
-            self.assertFalse(response.json()['signed_in'])
+    def test_password_selects_role(self):
+        self.assertEqual(self.signin().json()['redirect'],'/')
+        self.assertEqual(self.client.get('/api/config').json()['role'],'user')
+        self.assertEqual(self.signin(True).json()['redirect'],'/admin')
+        self.assertEqual(self.client.get('/api/config').json()['role'],'admin')
 
-    def test_lookup_calls_official_once(self):
-        fetch=AsyncMock(return_value=RESULT)
-        with patch.object(server,'fetch_official',fetch):response=self.client.post('/api/lookup',json=self.payload())
+    def test_wrong_or_equal_passwords_rejected(self):
+        self.assertEqual(self.client.post('/api/session',json={'password':'wrong'}).status_code,401)
+        with patch.dict(os.environ,{'ADMIN_PASSWORD':'test-user-password'}):self.assertEqual(self.signin().status_code,503)
+
+    def test_no_password_bypass_in_local_mode(self):
+        with patch.dict(os.environ,{'APP_PASSWORD':'','ADMIN_PASSWORD':''}):
+            self.assertEqual(self.client.get('/api/files').status_code,503)
+            self.assertIsNone(self.client.get('/api/config').json()['role'])
+
+    def test_anonymous_cannot_read_or_upload(self):
+        self.assertEqual(self.client.get('/api/files').status_code,401)
+        self.assertEqual(self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([[NIC]]))}).status_code,401)
+
+    def test_user_cannot_upload_download_original_or_read_rows(self):
+        self.signin()
+        for path in [f'/api/admin/files/{self.file_id}/original',f'/api/admin/files/{self.file_id}/excel',f'/api/admin/files/{self.file_id}/rows']:
+            self.assertEqual(self.client.get(path).status_code,403)
+        self.assertEqual(self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([[NIC]]))}).status_code,403)
+        self.blobs.put.assert_not_called()
+
+    def test_old_client_import_and_arbitrary_export_removed(self):
+        self.signin()
+        self.assertEqual(self.client.post('/api/import').status_code,404)
+        self.assertEqual(self.client.post('/api/export',json={'rows':[]}).status_code,404)
+        self.assertEqual(self.client.post('/api/lookup',json={}).status_code,404)
+
+    def test_user_list_excludes_completed_by_store_role(self):
+        self.signin();self.client.get('/api/files');self.store.list_files.assert_called_with(admin=False)
+        self.signin(True);self.client.get('/api/files');self.store.list_files.assert_called_with(admin=True)
+
+    def test_admin_upload_saved_to_blob_and_database(self):
+        self.signin(True);data=workbook([['NIC'],[NIC]])
+        response=self.client.post('/api/admin/files',files={'file':('test.xlsx',data)},data={'year':'2025'})
         self.assertEqual(response.status_code,200,response.text)
-        self.assertEqual(response.json()['values']['ICT Grade'],'A')
-        fetch.assert_awaited_once_with(NIC,'human-test-token')
-        self.assertEqual(response.headers['cache-control'],'no-store')
+        self.assertEqual(self.blobs.put.call_args.args[1],data)
+        self.assertTrue(self.blobs.put.call_args.args[0].startswith('uploads/'))
+        self.assertEqual(self.store.create_file.call_args.args[-1][0]['NIC'],NIC)
 
-    def test_lookup_normalizes_nic(self):
-        with patch.object(server,'fetch_official',AsyncMock(return_value=RESULT)):
-            self.assertEqual(self.client.post('/api/lookup',json=self.payload(nic='2000-12345678')).status_code,200)
+    def test_failed_blob_upload_does_not_create_database_file(self):
+        self.signin(True);self.blobs.put.side_effect=RuntimeError('no Blob')
+        response=self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([[NIC]]))})
+        self.assertEqual(response.status_code,503);self.store.create_file.assert_not_called()
 
-    def test_invalid_nic_never_calls_service(self):
+    def test_failed_database_insert_cleans_only_new_upload(self):
+        import psycopg
+        self.signin(True);self.store.create_file.side_effect=psycopg.OperationalError('secret database URL')
+        response=self.client.post('/api/admin/files',files={'file':('test.xlsx',workbook([[NIC]]))})
+        self.assertEqual(response.status_code,503);self.assertNotIn('secret database URL',response.text)
+        self.blobs.delete.assert_called_once_with('test')
+
+    def test_separate_logins_have_separate_worker_owners(self):
+        self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker)});first=self.store.claim.call_args.args[1]
+        self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker)});second=self.store.claim.call_args.args[1]
+        self.assertNotEqual(first,second)
+
+    def test_lease_failure_does_not_consume_captcha(self):
+        self.signin();self.store.lease.side_effect=LeaseLost()
         with patch.object(server,'fetch_official',AsyncMock()) as fetch:
-            self.assertEqual(self.client.post('/api/lookup',json=self.payload(nic='invalid')).status_code,400)
-            fetch.assert_not_awaited()
+            response=self.client.post(f'/api/files/{self.file_id}/lookup',json=self.assignment(captcha_token='human-token'))
+        self.assertEqual(response.status_code,409);fetch.assert_not_awaited()
 
-    def test_missing_captcha_rejected(self):
-        self.assertEqual(self.client.post('/api/lookup',json=self.payload(captcha_token='')).status_code,422)
+    def test_lookup_uses_assigned_nic_and_saves_only_result_data(self):
+        self.signin();parsed=core.normalize_result(RESULT,NIC,'2025')
+        with patch.object(server,'fetch_official',AsyncMock(return_value=parsed)) as fetch:
+            response=self.client.post(f'/api/files/{self.file_id}/lookup',json=self.assignment(captcha_token='human-token',nic='912345678V'))
+        self.assertEqual(response.status_code,200,response.text);fetch.assert_awaited_once_with(NIC,'human-token','2025')
+        self.assertNotIn('human-token',str(self.store.finish.call_args))
 
-    def test_upstream_timeout(self):
-        with patch.object(server,'fetch_official',AsyncMock(side_effect=httpx.ReadTimeout('timeout'))):
-            self.assertEqual(self.client.post('/api/lookup',json=self.payload()).status_code,504)
+    def test_invalid_nic_saved_as_invalid_and_shown_specifically(self):
+        self.signin();self.store.finish.return_value={**self.item,'status':'invalid'}
+        with patch.object(server,'fetch_official',AsyncMock(side_effect=OfficialError('invalid','Invalid NIC.'))):
+            response=self.client.post(f'/api/files/{self.file_id}/lookup',json=self.assignment(captcha_token='human-token'))
+        self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.json()['message'],'Invalid NIC.')
+        self.assertTrue(self.store.finish.call_args.args[-1])
 
-    def test_captcha_http_error_does_not_leak_token(self):
-        request=httpx.Request('GET','https://result.doenets.lk/?token=human-test-token')
-        error=httpx.HTTPStatusError('bad',request=request,response=httpx.Response(403,request=request))
-        with patch.object(server,'fetch_official',AsyncMock(side_effect=error)):
-            response=self.client.post('/api/lookup',json=self.payload())
-        self.assertEqual(response.status_code,422)
-        self.assertNotIn('human-test-token',response.text)
+    def test_bad_captcha_keeps_assignment_and_does_not_write_result(self):
+        self.signin()
+        with patch.object(server,'fetch_official',AsyncMock(side_effect=OfficialError('captcha','Complete a fresh CAPTCHA.'))):
+            response=self.client.post(f'/api/files/{self.file_id}/lookup',json=self.assignment(captcha_token='human-token'))
+        self.assertEqual(response.status_code,422);self.store.finish.assert_not_called()
 
-    def test_mismatched_year_returns_no_result(self):
-        with patch.object(server,'fetch_official',AsyncMock(return_value=RESULT)):
-            response=self.client.post('/api/lookup',json=self.payload(year='2024'))
-        self.assertEqual(response.status_code,422)
-        self.assertNotIn('Example Student',response.text)
+    def test_service_outage_not_mislabelled_invalid(self):
+        self.signin()
+        with patch.object(server,'fetch_official',AsyncMock(side_effect=OfficialError('unavailable','Results service unavailable.'))):
+            response=self.client.post(f'/api/files/{self.file_id}/lookup',json=self.assignment(captcha_token='human-token'))
+        self.assertEqual(response.status_code,502);self.assertNotIn('Invalid NIC',response.text)
+        self.assertFalse(self.store.finish.call_args.args[-1])
 
-    def test_import_file(self):
-        response=self.client.post('/api/import',files={'file':('nics.xlsx',workbook([['NIC'],[NIC],['bad']]))})
-        self.assertEqual(response.status_code,200)
-        self.assertEqual(response.json()['rows'],[{'nic':NIC,'valid':True},{'nic':'BAD','valid':False}])
+    def test_status_responses_uncached(self):
+        self.signin();self.assertEqual(self.client.get('/api/files').headers['cache-control'],'no-store')
 
-    def test_import_unsupported_file(self):
-        self.assertEqual(self.client.post('/api/import',files={'file':('file.xls',b'bad')}).status_code,400)
+    def test_user_cookie_cannot_be_promoted_to_admin(self):
+        self.signin();cookie=self.client.cookies.get('ict_session');encoded,signature=cookie.split('.')
+        import base64,json
+        data=json.loads(base64.urlsafe_b64decode(encoded+'='*(-len(encoded)%4)));data['role']='admin'
+        altered=base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip('=')+'.'+signature
+        self.client.cookies.clear();self.client.cookies.set('ict_session',altered)
+        self.assertEqual(self.client.get('/api/files').status_code,401)
 
-    def test_export_download(self):
-        response=self.client.post('/api/export',json={'rows':[{'NIC':NIC}],'year':'2025'})
-        self.assertEqual(response.status_code,200)
-        self.assertIn('ICT_Results_2025.xlsx',response.headers['content-disposition'])
-        book=load_workbook(io.BytesIO(response.content));self.addCleanup(book.close)
-        self.assertEqual(book.active['A2'].value,NIC)
+    def test_session_expiry_and_logout(self):
+        self.client.cookies.set('ict_session',server.sign_session('admin',expiry=int(time.time())-5))
+        self.assertEqual(self.client.get('/api/files').status_code,401)
+        self.client.cookies.clear();self.signin();self.client.delete('/api/session')
+        self.assertEqual(self.client.get('/api/files').status_code,401)
 
-    def test_extension_zip_contents(self):
-        response=self.client.get('/api/helper-extension.zip')
-        self.assertEqual(response.status_code,200)
-        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-            self.assertIn('ict-results-helper/manifest.json',archive.namelist())
-            self.assertIn('ict-results-helper/official.js',archive.namelist())
 
-    def test_password_gate_login_logout(self):
-        with patch.dict(os.environ,{'APP_PASSWORD':'private-test-password'}):
-            self.assertEqual(self.client.post('/api/export',json={'rows':[]}).status_code,401)
-            self.assertEqual(self.client.post('/api/session',json={'password':'wrong'}).status_code,401)
-            self.assertEqual(self.client.post('/api/session',json={'password':'private-test-password'}).status_code,200)
-            self.assertEqual(self.client.post('/api/export',json={'rows':[]}).status_code,200)
-            self.client.delete('/api/session')
-            self.assertEqual(self.client.post('/api/export',json={'rows':[]}).status_code,401)
+class BlobSdkTests(unittest.TestCase):
+    def test_upload_and_download_are_private(self):
+        from web.blobs import VercelBlobs
+        import web.blobs as module
+        with patch.dict(os.environ,{'BLOB_READ_WRITE_TOKEN':'test-token'}), patch.object(module,'put_blob') as put, patch.object(module,'get_blob') as get:
+            put.return_value=type('Blob',(),{'url':'https://test/private','pathname':'private'})()
+            get.return_value=type('Download',(),{'body':b'workbook'})()
+            blobs=VercelBlobs();self.assertEqual(blobs.put('private',b'workbook')['pathname'],'private')
+            self.assertEqual(put.call_args.kwargs['access'],'private')
+            self.assertEqual(blobs.get('private'),b'workbook')
+            get.assert_called_once_with('private',access='private')
 
-    def test_expired_or_tampered_cookie(self):
-        with patch.dict(os.environ,{'APP_PASSWORD':'private-test-password'}):
-            for value in [server.session_token(int(time.time())-10),'9999999999.tampered']:
-                self.client.cookies.clear();self.client.cookies.set('ict_session',value)
-                self.assertEqual(self.client.post('/api/export',json={'rows':[]}).status_code,401)
+    def test_missing_token_blocks_blob_operations(self):
+        from web.blobs import VercelBlobs
+        with patch.dict(os.environ,{'BLOB_READ_WRITE_TOKEN':''}),self.assertRaises(StorageNotConfigured):VercelBlobs().put('test',b'data')
 
-    def test_deployment_requires_password_configuration(self):
-        with patch.dict(os.environ,{'VERCEL':'1','APP_PASSWORD':''}):
-            self.assertFalse(self.client.get('/api/config').json()['configured'])
-            self.assertEqual(self.client.post('/api/export',json={'rows':[]}).status_code,503)
 
-    def test_no_arbitrary_upstream_url(self):
-        with patch.object(server,'fetch_official',AsyncMock(return_value=RESULT)) as fetch:
-            response=self.client.post('/api/lookup',json={**self.payload(),'url':'https://example.com'})
-        self.assertEqual(response.status_code,200)
-        fetch.assert_awaited_once_with(NIC,'human-test-token')
+OfficialError=official.OfficialError
+class OfficialTests(unittest.IsolatedAsyncioTestCase):
+    async def request(self,status,payload):
+        client=httpx.AsyncClient(transport=httpx.MockTransport(lambda req:httpx.Response(status,json=payload)),trust_env=False)
+        with patch.object(official.httpx,'AsyncClient',return_value=client):
+            return await official.fetch_official(NIC,'human-token','2025')
+
+    async def test_http_500_with_invalid_nic_payload(self):
+        with self.assertRaises(OfficialError) as error:await self.request(500,{'errMsge':'Invalid NIC Number'})
+        self.assertEqual(error.exception.kind,'invalid')
+
+    async def test_not_found_payload_variants(self):
+        for message in ['Candidate details not found','No results found for this NIC','No matching records found','The NIC is incorrect','Cannot find results for given NIC']:
+            with self.subTest(message=message),self.assertRaises(OfficialError) as error:await self.request(500,{'message':message})
+            self.assertEqual(error.exception.kind,'invalid')
+
+    async def test_captcha_error_is_not_invalid_nic(self):
+        with self.assertRaises(OfficialError) as error:await self.request(403,{'errMsge':'Invalid CAPTCHA token for NIC'})
+        self.assertEqual(error.exception.kind,'captcha')
+
+    async def test_generic_500_remains_service_error(self):
+        with self.assertRaises(OfficialError) as error:await self.request(500,{'message':'Internal server error'})
+        self.assertEqual(error.exception.kind,'unavailable')
+
+    async def test_outage_mentions_results_not_misclassified(self):
+        with self.assertRaises(OfficialError) as error:await self.request(503,{'message':'Result service temporarily unavailable; no records found'})
+        self.assertEqual(error.exception.kind,'unavailable')
+
+    async def test_good_json_result(self):
+        self.assertEqual((await self.request(200,RESULT))['values']['ICT Grade'],'A')
+
+    async def test_wrong_nic_result_rejected(self):
+        with self.assertRaises(OfficialError):await self.request(200,{**RESULT,'nic':'912345678V'})
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

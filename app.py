@@ -1,87 +1,138 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import io
+import json
 import os
 import secrets
 import time
 import zipfile
 from pathlib import Path
+from urllib.parse import quote
+from uuid import UUID, uuid4
 
-import httpx
-from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+import psycopg
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
-from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, export_workbook, import_nics, normalize_nic, normalize_result, valid_nic
+from web.blobs import VercelBlobs, XLSX_TYPE
+from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, export_workbook, import_records
+from web.official import OfficialError, fetch_official
+from web.store import LeaseLost, MissingFile, PostgresStore, StorageNotConfigured
 
 ROOT = Path(__file__).parent
-API_URL = 'https://result.doenets.lk/result/service/AlResult'
-# This is the public site key used by the official result page, not a secret.
 PUBLIC_SITE_KEY = '883479e0-e276-482c-915f-00b65eaa4356'
-app = FastAPI(title='ictfromabc · A/L Results Desk', docs_url=None, redoc_url=None)
+app = FastAPI(title='Results', docs_url=None, redoc_url=None, openapi_url=None)
 app.mount('/static', StaticFiles(directory=ROOT / 'web' / 'static'), name='static')
+STORE = PostgresStore()
+BLOBS = VercelBlobs()
 
 
-def password():
-    return os.environ.get('APP_PASSWORD', '')
+def get_store():
+    return STORE
 
 
-def deployed():
-    return bool(os.environ.get('VERCEL'))
+def get_blobs():
+    return BLOBS
 
 
-def session_token(expiry: int) -> str:
-    stamp = str(expiry)
-    signature = hmac.new(password().encode(), ('ict-results-session:' + stamp).encode(), hashlib.sha256).hexdigest()
-    return stamp + '.' + signature
+def auth_configured():
+    user, admin = os.environ.get('APP_PASSWORD', ''), os.environ.get('ADMIN_PASSWORD', '')
+    return bool(user and admin and user != admin)
+
+
+def signing_key():
+    raw = os.environ.get('SESSION_SECRET') or (os.environ.get('APP_PASSWORD', '')+'\0'+os.environ.get('ADMIN_PASSWORD', ''))
+    return hashlib.sha256(('results-session-v2\0'+raw).encode()).digest()
+
+
+def sign_session(role, sid=None, expiry=None):
+    data = {'role':role, 'sid':sid or uuid4().hex, 'exp':expiry or int(time.time())+8*3600}
+    encoded = base64.urlsafe_b64encode(json.dumps(data, separators=(',', ':')).encode()).decode().rstrip('=')
+    signature = hmac.new(signing_key(), encoded.encode(), hashlib.sha256).hexdigest()
+    return encoded+'.'+signature
 
 
 def authenticated(request: Request):
-    if not password():
-        if deployed():
-            raise HTTPException(503, 'Set APP_PASSWORD in Vercel environment variables, then redeploy.')
-        return
+    if not auth_configured():
+        raise HTTPException(503, 'Set different APP_PASSWORD and ADMIN_PASSWORD values.')
     cookie = request.cookies.get('ict_session', '')
     try:
-        expiry = int(cookie.split('.')[0])
-        if expiry < time.time() or expiry > time.time() + 9 * 3600:
+        encoded, signature = cookie.split('.')
+        expected = hmac.new(signing_key(), encoded.encode(), hashlib.sha256).hexdigest()
+        if not secrets.compare_digest(signature, expected):
             raise ValueError
-        if not secrets.compare_digest(cookie, session_token(expiry)):
+        data = json.loads(base64.urlsafe_b64decode(encoded+'='*(-len(encoded)%4)))
+        if data['role'] not in {'user','admin'} or not isinstance(data['sid'],str) or len(data['sid'])!=32:
             raise ValueError
-    except (ValueError, TypeError):
-        raise HTTPException(401, 'Sign in to continue.')
+        if not (time.time() < data['exp'] <= time.time()+9*3600):
+            raise ValueError
+        return data
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        raise HTTPException(401, 'Sign in.') from None
+
+
+def admin_session(session=Depends(authenticated)):
+    if session['role']!='admin':
+        raise HTTPException(403, 'Admin only.')
+    return session
+
+
+def owner(session, worker):
+    return session['sid']+':'+str(worker)
+
+
+@app.exception_handler(StorageNotConfigured)
+async def storage_config_error(request, exc):
+    return JSONResponse(status_code=503, content={'detail':str(exc)})
+
+
+@app.exception_handler(psycopg.Error)
+async def db_error(request, exc):
+    return JSONResponse(status_code=503, content={'detail':'Database unavailable.'})
+
+
+@app.exception_handler(MissingFile)
+async def missing_file(request, exc):
+    return JSONResponse(status_code=404, content={'detail':'File not found.'})
+
+
+@app.exception_handler(LeaseLost)
+async def expired_assignment(request, exc):
+    return JSONResponse(status_code=409, content={'detail':'Assignment expired. Get another NIC.'})
 
 
 @app.middleware('http')
-async def private_responses(request: Request, call_next):
+async def response_headers(request: Request, call_next):
     response = await call_next(request)
-    response.headers['X-Content-Type-Options'] = 'nosniff'
-    response.headers['Referrer-Policy'] = 'same-origin'
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['Referrer-Policy']='same-origin'
     if request.url.path.startswith('/api/'):
-        response.headers['Cache-Control'] = 'no-store'
+        response.headers['Cache-Control']='no-store'
     return response
 
 
 @app.get('/')
+@app.get('/admin')
 def index():
-    return FileResponse(ROOT / 'web' / 'static' / 'index.html')
+    return FileResponse(ROOT/'web'/'static'/'index.html')
 
 
 @app.get('/api/config')
 def config(request: Request):
-    signed_in = True
     try:
-        authenticated(request)
+        role = authenticated(request)['role']
     except HTTPException:
-        signed_in = False
-    return {'subject': SUBJECT, 'columns': COLUMNS, 'max_rows': MAX_ROWS,
-            'year': os.environ.get('EXAM_YEAR', '2025'),
-            'sitekey': os.environ.get('HCAPTCHA_SITEKEY', PUBLIC_SITE_KEY),
-            'requires_password': bool(password()) or deployed(), 'signed_in': signed_in,
-            'configured': not deployed() or bool(password())}
+        role = None
+    return {'role':role, 'auth_configured':auth_configured(),
+            'storage_configured':bool(os.environ.get('DATABASE_URL') and os.environ.get('BLOB_READ_WRITE_TOKEN')),
+            'year':os.environ.get('EXAM_YEAR','2025'), 'columns':COLUMNS,
+            'subject':SUBJECT, 'sitekey':os.environ.get('HCAPTCHA_SITEKEY',PUBLIC_SITE_KEY)}
 
 
 class Login(BaseModel):
@@ -90,88 +141,188 @@ class Login(BaseModel):
 
 @app.post('/api/session')
 def login(body: Login, response: Response):
-    if not password():
-        if deployed():
-            raise HTTPException(503, 'Set APP_PASSWORD in Vercel, then redeploy.')
-    elif not secrets.compare_digest(body.password, password()):
+    if not auth_configured():
+        raise HTTPException(503, 'Set different APP_PASSWORD and ADMIN_PASSWORD values.')
+    if secrets.compare_digest(body.password, os.environ['ADMIN_PASSWORD']):
+        role='admin'
+    elif secrets.compare_digest(body.password, os.environ['APP_PASSWORD']):
+        role='user'
+    else:
         raise HTTPException(401, 'Incorrect password.')
-    response.set_cookie('ict_session', session_token(int(time.time()) + 8 * 3600),
-                        max_age=8 * 3600, httponly=True, secure=deployed(), samesite='strict', path='/')
-    return {'ok': True}
+    response.set_cookie('ict_session',sign_session(role),max_age=8*3600,httponly=True,
+                        secure=bool(os.environ.get('VERCEL')),samesite='strict',path='/')
+    return {'role':role, 'redirect':'/admin' if role=='admin' else '/'}
 
 
 @app.delete('/api/session')
-def logout(response: Response):
-    response.delete_cookie('ict_session', path='/')
-    return {'ok': True}
+def logout(response: Response,session=Depends(authenticated),store=Depends(get_store)):
+    try:store.release_session(session['sid'])
+    except (psycopg.Error,StorageNotConfigured):pass
+    response.delete_cookie('ict_session',path='/')
+    return {'ok':True}
 
 
-@app.post('/api/import', dependencies=[Depends(authenticated)])
-async def import_sheet(file: UploadFile = File(...)):
-    if Path(file.filename or '').suffix.lower() not in {'.xlsx', '.xlsm'}:
-        raise HTTPException(400, 'Upload an .xlsx or .xlsm workbook.')
-    content = await file.read(MAX_UPLOAD_BYTES + 1)
+@app.get('/api/files')
+def list_files(session=Depends(authenticated), store=Depends(get_store)):
+    return {'files':store.list_files(admin=session['role']=='admin')}
+
+
+@app.get('/api/files/{file_id}')
+def get_file(file_id: UUID, session=Depends(authenticated), store=Depends(get_store)):
+    return store.get_file(file_id)
+
+
+def publish_snapshot(store, blobs, file_id):
+    file, records = store.snapshot(file_id)
+    if file['excel_revision']>=file['revision']:
+        return True
+    content = export_workbook(records)
+    blob = blobs.put(f'results/{file_id}/{file["revision"]}-{uuid4().hex}.xlsx',content)
     try:
-        nics = import_nics(content)
+        changed, previous = store.mark_snapshot(file_id,file['revision'],blob)
+    except Exception:
+        try: blobs.delete(blob['pathname'])
+        except Exception: pass
+        raise
+    discard = previous if changed else blob['pathname']
+    if discard:
+        try: blobs.delete(discard)
+        except Exception: pass
+    return store.get_file(file_id)['excel_synced']
+
+
+def try_snapshot(store, blobs, file_id):
+    try:
+        return publish_snapshot(store,blobs,file_id)
+    except Exception:
+        # The database commit is authoritative. A failed Blob update is
+        # visible to admins and can be retried without resubmitting CAPTCHA.
+        return False
+
+
+@app.post('/api/admin/files')
+async def upload_file(file: UploadFile=File(...), year: str=Form('2025'),
+                      session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
+    name=(file.filename or 'input.xlsx').replace('\\','/').split('/')[-1][:200]
+    extension=Path(name).suffix.lower()
+    if extension not in {'.xlsx','.xlsm'}:
+        raise HTTPException(400, 'Upload an Excel file.')
+    if len(year)!=4 or not year.isascii() or not year.isdigit():
+        raise HTTPException(400, 'Invalid year.')
+    content=await file.read(MAX_UPLOAD_BYTES+1)
+    try:
+        records=await run_in_threadpool(import_records,content)
     except Exception as exc:
-        raise HTTPException(400, str(exc) if isinstance(exc, ValueError) else 'Could not read this workbook.') from exc
-    return {'rows': [{'nic': nic, 'valid': valid_nic(nic)} for nic in nics]}
-
-
-class Lookup(BaseModel):
-    nic: str = Field(min_length=1, max_length=40)
-    year: str = Field(pattern=r'^[0-9]{4}$')
-    captcha_token: str = Field(min_length=10, max_length=16384)
-
-
-async def fetch_official(nic: str, token: str):
-    # One valid human verification per lookup. No CAPTCHA solving or token reuse.
-    async with httpx.AsyncClient(timeout=25) as client:
-        response = await client.get(API_URL, params={'index': '', 'nic': nic, 'h-captcha-response': token},
-                                    headers={'Accept': 'application/json'})
-        response.raise_for_status()
-        return response.json()
-
-
-@app.post('/api/lookup', dependencies=[Depends(authenticated)])
-async def lookup(body: Lookup):
-    nic = normalize_nic(body.nic)
-    if not valid_nic(nic):
-        raise HTTPException(400, 'Enter a valid 12-digit NIC or old NIC ending in V/X.')
+        raise HTTPException(400,str(exc) if isinstance(exc,ValueError) else 'Invalid Excel file.') from None
+    blobs.ready()
+    # Check database setup before storing the upload.
+    await run_in_threadpool(store.initialize)
+    file_id=uuid4()
     try:
-        data = await fetch_official(nic, body.captcha_token)
-        return normalize_result(data, nic, body.year)
-    except httpx.TimeoutException:
-        raise HTTPException(504, 'The official results service timed out. Complete a fresh CAPTCHA and retry.')
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code in {400, 401, 403, 429}:
-            raise HTTPException(422, 'Verification was rejected or the service is busy. Complete a fresh CAPTCHA on the official page using the helper, then retry.') from None
-        raise HTTPException(502, 'The official results service is unavailable. Retry later.') from None
-    except httpx.RequestError:
-        raise HTTPException(502, 'Could not connect to the official results service.') from None
-    except (ValueError, TypeError, KeyError):
-        # Avoid returning upstream exception strings that could contain tokens or NICs.
-        raise HTTPException(422, 'The result could not be verified for this NIC and year. Check the exam year and complete a fresh CAPTCHA on the official page.') from None
+        source=await run_in_threadpool(blobs.put,f'uploads/{file_id}/original{extension}',content,'application/octet-stream')
+    except Exception:
+        raise HTTPException(503,'Could not save upload to Blob.') from None
+    try:
+        result=await run_in_threadpool(store.create_file,file_id,name,year,source,records)
+    except Exception:
+        try: await run_in_threadpool(blobs.delete,source['pathname'])
+        except Exception: pass
+        raise
+    synced=await run_in_threadpool(try_snapshot,store,blobs,file_id)
+    return {**result,'excel_synced':synced}
 
 
-class Export(BaseModel):
-    rows: list[dict[str, str | None]] = Field(max_length=MAX_ROWS)
-    year: str = Field(default='2025', pattern=r'^[0-9]{4}$')
+class Worker(BaseModel):
+    worker_id: UUID
 
 
-@app.post('/api/export', dependencies=[Depends(authenticated)])
-def export(body: Export):
-    data = export_workbook(body.rows)
-    return StreamingResponse(io.BytesIO(data), media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                             headers={'Content-Disposition': f'attachment; filename="ICT_Results_{body.year}.xlsx"'})
+class Assignment(Worker):
+    item_id: UUID
+    lease_token: UUID
 
 
-@app.get('/api/helper-extension.zip', dependencies=[Depends(authenticated)])
+class Verification(Assignment):
+    captcha_token: str = Field(min_length=10,max_length=16384)
+
+
+@app.post('/api/files/{file_id}/claim')
+def claim(file_id: UUID, body: Worker, session=Depends(authenticated),store=Depends(get_store)):
+    return {'item':store.claim(file_id,owner(session,body.worker_id))}
+
+
+@app.post('/api/files/{file_id}/heartbeat')
+def heartbeat(file_id: UUID,body: Assignment,session=Depends(authenticated),store=Depends(get_store)):
+    item=store.lease(file_id,body.item_id,owner(session,body.worker_id),body.lease_token)
+    return {'lease_until':item['lease_until']}
+
+
+@app.post('/api/files/{file_id}/release')
+def release(file_id: UUID,body: Assignment,session=Depends(authenticated),store=Depends(get_store)):
+    store.release(file_id,body.item_id,owner(session,body.worker_id),body.lease_token,defer=True)
+    return {'ok':True}
+
+
+@app.post('/api/files/{file_id}/lookup')
+async def lookup(file_id: UUID,body: Verification,session=Depends(authenticated),
+                 store=Depends(get_store),blobs=Depends(get_blobs)):
+    actor=owner(session,body.worker_id)
+    assigned=await run_in_threadpool(store.lease,file_id,body.item_id,actor,body.lease_token)
+    file=await run_in_threadpool(store.get_file,file_id)
+    try:
+        result=await fetch_official(assigned['nic'],body.captcha_token,file['exam_year'])
+    except OfficialError as exc:
+        if exc.kind=='captcha':
+            raise HTTPException(422,exc.message) from None
+        saved=await run_in_threadpool(store.finish,file_id,body.item_id,actor,body.lease_token,
+                                     None,None if exc.kind=='invalid' else exc.message,exc.kind=='invalid')
+        synced=await run_in_threadpool(try_snapshot,store,blobs,file_id)
+        if exc.kind=='invalid':
+            return {'item':saved,'message':'Invalid NIC.','excel_synced':synced}
+        raise HTTPException(502,exc.message) from None
+    saved=await run_in_threadpool(store.finish,file_id,body.item_id,actor,body.lease_token,result['values'])
+    synced=await run_in_threadpool(try_snapshot,store,blobs,file_id)
+    return {'item':saved,'message':'Saved.' if saved['status']=='complete' else 'Partially saved.','excel_synced':synced}
+
+
+@app.get('/api/admin/files/{file_id}/rows')
+def file_rows(file_id: UUID,offset:int=0,session=Depends(admin_session),store=Depends(get_store)):
+    return {'rows':store.rows(file_id,max(0,offset),50)}
+
+
+@app.get('/api/admin/files/{file_id}/excel')
+def download_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
+    file,records=store.snapshot(file_id)
+    content=export_workbook(records)
+    synced=try_snapshot(store,blobs,file_id)
+    return StreamingResponse(io.BytesIO(content),media_type=XLSX_TYPE,
+        headers={'Content-Disposition':f'attachment; filename="Results_{file["exam_year"]}.xlsx"',
+                 'X-Excel-Synced':str(synced).lower()})
+
+
+@app.get('/api/admin/files/{file_id}/original')
+def download_original(file_id: UUID,session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
+    file=store.metadata(file_id)
+    try:
+        content=blobs.get(file['source_path'])
+    except Exception:
+        raise HTTPException(503,'Original file unavailable.') from None
+    return StreamingResponse(io.BytesIO(content),media_type='application/octet-stream',
+        headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(file['name'],safe='')})
+
+
+@app.post('/api/admin/files/{file_id}/sync')
+def sync_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
+    if not try_snapshot(store,blobs,file_id):
+        raise HTTPException(503,'Excel sync pending.')
+    return {'ok':True}
+
+
+@app.get('/api/helper-extension.zip',dependencies=[Depends(authenticated)])
 def helper():
-    output = io.BytesIO()
-    with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
-        for path in (ROOT / 'extension').iterdir():
-            if path.is_file():
-                archive.write(path, 'ict-results-helper/' + path.name)
+    output=io.BytesIO()
+    with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as archive:
+        for path in (ROOT/'extension').iterdir():
+            if path.is_file():archive.write(path,'ict-results-helper/'+path.name)
     output.seek(0)
-    return StreamingResponse(output, media_type='application/zip', headers={'Content-Disposition': 'attachment; filename="ict-results-helper.zip"'})
+    return StreamingResponse(output,media_type='application/zip',
+        headers={'Content-Disposition':'attachment; filename="ict-results-helper.zip"'})
