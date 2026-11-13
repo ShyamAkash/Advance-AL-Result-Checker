@@ -29,7 +29,16 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 RESULTS_PAGE_URL = "https://www.doenets.lk/examresults"
 DEFAULT_EXAM_NAME = "G.C.E.(A/L) EXAMINATION"
-DEFAULT_OUTPUT_MODE = "Full Student Data"
+ICT_SUBJECT_NAME = "INFORMATION & COMMUNICATION TECHNOLOGY"
+OUTPUT_COLUMNS = [
+    "NIC",
+    "Student Name",
+    "District Rank",
+    "Island Rank",
+    "Z-Score",
+    "Subject Stream",
+    "ICT Grade",
+]
 DEFAULT_TIMEOUT_SECONDS = 180
 THEME_GREEN = "#1D6F5F"
 THEME_SURFACE = "#F5F7F7"
@@ -48,8 +57,6 @@ class StopRequested(Exception):
 @dataclass(slots=True)
 class ScrapeConfig:
     input_path: Path
-    subject_name: str
-    output_mode: str
     exam_year: str
     captcha_timeout: int
 
@@ -253,89 +260,50 @@ def find_subject_grade(lines: list[str], subject_name: str) -> str | None:
     return None
 
 
-def parse_results(text: str, subject_name: str) -> dict[str, str | None]:
+def parse_results(text: str) -> dict[str, str | None]:
     lines = normalize_lines(text)
-
     return {
-        "Candidate Name": find_labeled_value(lines, "Candidate Name", "Name"),
-        "School": find_labeled_value(lines, "School Name", "School"),
-        "District": find_labeled_value(lines, "District"),
-        "Medium": find_labeled_value(lines, "Medium"),
-        "Index Number": find_labeled_value(lines, "Index Number"),
+        "Student Name": find_labeled_value(lines, "Student Name", "Candidate Name", "Name"),
         "District Rank": find_labeled_value(lines, "District Rank"),
         "Island Rank": find_labeled_value(lines, "Island Rank"),
         "Z-Score": find_labeled_value(lines, "Z-Score", "Z Score"),
         "Subject Stream": find_labeled_value(lines, "Subject Stream", "Stream"),
-        "Selected Subject Result": find_subject_grade(lines, subject_name),
-        "Raw Results Block": text.strip(),
+        "ICT Grade": find_subject_grade(lines, ICT_SUBJECT_NAME),
     }
 
 
-def build_output_columns(subject_name: str, output_mode: str) -> list[str]:
-    subject_result_column = f"{subject_name} Result"
-    base_columns = [
-        "Scrape Status",
-        "Scrape Notes",
-        subject_result_column,
-    ]
+def load_input_sheet(input_path: Path) -> pd.DataFrame:
+    # Read without assuming a header, so A1 can contain the first NIC.
+    raw = pd.read_excel(input_path, header=None, usecols=[0], dtype=object)
+    if raw.empty:
+        raise ValueError("The first Excel column must contain NIC numbers.")
 
-    if output_mode == "Results Only":
-        return base_columns
+    nics = raw.iloc[:, 0].map(normalize_nic)
+    nics = nics[nics != ""].reset_index(drop=True)
+    if not nics.empty and nics.iloc[0] in {
+        "NIC", "NICNUMBER", "NICNUMBERS",
+    }:
+        nics = nics.iloc[1:].reset_index(drop=True)
+    if nics.empty:
+        raise ValueError("The first Excel column must contain NIC numbers.")
 
-    if output_mode == "Results + Ranks":
-        return base_columns + ["District Rank", "Island Rank"]
-
-    return base_columns + [
-        "Candidate Name",
-        "School",
-        "District",
-        "Medium",
-        "Index Number",
-        "District Rank",
-        "Island Rank",
-        "Z-Score",
-        "Subject Stream",
-        "Raw Results Block",
-    ]
-
-
-def ensure_output_columns(df: pd.DataFrame, subject_name: str, output_mode: str) -> str:
-    subject_result_column = f"{subject_name} Result"
-    for column in build_output_columns(subject_name, output_mode):
-        if column not in df.columns:
-            df[column] = None
-        df[column] = df[column].astype(object)
-    return subject_result_column
+    output = pd.DataFrame(index=range(len(nics)), columns=OUTPUT_COLUMNS, dtype=object)
+    output["NIC"] = nics
+    return output
 
 
 def apply_parsed_data(
     df: pd.DataFrame,
     row_index: int,
     parsed: dict[str, str | None],
-    subject_result_column: str,
-    output_mode: str,
 ) -> None:
-    df.at[row_index, "Scrape Status"] = "Completed"
-    df.at[row_index, "Scrape Notes"] = ""
-    df.at[row_index, subject_result_column] = parsed["Selected Subject Result"]
+    for column in OUTPUT_COLUMNS[1:]:
+        df.at[row_index, column] = parsed[column]
 
-    if output_mode == "Results Only":
-        return
 
-    df.at[row_index, "District Rank"] = parsed["District Rank"]
-    df.at[row_index, "Island Rank"] = parsed["Island Rank"]
-
-    if output_mode == "Results + Ranks":
-        return
-
-    df.at[row_index, "Candidate Name"] = parsed["Candidate Name"]
-    df.at[row_index, "School"] = parsed["School"]
-    df.at[row_index, "District"] = parsed["District"]
-    df.at[row_index, "Medium"] = parsed["Medium"]
-    df.at[row_index, "Index Number"] = parsed["Index Number"]
-    df.at[row_index, "Z-Score"] = parsed["Z-Score"]
-    df.at[row_index, "Subject Stream"] = parsed["Subject Stream"]
-    df.at[row_index, "Raw Results Block"] = parsed["Raw Results Block"]
+def save_results(df: pd.DataFrame, output_path: Path) -> None:
+    # Completed and partial files always use the same seven-column schema.
+    df.to_excel(output_path, columns=OUTPUT_COLUMNS, index=False)
 
 
 def create_driver() -> webdriver.Chrome:
@@ -428,13 +396,7 @@ def scraping_worker(
     driver: webdriver.Chrome | None = None
 
     try:
-        df = pd.read_excel(config.input_path)
-        if "NIC" not in df.columns:
-            raise ValueError("The Excel file must contain a 'NIC' column.")
-
-        subject_result_column = ensure_output_columns(
-            df, config.subject_name, config.output_mode
-        )
+        df = load_input_sheet(config.input_path)
         total_rows = len(df.index)
 
         send_message(
@@ -464,8 +426,6 @@ def scraping_worker(
             send_message(worker_queue, "current", nic=nic or "<blank>")
 
             if not is_valid_nic(nic):
-                df.at[row_index, "Scrape Status"] = "Skipped"
-                df.at[row_index, "Scrape Notes"] = "Invalid NIC format"
                 skipped += 1
                 processed += 1
                 send_message(
@@ -511,28 +471,20 @@ def scraping_worker(
                     stop_event,
                     skip_event,
                 )
-                parsed = parse_results(raw_text, config.subject_name)
-                apply_parsed_data(
-                    df,
-                    row_index,
-                    parsed,
-                    subject_result_column,
-                    config.output_mode,
-                )
+                parsed = parse_results(raw_text)
+                apply_parsed_data(df, row_index, parsed)
 
                 succeeded += 1
                 send_message(
                     worker_queue,
                     "log",
                     text=(
-                        f"Completed {nic} | {subject_result_column}: "
-                        f"{parsed['Selected Subject Result'] or 'Not found'}"
+                        f"Completed {nic} | ICT Grade: "
+                        f"{parsed['ICT Grade'] or 'Not found'}"
                     ),
                 )
 
             except SkipCurrentRow as exc:
-                df.at[row_index, "Scrape Status"] = "Skipped"
-                df.at[row_index, "Scrape Notes"] = str(exc)
                 skipped += 1
                 send_message(worker_queue, "log", text=f"Skipped {nic}: {exc}")
 
@@ -540,8 +492,6 @@ def scraping_worker(
                 raise
 
             except Exception as exc:
-                df.at[row_index, "Scrape Status"] = "Error"
-                df.at[row_index, "Scrape Notes"] = str(exc)
                 failed += 1
                 send_message(worker_queue, "log", text=f"Error for {nic}: {exc}")
 
@@ -569,7 +519,7 @@ def scraping_worker(
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         output_path = config.input_path.with_name(f"completed_results_{timestamp}.xlsx")
-        df.to_excel(output_path, index=False)
+        save_results(df, output_path)
 
         send_message(
             worker_queue,
@@ -591,7 +541,7 @@ def scraping_worker(
                 output_path = config.input_path.with_name(
                     f"partial_results_{timestamp}.xlsx"
                 )
-                df.to_excel(output_path, index=False)
+                save_results(df, output_path)
         except Exception:
             output_path = None
 
@@ -633,8 +583,6 @@ class ScraperApp(ctk.CTk):
         self.skip_event = threading.Event()
 
         self.file_path_var = ctk.StringVar(value="")
-        self.subject_var = ctk.StringVar(value="Combined Mathematics")
-        self.output_mode_var = ctk.StringVar(value=DEFAULT_OUTPUT_MODE)
         self.exam_year_var = ctk.StringVar(value="2025")
         self.timeout_var = ctk.StringVar(value=str(DEFAULT_TIMEOUT_SECONDS))
         self.current_nic_var = ctk.StringVar(value="Current NIC: -")
@@ -671,8 +619,8 @@ class ScraperApp(ctk.CTk):
         subtitle = ctk.CTkLabel(
             header,
             text=(
-                "Load an Excel file, choose the subject exactly as it appears on the website, "
-                "then process each NIC without freezing the desktop app."
+                "Load NIC numbers from the first Excel column to retrieve ICT grades, "
+                "student names, ranks, Z-scores and subject streams."
             ),
             font=ctk.CTkFont(size=14),
             justify="left",
@@ -848,40 +796,19 @@ class ScraperApp(ctk.CTk):
         )
         subject_label.grid(row=3, column=0, padx=18, pady=(4, 6), sticky="w")
 
-        self.subject_entry = ctk.CTkEntry(
+        subject_value = ctk.CTkLabel(
             parent,
-            textvariable=self.subject_var,
-            placeholder_text="Example: Combined Mathematics",
-            height=40,
-            corner_radius=12,
+            text=ICT_SUBJECT_NAME,
+            font=ctk.CTkFont(size=14),
+            text_color=THEME_TEXT,
+            justify="left",
+            anchor="w",
+            wraplength=280,
         )
-        self.subject_entry.grid(row=4, column=0, padx=18, pady=(0, 12), sticky="ew")
-
-        output_label = ctk.CTkLabel(
-            parent,
-            text="Output Type",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=label_color,
-        )
-        output_label.grid(row=5, column=0, padx=18, pady=(4, 6), sticky="w")
-
-        self.output_menu = ctk.CTkOptionMenu(
-            parent,
-            values=["Results Only", "Results + Ranks", "Full Student Data"],
-            variable=self.output_mode_var,
-            height=40,
-            corner_radius=12,
-            fg_color=THEME_GREEN,
-            button_color="#175A4D",
-            button_hover_color="#12443A",
-            dropdown_fg_color=THEME_CARD,
-            dropdown_hover_color="#EAF1EF",
-            text_color="#FFFFFF",
-        )
-        self.output_menu.grid(row=6, column=0, padx=18, pady=(0, 12), sticky="ew")
+        subject_value.grid(row=4, column=0, padx=18, pady=(0, 12), sticky="ew")
 
         compact_row = ctk.CTkFrame(parent, fg_color="transparent")
-        compact_row.grid(row=7, column=0, padx=18, pady=(0, 12), sticky="ew")
+        compact_row.grid(row=5, column=0, padx=18, pady=(0, 12), sticky="ew")
         compact_row.grid_columnconfigure(0, weight=1)
         compact_row.grid_columnconfigure(1, weight=1)
 
@@ -920,18 +847,19 @@ class ScraperApp(ctk.CTk):
         helper = ctk.CTkLabel(
             parent,
             text=(
-                "NIC validation runs before Selenium starts. Invalid values are marked "
-                "as skipped automatically to save time."
+                "Put NIC numbers in column A, with or without a NIC header. "
+                "Blank rows are ignored. Invalid NICs are skipped and logged; "
+                "their result cells remain blank."
             ),
             font=ctk.CTkFont(size=13),
             justify="left",
             wraplength=280,
             text_color="#6A827D",
         )
-        helper.grid(row=8, column=0, padx=18, pady=(0, 18), sticky="w")
+        helper.grid(row=6, column=0, padx=18, pady=(0, 18), sticky="w")
 
         actions = ctk.CTkFrame(parent, fg_color="transparent")
-        actions.grid(row=9, column=0, padx=18, pady=(0, 18), sticky="ew")
+        actions.grid(row=7, column=0, padx=18, pady=(0, 18), sticky="ew")
         actions.grid_columnconfigure(0, weight=1)
         actions.grid_columnconfigure(1, weight=1)
         actions.grid_columnconfigure(2, weight=1)
@@ -992,7 +920,6 @@ class ScraperApp(ctk.CTk):
             return
 
         file_path = Path(self.file_path_var.get().strip())
-        subject_name = normalize_spaces(self.subject_var.get())
         exam_year = self.exam_year_var.get().strip()
 
         try:
@@ -1003,13 +930,6 @@ class ScraperApp(ctk.CTk):
 
         if not file_path.exists():
             messagebox.showerror("Missing File", "Select a valid Excel file before starting.")
-            return
-
-        if not subject_name:
-            messagebox.showerror(
-                "Missing Subject",
-                "Enter the subject name exactly as it appears on the website.",
-            )
             return
 
         if not exam_year.isdigit():
@@ -1025,8 +945,6 @@ class ScraperApp(ctk.CTk):
 
         config = ScrapeConfig(
             input_path=file_path,
-            subject_name=subject_name,
-            output_mode=self.output_mode_var.get(),
             exam_year=exam_year,
             captcha_timeout=captcha_timeout,
         )
@@ -1040,7 +958,7 @@ class ScraperApp(ctk.CTk):
         self.summary_var.set("Success: 0 | Skipped: 0 | Failed: 0")
         self.current_nic_var.set("Current NIC: -")
         self.append_log(
-            f"Starting run for subject '{subject_name}' with output mode '{config.output_mode}'."
+            f"Starting run for {ICT_SUBJECT_NAME}."
         )
 
         self.set_running_state(True)
@@ -1059,8 +977,6 @@ class ScraperApp(ctk.CTk):
         self.start_button.configure(state=running_state)
         self.file_entry.configure(state=running_state)
         self.browse_button.configure(state=running_state)
-        self.subject_entry.configure(state=running_state)
-        self.output_menu.configure(state=running_state)
         self.year_entry.configure(state=running_state)
         self.timeout_entry.configure(state=running_state)
         self.stop_button.configure(state=control_state)
@@ -1196,3 +1112,4 @@ class ScraperApp(ctk.CTk):
 if __name__ == "__main__":
     app = ScraperApp()
     app.mainloop()
+
