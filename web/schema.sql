@@ -109,3 +109,5 @@ CREATE TABLE IF NOT EXISTS result_onedrive_files (
 
 CREATE INDEX IF NOT EXISTS result_sessions_seen ON result_sessions(last_seen);
 CREATE INDEX IF NOT EXISTS result_microsoft_flows_expiry ON result_microsoft_flows(expires_at);
+
+ALTER TABLE result_onedrive_connections ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'msgraph';

@@ -71,8 +71,7 @@ def import_workbook(content: bytes) -> WorkbookImport:
         # Detect once at upload. Subsequent writes use the stored file flag.
         has_title_row = not valid_nic(normalize_nic(header[0]))
         start_row = 2 if has_title_row else 1
-        result_headers = [str(value or '').strip() for value in header[1:]] == COLUMNS[1:]
-        read_results = not has_title_row or result_headers
+        # B:G always use the fixed output order, including custom/blank titles.
         for index, row in enumerate(sheet.iter_rows(min_row=start_row, min_col=1, max_col=7, values_only=True), start_row):
             nic = normalize_nic(row[0])
             if not nic:
@@ -82,8 +81,7 @@ def import_workbook(content: bytes) -> WorkbookImport:
                 raise ValueError('Unmerge result cells in columns B:G in NIC rows.')
             record = {column: '' for column in COLUMNS}
             record['NIC'] = nic
-            if read_results:
-                record.update({column: text(row[index]) for index, column in enumerate(COLUMNS[1:], 1)})
+            record.update({column: text(row[index]) for index, column in enumerate(COLUMNS[1:], 1)})
             records.append(record)
             if len(records) > MAX_ROWS:
                 raise ValueError(f'Import up to {MAX_ROWS:,} NICs at a time.')

@@ -158,15 +158,16 @@ def share_path(url):
 
 
 class Graph:
-    def __init__(self, token):
+    def __init__(self, token, timeout=15):
         self.token=token
+        self.timeout=timeout
 
     def request(self, method, path, **kwargs):
         if not path.startswith('/') or path.startswith('//'):
             raise OneDriveError('Invalid Microsoft resource.')
         try:
             response=httpx.request(method,GRAPH+path,headers={**kwargs.pop('headers',{}),'Authorization':'Bearer '+self.token},
-                                   timeout=15,follow_redirects=False,**kwargs)
+                                   timeout=self.timeout,follow_redirects=False,**kwargs)
             if response.status_code>=400:
                 messages={401:'Microsoft authorization expired. Reconnect the account.',
                           403:'Microsoft denied access to this workbook.',404:'OneDrive workbook not found.',

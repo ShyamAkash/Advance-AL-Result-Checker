@@ -1,0 +1,254 @@
+"""OneDrive request isolation, transfer fencing and workbook import regressions.
+No live Microsoft account or CAPTCHA service is used.
+"""
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import MagicMock,patch
+from uuid import uuid4
+
+from cryptography.fernet import Fernet
+from openpyxl import Workbook,load_workbook
+from web import rclone_drive as drive
+from web.core import COLUMNS,import_workbook
+from web.store import data_status
+
+
+CONFIG={'type':'onedrive','drive_id':'drive-id','drive_type':'personal',
+        'token':json.dumps({'access_token':'synthetic-access','refresh_token':'synthetic-refresh','token_type':'Bearer','expiry':'2099-01-01T00:00:00Z'})}
+ITEM={'id':'item-id','name':'Class.xlsx','size':100,'eTag':'"version-1"','file':{'mimeType':'excel'},
+      'parentReference':{'id':'parent-id','driveId':'drive-id'},'webUrl':'https://onedrive.live.com/test'}
+
+
+def workbook(rows):
+    book=Workbook();sheet=book.active
+    for row in rows:sheet.append(row)
+    sheet['B2'].number_format='@';sheet.column_dimensions['B'].width=28
+    result=io.BytesIO();book.save(result);book.close();return result.getvalue()
+
+
+class ImportRecognitionTests(unittest.TestCase):
+    def test_custom_and_blank_headers_do_not_discard_saved_results(self):
+        complete=['200012345678','Student',0,12,0,'Physical Science','A']
+        partial=['912345678V','Partial',None,None,'-0.1200']
+        for header in [['Class A'],['NIC','Name','District rank','Island rank','Z score','Stream','Grade'],['NIC',' Student Name ']]:
+            imported=import_workbook(workbook([header,complete,partial,['200112345678']]))
+            self.assertTrue(imported.has_title_row)
+            self.assertEqual([data_status(r) for r in imported.records],['complete','partial','pending'])
+            self.assertEqual(imported.records[0]['Z-Score'],'0')
+            self.assertEqual(imported.records[0]['District Rank'],'0')
+            self.assertEqual(imported.records[1]['Z-Score'],'-0.1200')
+
+    def test_headerless_first_completed_student_is_preserved(self):
+        imported=import_workbook(workbook([['200012345678','Student',1,2,'1.1000','Arts','A'],['912345678V','Partial']]))
+        self.assertFalse(imported.has_title_row)
+        self.assertEqual([data_status(r) for r in imported.records],['complete','partial'])
+
+
+class RcloneSecurityTests(unittest.TestCase):
+    def test_rejects_remote_code_execution_hooks_and_alternate_providers(self):
+        for option,value in [('type','local'),('token_url','https://evil.example/token'),('auth_url','https://evil.example'),
+                             ('client_secret','secret'),('client_id','custom-app'),('config_refresh_token','cmd.exe'),('region','cn')]:
+            with self.subTest(option=option),self.assertRaises(drive.OneDriveError):
+                drive.normalize_config({**CONFIG,option:value})
+        with self.assertRaises(drive.OneDriveError):drive.normalize_config({**CONFIG,'drive_id':'x\n[evil]'})
+
+    def test_accepts_only_one_whitelisted_onedrive_remote(self):
+        self.assertEqual(drive.normalize_config({'remote':CONFIG})['drive_id'],'drive-id')
+        with self.assertRaises(drive.OneDriveError):drive.normalize_config({'a':CONFIG,'b':CONFIG})
+        with self.assertRaises(drive.OneDriveError):drive.normalize_config({**CONFIG,'token':'{}'})
+
+    def test_real_binary_uses_temporary_config_and_can_transfer_local_bytes(self):
+        with drive.Remote(CONFIG) as remote:
+            folder=remote.folder;source=folder/'source';target=folder/'target';source.write_bytes(b'workbook-test')
+            self.assertEqual(remote.config_file.stat().st_mode&0o777,0o600)
+            self.assertIn(b'rclone v',remote.run('version'))
+            remote.run('copyto',source,target)
+            self.assertEqual(target.read_bytes(),b'workbook-test')
+        self.assertFalse(folder.exists())
+
+    def test_upload_fences_cloud_version_and_forces_small_single_part_transfer(self):
+        with drive.Remote(CONFIG) as remote:
+            with patch.object(remote,'run') as call:
+                remote.upload(ITEM,b'workbook')
+            args=call.call_args.args
+            self.assertIn('--header-upload',args);self.assertIn('If-Match: "version-1"',args)
+            self.assertIn('--onedrive-upload-cutoff',args)
+            self.assertIn('cloud:Class.xlsx',args)
+            with patch.object(remote,'run') as call:
+                with self.assertRaises(drive.OneDriveError):remote.upload({**ITEM,'eTag':None},b'workbook')
+                call.assert_not_called()
+
+    def test_subprocess_output_cannot_leak_credentials_and_does_not_inherit_app_secrets(self):
+        with drive.Remote(CONFIG) as remote,patch.dict(os.environ,{'NONECAP_API':'private-app-secret','DATABASE_URL':'private-db-secret','RCLONE_CONFIG_CLOUD_TYPE':'local'}):
+            result=subprocess.CompletedProcess([],1,stdout=b'',stderr=b'401 secret-access-token')
+            with patch.object(subprocess,'run',return_value=result) as run:
+                with self.assertRaises(drive.OneDriveError) as error:remote.run('about','cloud:','--json')
+            self.assertNotIn('secret-access-token',str(error.exception))
+            child=run.call_args.kwargs['env']
+            self.assertNotIn('NONECAP_API',child);self.assertNotIn('DATABASE_URL',child)
+            self.assertNotIn('RCLONE_CONFIG_CLOUD_TYPE',child)
+
+    def test_timed_out_transfer_is_bounded_and_has_safe_error(self):
+        with drive.Remote(CONFIG) as remote:
+            with patch.object(subprocess,'run',side_effect=subprocess.TimeoutExpired('rclone',1)):
+                with self.assertRaisesRegex(drive.OneDriveError,'timed out'):remote.run('about','cloud:','--json')
+
+
+class RcloneApiTests(unittest.TestCase):
+    def setUp(self):
+        import test_web
+        test_web.AuthAndApiTests.setUp(self)
+        self.env=patch.dict(os.environ,{'SUPERADMIN_PASSWORD':'synthetic-super'})
+        self.env.start();self.addCleanup(self.env.stop)
+        self.store.session_active.return_value=True
+
+    def signin(self,password):
+        self.assertEqual(self.client.post('/api/session',json={'password':password}).status_code,200)
+
+    def test_connection_import_is_superadmin_only_and_does_not_return_tokens(self):
+        import app as server
+        self.signin('test-admin-password')
+        with patch.object(server.onedrive,'connect_import',return_value={'id':str(uuid4()),'name':'School'}) as connect:
+            response=self.client.post('/api/superadmin/onedrive/connect',files={'file':('connection.json',json.dumps({'remote':CONFIG}).encode(),'application/json')})
+            self.assertEqual(response.status_code,403);connect.assert_not_called()
+            self.signin('synthetic-super')
+            response=self.client.post('/api/superadmin/onedrive/connect',files={'file':('connection.json',json.dumps({'remote':CONFIG}).encode(),'application/json')})
+            self.assertEqual(response.status_code,200)
+            self.assertNotIn('synthetic-access',response.text);self.assertNotIn('synthetic-refresh',response.text)
+
+    def test_invalid_config_hooks_are_rejected_without_starting_a_process(self):
+        self.signin('synthetic-super')
+        with patch.object(subprocess,'run') as execute:
+            response=self.client.post('/api/superadmin/onedrive/connect',files={'file':('connection.json',json.dumps({'remote':{**CONFIG,'token_url':'https://evil.example'}}).encode(),'application/json')})
+        self.assertEqual(response.status_code,400);execute.assert_not_called()
+
+    def test_sync_requires_an_existing_file_and_uses_only_server_linked_credentials(self):
+        import app as server
+        from web.store import MissingFile
+        self.signin('test-user-password')
+        with patch.object(server.onedrive,'sync',return_value=False) as sync:
+            response=self.client.post('/api/files/'+str(self.file_id)+'/onedrive/sync',json={'connection_id':str(uuid4())})
+            self.assertEqual(response.status_code,200);self.assertEqual(response.json(),{'synced':False})
+            sync.assert_called_once_with(self.store,self.file_id)
+            self.store.get_file.side_effect=MissingFile
+            response=self.client.post('/api/files/'+str(uuid4())+'/onedrive/sync',json={})
+            self.assertEqual(response.status_code,404);self.assertEqual(sync.call_count,1)
+
+    def test_setup_download_is_superadmin_only(self):
+        self.signin('test-user-password');self.assertEqual(self.client.get('/api/superadmin/onedrive/setup').status_code,403)
+        self.signin('synthetic-super');response=self.client.get('/api/superadmin/onedrive/setup')
+        self.assertEqual(response.status_code,200);self.assertIn('attachment',response.headers['content-disposition'])
+
+
+@unittest.skipUnless(os.environ.get('TEST_DATABASE_URL'),'Set TEST_DATABASE_URL for isolated SQL tests.')
+class RcloneDatabaseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import psycopg
+        from psycopg import sql
+        from psycopg.conninfo import make_conninfo
+        from web.store import PostgresStore
+        cls.base=os.environ['TEST_DATABASE_URL'];cls.schema='rclone_test_'+uuid4().hex
+        with psycopg.connect(cls.base) as conn:conn.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(cls.schema)))
+        cls.store=PostgresStore(make_conninfo(cls.base,options='-c search_path='+cls.schema));cls.store.initialize()
+
+    @classmethod
+    def tearDownClass(cls):
+        import psycopg
+        from psycopg import sql
+        with psycopg.connect(cls.base) as conn:conn.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(cls.schema)))
+
+    def setUp(self):
+        self.env=patch.dict(os.environ,{'ONEDRIVE_TOKEN_KEY':Fernet.generate_key().decode()});self.env.start();self.addCleanup(self.env.stop)
+        with self.store.transaction() as conn:
+            conn.execute('TRUNCATE result_files,result_onedrive_connections CASCADE')
+        self.connection=uuid4();self.file=uuid4()
+        with self.store.transaction() as conn:
+            conn.execute("INSERT INTO result_onedrive_connections(id,account_key,display_name,email,encrypted_cache,provider) VALUES (%s,'account','School','test@example.com',%s,'rclone')",(self.connection,drive.seal(CONFIG)))
+        self.nic='200012345678';self.store.create_file(self.file,'Class.xlsx','2025',{'url':'blob','pathname':'path'},[{'NIC':self.nic,'Student Name':'Student'}])
+        drive.link(self.store,self.file,self.connection,{**ITEM,'drive_id':'drive-id','item_id':'item-id'})
+        self.remote=MagicMock();self.remote.config=CONFIG.copy();self.remote.graph.request.return_value=ITEM
+        self.remote.download.return_value=workbook([['Custom title'],[self.nic]])
+        self.remote.__enter__.return_value=self.remote
+
+    def test_credential_rotation_is_encrypted_and_retained_after_operation_failure(self):
+        self.remote.config={**CONFIG,'token':json.dumps({'access_token':'rotated','refresh_token':'rotated-refresh'})}
+        with patch.object(drive,'Remote',return_value=self.remote):
+            with self.assertRaises(drive.OneDriveError):
+                with drive.connection(self.store,self.connection):raise drive.OneDriveError('Provider unavailable')
+        with self.store.transaction() as conn:
+            stored=conn.execute('SELECT encrypted_cache FROM result_onedrive_connections WHERE id=%s',(self.connection,)).fetchone()['encrypted_cache']
+        self.assertNotIn('rotated',stored);self.assertIn('rotated',drive.unseal(stored)['token'])
+
+    def test_completed_and_partial_uploads_are_classified_and_only_remaining_nic_is_claimed(self):
+        self.store.delete_file(self.file,lambda *args:None)
+        records=import_workbook(workbook([['Custom title'],[self.nic,'Complete',1,2,'1.2000','Arts','A'],['912345678V','Partial'],['200112345678']])).records
+        self.store.create_file(self.file,'Class.xlsx','2025',{'url':'blob','pathname':'path'},records)
+        info=self.store.get_file(self.file);self.assertEqual((info['complete'],info['partial'],info['remaining']),(1,1,2))
+        claimed=[self.store.claim(self.file,'worker-'+str(i)) for i in range(2)]
+        self.assertNotIn(self.nic,[i['nic'] for i in claimed])
+
+    def test_real_upload_endpoint_returns_imported_complete_and_partial_counts(self):
+        import app as server
+        from fastapi.testclient import TestClient
+        env={'APP_PASSWORD':'synthetic-user','ADMIN_PASSWORD':'synthetic-admin','SUPERADMIN_PASSWORD':'synthetic-super','VERCEL':''}
+        blob=MagicMock();blob.put.return_value={'url':'blob','pathname':'uploaded'}
+        server.app.dependency_overrides[server.get_store]=lambda:self.store
+        server.app.dependency_overrides[server.get_blobs]=lambda:blob
+        try:
+            with patch.dict(os.environ,env),patch.object(server,'try_snapshot',return_value=True),TestClient(server.app) as client:
+                self.assertEqual(client.post('/api/session',json={'password':'synthetic-admin'}).status_code,200)
+                content=workbook([['Class list'],[self.nic,'Student',1,2,'0.0000','Arts','A'],['912345678V','Partial']])
+                response=client.post('/api/admin/files',files={'file':('Already filled.xlsx',content,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')},data={'year':'2025'})
+                self.assertEqual(response.status_code,200,response.text)
+                result=response.json();self.assertEqual((result['complete'],result['partial'],result['remaining']),(1,1,1))
+        finally:server.app.dependency_overrides.clear()
+
+    def test_transfer_preserves_formatting_and_leaves_newer_database_revision_pending(self):
+        def edit_during_transfer(*args):
+            # A student save remains possible while cloud I/O is in progress.
+            item=self.store.claim(self.file,'concurrent-worker')
+            self.store.finish(self.file,item['id'],'concurrent-worker',item['lease_token'],{'ICT Grade':'A'})
+        self.remote.upload.side_effect=edit_during_transfer
+        with patch.object(drive,'Remote',return_value=self.remote):self.assertTrue(drive.sync(self.store,self.file))
+        updated=self.remote.upload.call_args.args[1]
+        book=load_workbook(io.BytesIO(updated));self.addCleanup(book.close)
+        self.assertEqual(book.active['B2'].value,'Student');self.assertEqual(book.active.column_dimensions['B'].width,28)
+        self.assertEqual(book.active['B2'].number_format,'@')
+        self.assertFalse(self.store.get_file(self.file)['onedrive_synced'])
+        self.assertEqual(self.store.rows(self.file)[0]['values']['ICT Grade'],'A')
+
+    def test_changed_nic_layout_does_not_upload_and_keeps_saved_database_results(self):
+        self.remote.download.return_value=workbook([['Title'],['912345678V']])
+        with patch.object(drive,'Remote',return_value=self.remote):self.assertFalse(drive.sync(self.store,self.file))
+        self.remote.upload.assert_not_called()
+        self.assertEqual(self.store.rows(self.file)[0]['values']['Student Name'],'Student')
+
+    def test_conflict_keeps_pending_state_and_never_uses_unconditional_retry(self):
+        self.remote.upload.side_effect=drive.OneDriveError('Workbook changed during sync. Retry sync.')
+        with patch.object(drive,'Remote',return_value=self.remote):self.assertFalse(drive.sync(self.store,self.file))
+        self.assertEqual(self.remote.upload.call_count,1);self.assertFalse(self.store.get_file(self.file)['onedrive_synced'])
+
+    def test_disconnect_retains_file_and_original_workbook(self):
+        with patch.object(drive,'Remote') as remote:
+            drive.disconnect(self.store,self.connection)
+            self.assertFalse(drive.sync(self.store,self.file));remote.assert_not_called()
+        self.assertEqual(self.store.get_file(self.file)['total'],1)
+
+    def test_parallel_publishers_use_one_transfer_and_other_returns_quickly(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        entered=threading.Event();proceed=threading.Event()
+        self.remote.download.side_effect=lambda *args:(entered.set(),proceed.wait(3),workbook([['Title'],[self.nic]]))[-1]
+        with patch.object(drive,'Remote',return_value=self.remote),ThreadPoolExecutor(2) as pool:
+            first=pool.submit(drive.sync,self.store,self.file);self.assertTrue(entered.wait(2))
+            second=pool.submit(drive.sync,self.store,self.file)
+            self.assertFalse(second.result(1));proceed.set();self.assertTrue(first.result(3))
+        self.remote.upload.assert_called_once()
+
+
+if __name__=='__main__':unittest.main()

@@ -13,6 +13,7 @@ Import this repository with the **FastAPI** framework and `app.py` entrypoint. S
 | `DATABASE_URL` | A Neon PostgreSQL pooled connection string, normally with `-pooler` in the hostname and `sslmode=require`. |
 | `BLOB_READ_WRITE_TOKEN` | A token for a **private Vercel Blob store** linked to the project. |
 | `SUPERADMIN_PASSWORD` | A third, different password for `/superadmin`. Required for monitoring and OneDrive management. |
+| `ONEDRIVE_TOKEN_KEY` | Required only for OneDrive. A Fernet key encrypting connection credentials in Neon. |
 | `SESSION_SECRET` | Optional independent, long random session-signing secret. |
 | `EXAM_YEAR` | Optional; defaults to `2025`, the official service's year during testing. |
 | `HCAPTCHA_SITEKEY` | Optional override only if the official results page changes its public key. An unrelated hCaptcha key will not authorise the official API. |
@@ -34,12 +35,12 @@ Admins upload `.xlsx` or `.xlsm` files, up to 3 MB and 10,000 nonblank NIC rows.
 
 Existing files already in the database are automatically marked `has_title_row = true` when the new column is added on the first database request after redeployment. The migration is idempotent: later restarts keep the saved flags on new headerless uploads. **No manual SQL queries are required.**
 
-An existing completed or partially completed workbook can also be uploaded to carry previous work into Neon. In a titled workbook, the result headers B:G must match the names below (A1 may retain the original title). A headerless workbook reads the same seven columns from row 1:
+An existing completed or partially completed workbook can also be uploaded to carry previous work into Neon. Columns B:G are always read in the fixed output order below, even if their headings are blank, use different capitalization/spacing, or have custom labels. A1 may retain a class title. A headerless workbook reads the same seven columns from row 1:
 
 | NIC | Student Name | District Rank | Island Rank | Z-Score | Subject Stream | ICT Grade |
 | --- | --- | --- | --- | --- | --- | --- |
 
-For a NIC-only workbook, the result fields start blank. The subject is always `INFORMATION & COMMUNICATION TECHNOLOGY` and cannot be edited.
+Uploads immediately show counts of complete and partial records. Complete records are not offered for checking again; partial records retain every existing nonempty field. A fully processed upload opens in the Completed tab. For a NIC-only workbook, the result fields start blank. The subject is always `INFORMATION & COMMUNICATION TECHNOLOGY` and cannot be edited.
 
 ## Shared assignments and progress
 
@@ -104,7 +105,7 @@ node --test test_frontend.cjs
 For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a PostgreSQL test connection and run:
 
 ```bat
-py -m unittest -v test_store test_superadmin
+py -m unittest -v test_store test_superadmin test_session_privacy test_rclone
 ```
 
 The integration suite creates and removes an isolated schema. It tests simultaneous claims, duplicate NICs, repeated requests, lease expiry, stale writers, heartbeats, partial merges, terminal invalid records, shared completion status, and serialized overwrites of the uploaded workbook, preservation of formatting and other Excel ZIP parts, recovery after Blob failure, saved/completed row filters, completed-file browsing, persistence of the admin setting, per-file title detection, first-row results in headerless workbooks, upgrades from the previous database schema, cascading deletion, cleanup failure recovery, and deletion racing a workbook save. Frontend tests cover confirmation, cancellation and role restrictions. It never uses the app's `DATABASE_URL` as a test fallback.
@@ -124,26 +125,47 @@ The overview refreshes every two seconds and displays active sessions, tabs, per
 
 Layouts adapt to phones: file cards, wrapping controls, stacked upload/link forms, touch-sized buttons, responsive monitoring cards, and horizontally scrollable results tables. Password fields use 16px text on phones to prevent automatic iOS zoom.
 
-## Connect OneDrive for Business / SharePoint
+## OneDrive through rclone on Vercel
 
-1. Register a **Web** application in Microsoft Entra. Use organizational accounts (single tenant or organizations) and add the exact redirect URI `https://YOUR-DEPLOYMENT/api/superadmin/onedrive/callback`.
-2. Add delegated Microsoft Graph permissions `Files.ReadWrite` and `User.Read`. MSAL also requests the standard sign-in and offline-access scopes. Grant tenant consent if your organization requires it. This is delegated access, not application-wide access.
-3. Set `MS_CLIENT_ID`, `MS_CLIENT_SECRET` (the secret **value**), `MS_TENANT_ID` (`organizations` or your tenant ID), and `MS_REDIRECT_URI` in Vercel.
-4. Generate an encryption key with `py -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` after installing requirements. Set its output as `ONEDRIVE_TOKEN_KEY`. Keep it separately from the database and do not commit it. Replacing it requires reconnecting Microsoft accounts.
-5. Sign in using the superadmin password, select **Connect Microsoft**, and complete Microsoft's sign-in and consent screen. Then select the connected account, paste an editable `.xlsx` OneDrive/SharePoint sharing link, choose the exam year, and add the workbook. The Microsoft account must have edit access. Adding the link redeems its sharing invitation for that account so subsequent writes can access it. Connecting does not expand access granted by the owner or tenant.
+The current connector supports personal OneDrive, OneDrive for Business and SharePoint file storage through rclone's registered Microsoft application. You do not need your own Azure subscription, Entra tenant, client ID or client secret. The old Microsoft Excel cell API connection has been replaced for new connections; it is not used for personal drives.
 
-Use a dedicated account containing only the result workbooks. `Files.ReadWrite` is broader than the selected file: Microsoft's permission is not restricted to the workbook linked in this interface. The backend exposes no arbitrary Graph proxy to admins or users. MSAL handles authorization-code validation and PKCE. A short-lived, single-use encrypted OAuth flow is bound to the initiating superadmin session. Cached tokens are encrypted in Neon; refresh and token-cache rotation are serialized across server instances. Configure application/platform logging to avoid collecting OAuth callback query strings. Secrets and provider error bodies are never returned in dashboard responses.
+### Deploy
 
-Supported live workbooks are **OneDrive for Business and SharePoint `.xlsx` files**. Personal/consumer OneDrive is explicitly rejected: the supported Excel session workflow is organizational, and replacing whole personal-drive workbooks during coediting risks overwriting other edits. Personal OneDrive support is not included in this implementation. See Microsoft's [Excel API overview](https://learn.microsoft.com/en-us/graph/api/resources/excel?view=graph-rest-1.0) and [Excel range updates](https://learn.microsoft.com/en-us/graph/api/range-update?view=graph-rest-1.0).
+`vercel.json` runs `python tools/install_rclone.py` during the build. This downloads rclone **1.76.0 for Linux AMD64**, verifies the pinned SHA-256 before extracting anything, and includes `vendor/rclone` in the function bundle. A bad or unavailable download stops the build. The binary is never fetched or installed during a user request. The build was exercised locally with the actual verified binary; Vercel production deployment still requires your project credentials/settings.
 
-A linked workbook is imported once, its title-row decision saved, and a private Blob copy retained for downloads and recovery. Each saved result is committed to Neon and the Blob copy, then pushed to the linked workbook using value-only B:G range updates. Existing formatting and other columns are preserved. Nonempty app results are authoritative for those result cells; blank app fields do not erase independently populated cells. This is outgoing synchronization after app saves, not a bidirectional subscription: later manual workbook edits are not imported automatically into the app.
+Keep the existing database and private Blob settings. Set `ONEDRIVE_TOKEN_KEY` once, using the output of:
 
-Keep the NIC list and row layout fixed while users work. The app checks the NIC sequence on every pending sync and rechecks targeted NIC rows immediately before writing. Microsoft does not provide an atomic compare-and-write operation for a worksheet range; moving rows concurrently between that check and write can still race. For layout changes, stop work and import the revised workbook as a new file. Up to 20 separated changed-row groups (250 consecutive rows per request) are supported in one sync; contiguous result sheets are recommended. Writes for one file are serialized. A partially failed sync is safe to retry; already matching cells are skipped. **Sync** and Excel downloads retry pending writes. No polling path performs background cloud writes or requires a continuously running server.
+```bat
+py -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+```
 
-Disconnect asks for confirmation, removes the app's encrypted credential cache and disables linked-file synchronization. It retains saved results and Blob downloads. It does not revoke Microsoft's consent; the account owner can additionally revoke the app in Microsoft's account/organization settings. Reconnecting the same account restores its existing workbook links; select **Sync** to publish pending results. Deleting a linked file after the usual confirmation removes only the app's database/Blob copy; it never deletes the original OneDrive workbook.
+Changing this key requires reconnecting accounts. The `MS_CLIENT_ID`, `MS_CLIENT_SECRET`, `MS_TENANT_ID` and `MS_REDIRECT_URI` settings are no longer needed for the rclone connection. Database upgrades run automatically; **no manual SQL is required**.
 
-The schema migration in `web/schema.sql` creates the monitoring and Microsoft tables automatically. **No manual SQL is required.** Live Microsoft consent and workbook writes require your app registration and were not tested against a real account in the development environment. Automated tests use recorded-shape mocked Graph responses and an isolated real PostgreSQL database.
+### Connect once as superadmin
 
+1. Install [rclone](https://rclone.org/downloads/) on your computer (1.76.0 recommended) and make it available in CMD. No Python virtual environment is needed.
+2. Open **Superadmin → OneDrive → Connect OneDrive**, download **setup**, and run `py connect_onedrive.py` in CMD. Complete Microsoft's normal sign-in/consent and choose your OneDrive when prompted.
+3. Upload the resulting `onedrive-connection.json` in that same dialog. Only superadmin can connect/disconnect accounts or add workbook links. The uploaded file contains credentials: do not share or commit it, and delete the local export after connecting. Credentials are stored encrypted in Neon and never returned by the dashboard.
+4. Select the connection, enter a relative workbook path such as `Classes/2025.xlsx` (or an accessible Microsoft sharing link), select the exam year, and add it. `.xlsx` and `.xlsm`, the existing 3 MB limit, first-sheet rule, stored title-row flag and partial/completed import recognition all apply.
+5. Your computer may then be turned off. File transfers and credential refresh run inside Vercel requests.
+
+Use a dedicated results account. rclone's Microsoft consent grants broader file access than the workbooks selected in this interface. The server exposes no generic rclone commands, local-file remote, RC server, arbitrary provider or alternate token URL. Connection imports are restricted to a single whitelisted OneDrive configuration. Child processes receive no database, app-password or other provider secrets.
+
+A sharing link is not enough by itself: the connected account must have edit access, and rclone must be able to access the containing folder. Shared-with-me items/shortcuts have Microsoft/rclone limitations. Workbooks in the connected account's own OneDrive are the most predictable setup. This connector does not create anonymous guest sessions.
+
+### Saving and concurrency
+
+Results commit to Neon and the same private Blob workbook first. OneDrive transfers use a **separate HTTP request** so they do not delay saving a result. While a signed-in browser is open, progress polling queues pending connected files, one transfer per tab at a time; the database serializes cloud publishers across tabs and Vercel instances. **Sync** retries immediately. Automatic attempts back off after errors. If all clients close, pending cloud changes wait for another active client or a later Sync; there is no permanently running worker or paid cron requirement.
+
+Each transfer downloads the latest workbook, checks the stored NIC sequence and title-row layout, patches only the first worksheet's result values using the existing XML-preserving updater, and uploads the workbook in place. Formatting, other worksheets, drawings and macros are retained. Nonempty app fields are authoritative; blank app fields preserve existing remote values. Later manual remote edits are not automatically imported into Neon. Do not rearrange NICs or add/remove students while the file is being processed.
+
+The upload carries the downloaded eTag in `If-Match` and uses a single small-file request with no unconditional retry. Conflicts leave the file pending. A result committed while a cloud transfer is in progress is not marked synced accidentally: the older revision is recorded and the new revision remains pending. Cloud I/O does not hold the file's result-save row lock. Per-connection locks protect token refresh/rotation, and refreshed tokens are persisted even if a subsequent operation fails. Temporary files and configs live only under `/tmp` and are removed at request completion. Config permissions are 0600, raw subprocess errors are never exposed, and each transfer has a bounded deadline within the configured function duration.
+
+Existing Entra-linked accounts display **Reconnect required**. Import a new connection for the same verified drive to restore its existing file links and keep all saved results. Disconnect asks for confirmation, removes credentials, and preserves saved results/downloads. Deleting a linked file removes the app's database/Blob copy and does not delete the original OneDrive workbook.
+
+### Verification limits
+
+The actual pinned rclone executable and local transfers, malformed-config rejection, secret isolation, migration, partial/completed imports, revision races and conflict handling were tested. Microsoft account consent and live cloud reads/writes require your account and have not been exercised here; validate the first linked workbook after deployment before processing a full class.
 
 ## Session privacy and upgrade fixes
 

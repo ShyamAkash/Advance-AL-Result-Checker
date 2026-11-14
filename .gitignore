@@ -5,3 +5,7 @@ __pycache__/
 !.env.example
 .vercel/
 node_modules/
+
+vendor/rclone
+onedrive-connection.json
+rclone.conf

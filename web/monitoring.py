@@ -71,7 +71,7 @@ class MonitoringStore:
                 FROM result_items''').fetchone()
             links=conn.execute('''SELECT l.file_id,l.connection_id,l.synced_revision,l.last_synced_at,l.sync_error,
                 l.web_url FROM result_onedrive_files l''').fetchall()
-            connections=conn.execute('''SELECT c.id,c.display_name,c.email,c.connected_at,c.refreshed_at,
+            connections=conn.execute('''SELECT c.id,c.display_name,c.email,c.provider,c.connected_at,c.refreshed_at,
                 count(l.file_id)::int AS files FROM result_onedrive_connections c
                 LEFT JOIN result_onedrive_files l ON l.connection_id=c.id GROUP BY c.id ORDER BY c.connected_at DESC''').fetchall()
         # Never expose session credentials or OAuth caches. These short labels are display-only.

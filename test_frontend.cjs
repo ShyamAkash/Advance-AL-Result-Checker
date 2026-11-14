@@ -7,7 +7,7 @@ function extract(start,end){return source.slice(source.indexOf(start),source.ind
 function context(){
  const elements=new Map();const c=vm.createContext({Date,JSON,encodeURIComponent,setTimeout,clearTimeout});
  c.$=id=>{if(!elements.has(id))elements.set(id,{disabled:false,textContent:'',style:{},hidden:false,children:[],classList:{toggle(){}},replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);},addEventListener(){},setAttribute(){},close(){this.open=false;}});return elements.get(id);};
- c.superView=false;c.manager=()=>c.role==='admin'||c.role==='superadmin';c.home=()=>c.role==='superadmin'?'/superadmin':c.role==='admin'?'/admin':'/';c.sendPresence=()=>{};c.filesKey='';c.rowsKey='';c.config={columns:['NIC','Student Name','District Rank','Island Rank','Z-Score','Subject Stream','ICT Grade'],official_page_enabled:false};c.dataOnly=false;c.offset=0;c.rowView='saved';c.rowsRequest=0;c.filesRequest=0;c.listView='active';c.settingsVersion=0;c.settingsSaving=false;c.mode='inline';c.officialEnabled=()=>c.config.official_page_enabled===true;c.loadSettings=async()=>{};c.current={id:'item',nic:'200012345678',lease_token:'lease',status:'pending',values:{}};c.workerId='worker';c.fileId='file';c.fileInfo={remaining:1,done:0,total:1};c.busy=false;c.healthy=true;c.token='human-token';c.polling=false;c.renewing=false;c.nextRenewAt=0;c.role='user';c.document={hidden:false,createElement:()=>({children:[],append(...items){this.children.push(...items);},addEventListener(type,fn){this[type]=fn;}})};c.renderControls=()=>{};c.renderProgress=()=>{};c.loadRows=async()=>{};c.resetCaptcha=()=>{c.token='';};c.ensureCaptcha=()=>{};c.workMessage=message=>{c.message=message;};c.notify=()=>{};c.claim=async()=>{};c.post=body=>({body:JSON.stringify(body)});
+ c.queueDriveSync=()=>{};c.superView=false;c.manager=()=>c.role==='admin'||c.role==='superadmin';c.home=()=>c.role==='superadmin'?'/superadmin':c.role==='admin'?'/admin':'/';c.sendPresence=()=>{};c.filesKey='';c.rowsKey='';c.config={columns:['NIC','Student Name','District Rank','Island Rank','Z-Score','Subject Stream','ICT Grade'],official_page_enabled:false};c.dataOnly=false;c.offset=0;c.rowView='saved';c.rowsRequest=0;c.filesRequest=0;c.listView='active';c.settingsVersion=0;c.settingsSaving=false;c.mode='inline';c.officialEnabled=()=>c.config.official_page_enabled===true;c.loadSettings=async()=>{};c.current={id:'item',nic:'200012345678',lease_token:'lease',status:'pending',values:{}};c.workerId='worker';c.fileId='file';c.fileInfo={remaining:1,done:0,total:1};c.busy=false;c.healthy=true;c.token='human-token';c.polling=false;c.renewing=false;c.nextRenewAt=0;c.role='user';c.document={hidden:false,createElement:()=>({children:[],append(...items){this.children.push(...items);},addEventListener(type,fn){this[type]=fn;}})};c.renderControls=()=>{};c.renderProgress=()=>{};c.loadRows=async()=>{};c.resetCaptcha=()=>{c.token='';};c.ensureCaptcha=()=>{};c.workMessage=message=>{c.message=message;};c.notify=()=>{};c.claim=async()=>{};c.post=body=>({body:JSON.stringify(body)});
  vm.runInContext(extract('function assignment()','function showLogin()'),c);return c;
 }
 test('fetch controls reject stale or disconnected assignments',()=>{
@@ -210,4 +210,24 @@ test('superadmin overview refreshes permission state alongside monitoring',async
 test('sign-out UI clears remembered credentials and the previous permission cache',()=>{
  const c=context();let cleared=0;c.clearSavedApiKey=()=>{cleared++;};c.nonecapConfig={has_own_key:true,enabled:true,user_keys_allowed:true};c.clearInterval=()=>{};c.timer=null;
  vm.runInContext(extract('function showLogin()','function officialEnabled()'),c);c.showLogin();assert.equal(cleared,1);assert.equal(c.nonecapConfig.has_own_key,false);assert.equal(c.nonecapConfig.enabled,false);
+});
+
+test('cloud sync requests contain only the linked file identifier and avoid duplicate in-flight jobs',async()=>{
+ const c=context();c.driveSyncing=false;c.driveRetryAt=new Map();let finish,requests=0,path;
+ c.api=async url=>{requests++;path=url;return new Promise(resolve=>{finish=resolve;});};
+ vm.runInContext(extract('async function queueDriveSync(','function presenceBody('),c);
+ const files=[{id:'linked',onedrive_connected:true,onedrive_synced:false}];
+ const first=c.queueDriveSync(files);await c.queueDriveSync(files);assert.equal(requests,1);assert.equal(path,'/api/files/linked/onedrive/sync');
+ finish({json:async()=>({synced:true})});await first;assert.equal(c.driveSyncing,false);
+});
+test('unlinked, disconnected and already-synced files do not make cloud requests',async()=>{
+ const c=context();c.driveSyncing=false;c.driveRetryAt=new Map();let requests=0;c.api=async()=>{requests++;};
+ vm.runInContext(extract('async function queueDriveSync(','function presenceBody('),c);
+ await c.queueDriveSync([{id:'old',onedrive_connected:false,onedrive_synced:false},{id:'saved',onedrive_connected:true,onedrive_synced:true}]);assert.equal(requests,0);
+});
+test('fully filled uploads open Completed and show imported counts',async()=>{
+ const c=context();let handler,selected,message;c.$('upload-form').addEventListener=(event,fn)=>{handler=fn;};c.$('file').files=[{}];c.$('year').value='2025';c.FormData=class{append(){}};
+ c.api=async()=>({json:async()=>({complete:3,partial:0,remaining:0})});c.setListView=async value=>{selected=value;};c.notify=value=>{message=value;};
+ vm.runInContext(extract("$('upload-form').addEventListener", "$('back').addEventListener"),c);c.role='admin';await handler({preventDefault(){}});
+ assert.equal(selected,'completed');assert.match(message,/3 complete/);assert.equal(c.busy,false);
 });

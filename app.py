@@ -25,7 +25,7 @@ from web.blobs import VercelBlobs, XLSX_TYPE, XLSM_TYPE
 from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_workbook
 from web.official import OfficialError, fetch_official
 from web.nonecap import solve_nonecap, NonecapError
-from web import onedrive
+from web import rclone_drive as onedrive
 from web.store import LeaseLost, MissingFile, PostgresStore, StorageNotConfigured
 
 ROOT = Path(__file__).parent
@@ -234,7 +234,7 @@ def publish_snapshot(store, blobs, file_id):
             content = update_workbook(blobs.get(file['source_url']), records, has_title_row=file['has_title_row'])
             blob = blobs.put(file['source_path'], content, workbook_type(file['name']), overwrite=True)
             store.mark_workbook(conn, file_id, file['revision'], blob)
-    return onedrive.sync(store,file_id)
+    return True  # Cloud transfers use a separate request so saves finish promptly.
 
 
 def try_snapshot(store, blobs, file_id):
@@ -404,6 +404,9 @@ def download_original(file_id: UUID,session=Depends(admin_session),store=Depends
 def sync_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
     if not try_snapshot(store,blobs,file_id):
         raise HTTPException(503,'Excel sync pending.')
+    synced=onedrive.sync(store,file_id)
+    if not synced:
+        raise HTTPException(503,'OneDrive sync pending.')
     return {'ok':True}
 
 
@@ -523,30 +526,33 @@ def presence(body: Presence, request: Request, session=Depends(authenticated),st
 
 @app.get('/api/superadmin/overview')
 def overview(session=Depends(superadmin_session),store=Depends(get_store)):
-    return {**store.dashboard(),'microsoft_configured':onedrive.configured()}
+    return {**store.dashboard(),'onedrive_configured':onedrive.configured(),'onedrive_provider':'rclone'}
 
 
 @app.post('/api/superadmin/onedrive/connect')
-def connect_onedrive(session=Depends(superadmin_session),store=Depends(get_store)):
-    try:
-        return {'url':onedrive.start(store,session)}
-    except onedrive.OneDriveError:
-        raise
-    except Exception:
-        raise HTTPException(503,'Microsoft sign-in unavailable.') from None
+async def connect_onedrive(file: UploadFile=File(...),name: str=Form(''),session=Depends(superadmin_session),store=Depends(get_store)):
+    content=await file.read(onedrive.MAX_CONFIG_BYTES+1)
+    if len(content)>onedrive.MAX_CONFIG_BYTES:
+        raise HTTPException(400,'Connection file is too large.')
+    try:config=json.loads(content)
+    except (ValueError,UnicodeError):raise HTTPException(400,'Upload a valid connection JSON file.') from None
+    return await run_in_threadpool(onedrive.connect_import,store,config,name.strip()[:200])
+
+
+@app.get('/api/superadmin/onedrive/setup')
+def onedrive_setup(session=Depends(superadmin_session)):
+    return FileResponse(ROOT/'tools'/'connect_onedrive.py',media_type='text/x-python',filename='connect_onedrive.py')
 
 
 @app.get('/api/superadmin/onedrive/callback')
-def onedrive_callback(request: Request,session=Depends(superadmin_session),store=Depends(get_store)):
-    try:
-        onedrive.callback(store,session,dict(request.query_params))
-        status='connected'
-    except Exception:
-        status='failed'
-    # Do not retain authorization codes in the destination URL or render provider errors.
-    response=RedirectResponse('/superadmin?microsoft='+status,status_code=303)
-    response.headers['Referrer-Policy']='no-referrer'
-    return response
+def retired_onedrive_callback(session=Depends(superadmin_session)):
+    raise HTTPException(410,'Use a OneDrive connection file to reconnect.')
+
+
+@app.post('/api/files/{file_id}/onedrive/sync')
+def sync_onedrive(file_id: UUID,session=Depends(authenticated),store=Depends(get_store)):
+    store.get_file(file_id)
+    return {'synced':onedrive.sync(store,file_id)}
 
 
 @app.delete('/api/superadmin/onedrive/connections/{connection_id}')
@@ -571,7 +577,7 @@ def link_onedrive_file(body: OneDriveFile,session=Depends(superadmin_session),st
     except ValueError as exc:
         raise HTTPException(400,str(exc)) from None
     name=str(item['name']).replace('\\','/').split('/')[-1][:200]
-    file_id=uuid4();source=blobs.put(f'uploads/{file_id}/original.xlsx',content,workbook_type(name))
+    file_id=uuid4();extension=Path(name).suffix.lower();source=blobs.put(f'uploads/{file_id}/original{extension}',content,workbook_type(name))
     created=False
     try:
         result=store.create_file(file_id,name,body.year,source,imported.records,has_title_row=imported.has_title_row)

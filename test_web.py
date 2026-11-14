@@ -216,6 +216,7 @@ class AuthAndApiTests(unittest.TestCase):
         self.store.create_file.return_value=self.info
         self.store.rows.return_value=[]
         self.store.get_settings.return_value={'official_page_enabled':False}
+        self.store.get_nonecap_settings.return_value={'nonecap_enabled':False,'nonecap_user_keys_allowed':False}
         self.store.snapshot.return_value=({'revision':0,'excel_revision':0,'exam_year':'2025'},[])
         server.app.dependency_overrides[server.get_store]=lambda:self.store
         server.app.dependency_overrides[server.get_blobs]=lambda:self.blobs

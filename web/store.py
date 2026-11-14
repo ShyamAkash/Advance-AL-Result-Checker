@@ -50,6 +50,8 @@ def data_status(data):
 FILE_SUMMARY = '''
 SELECT f.id,f.name,f.exam_year,f.has_title_row,f.revision,f.excel_revision,f.created_at,
     EXISTS(SELECT 1 FROM result_onedrive_files l WHERE l.file_id=f.id) AS onedrive_linked,
+    EXISTS(SELECT 1 FROM result_onedrive_files l JOIN result_onedrive_connections c ON c.id=l.connection_id
+        WHERE l.file_id=f.id AND c.provider='rclone') AS onedrive_connected,
     NOT EXISTS(SELECT 1 FROM result_onedrive_files l WHERE l.file_id=f.id AND
        (l.connection_id IS NULL OR l.synced_revision<f.revision OR l.sync_error<>'')) AS onedrive_synced,
     count(i.id)::int AS total,

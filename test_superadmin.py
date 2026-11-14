@@ -83,26 +83,23 @@ class SuperadminApiTests(unittest.TestCase):
 
     def test_cross_origin_mutations_rejected_but_same_origin_allowed(self):
         self.super_signin()
-        with patch.object(onedrive,'start',return_value='https://login.microsoftonline.com/test') as begin:
-            response=self.client.post('/api/superadmin/onedrive/connect',json={},headers={'Origin':'https://evil.example'})
+        with patch.object(server.onedrive,'connect_import',return_value={'id':str(uuid4()),'name':'School'}) as begin:
+            response=self.client.post('/api/superadmin/onedrive/connect',files={'file':('connection.json',b'{}','application/json')},headers={'Origin':'https://evil.example'})
             self.assertEqual(response.status_code,403);begin.assert_not_called()
-            response=self.client.post('/api/superadmin/onedrive/connect',json={},headers={'Origin':'http://testserver'})
+            response=self.client.post('/api/superadmin/onedrive/connect',files={'file':('connection.json',b'{}','application/json')},headers={'Origin':'http://testserver'})
             self.assertEqual(response.status_code,200)
 
     def test_disconnect_requires_real_boolean_confirmation(self):
         self.super_signin();url='/api/superadmin/onedrive/connections/'+str(uuid4())
-        with patch.object(onedrive,'disconnect') as disconnect:
+        with patch.object(server.onedrive,'disconnect') as disconnect:
             for body,status in [({},422),({'confirmed':False},400),({'confirmed':'true'},422),({'confirmed':True},200)]:
                 self.assertEqual(self.client.request('DELETE',url,json=body).status_code,status)
             disconnect.assert_called_once()
 
-    def test_callback_clears_code_and_hides_provider_error(self):
+    def test_retired_callback_does_not_accept_authorization_codes(self):
         self.super_signin()
-        with patch.object(onedrive,'callback',side_effect=ValueError('secret provider response')):
-            response=self.client.get('/api/superadmin/onedrive/callback?code=private-code&state=x',follow_redirects=False)
-        self.assertEqual(response.status_code,303)
-        self.assertEqual(response.headers['location'],'/superadmin?microsoft=failed')
-        self.assertEqual(response.headers['referrer-policy'],'no-referrer')
+        response=self.client.get('/api/superadmin/onedrive/callback?code=private-code&state=x',follow_redirects=False)
+        self.assertEqual(response.status_code,410)
         self.assertNotIn('private-code',response.text)
 
 

@@ -205,3 +205,5 @@ dialog code{color:var(--foreground)}
  .login form{padding:24px}
  #monitor-status{font-size:12px}
 }
+
+.connect-form{display:grid;gap:14px;margin-top:18px}.connect-form label{display:grid;gap:6px;color:var(--muted);font-size:13px}.connect-form input{width:100%}

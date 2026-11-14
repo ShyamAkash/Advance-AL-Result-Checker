@@ -9,6 +9,7 @@ const bridgeCalls=new Map();
 let superView=false,nextPresenceAt=0,presenceBusy=false,connectionsKey='';
 let nonecapConfig={enabled:false,user_keys_allowed:false,has_own_key:false},autoSolving=false,autoSolveAll=false;
 let accessSettingsSaving=false,accessSettingsVersion=0;
+let driveSyncing=false;const driveRetryAt=new Map();
 function manager(){return role==='admin'||role==='superadmin';}
 function home(){return role==='superadmin'?'/superadmin':role==='admin'?'/admin':'/';}
 function notify(message,error=false){clearTimeout(noticeTimer);$('notice').textContent=message;$('notice').className=error?'error':'';$('notice').hidden=false;noticeTimer=setTimeout(()=>$('notice').hidden=true,4500);}
@@ -16,7 +17,7 @@ function workMessage(message,error=false){$('work-message').textContent=message;
 async function api(path,options={}){let response;try{response=await fetch(path,{credentials:'same-origin',...options});}catch{const error=new Error('Connection lost.');error.status=0;throw error;}if(!response.ok){let data=await response.json().catch(()=>({}));const error=new Error(typeof data.detail==='string'?data.detail:'Request failed.');error.status=response.status;if(response.status===401){role=null;showLogin();}throw error;}return response;}
 const post=body=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 function assignment(){return current?{worker_id:workerId,item_id:current.id,lease_token:current.lease_token}:null;}
-function clearSavedApiKey(){for(const name of ['localStorage','sessionStorage']){try{window[name].removeItem('user_api_key');}catch{}}const input=$('nonecap-key-input');if(input)input.value='';}
+function clearSavedApiKey(){for(const name of ['localStorage','sessionStorage']){try{window[name].removeItem('user_api_key');}catch{}}for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}}
 function showLogin(){clearSavedApiKey();nonecapConfig={enabled:false,user_keys_allowed:false,has_own_key:false};clearInterval(timer);current=null;token='';$('app').hidden=true;$('login').hidden=false;resetCaptcha();}
 function officialEnabled(){return config?.official_page_enabled===true;}
 function applySettings(settings){
@@ -64,6 +65,7 @@ async function loadFiles(){
  const requested=listView,request=++filesRequest;
  const data=await(await api('/api/files'+(requested==='completed'?'?completed=true':''))).json();
  if(listView!==requested||request!==filesRequest||fileId)return;
+ queueDriveSync(data.files);
  const files=data.files.filter(file=>requested==='completed'?file.remaining===0:file.remaining>0);
  const key=JSON.stringify([role,requested,files]);if(key===filesKey)return;filesKey=key;
  $('files-body').replaceChildren(...files.map(file=>{
@@ -97,7 +99,7 @@ async function loadRows(){
  $('rows-page').textContent=data.rows.length?(offset+1)+'–'+(offset+data.rows.length):'0';
 }
 function leaveDeletedFile(){current=null;fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;filesRequest++;filesKey='';rowsKey='';healthy=true;resetCaptcha();history.replaceState({},'',home());$('work-view').hidden=true;$('files-view').hidden=false;}
-async function refresh(){if(polling||!role||document.hidden)return;polling=true;const requested=fileId;try{if(superView){await Promise.all([loadDashboard(),loadNonecapSettings()]);return;}await loadSettings();if(typeof loadNonecapSettings==='function')await loadNonecapSettings();if(requested){const update=await(await api('/api/files/'+requested)).json();if(fileId!==requested)return;fileInfo=update;renderProgress();await loadRows();}else await loadFiles();}catch(error){if(error.status===404&&requested&&fileId===requested&&!busy){leaveDeletedFile();await loadFiles().catch(e=>notify(e.message,true));notify('File deleted.');}else notify(error.message,true);}finally{polling=false;}}
+async function refresh(){if(polling||!role||document.hidden)return;polling=true;const requested=fileId;try{if(superView){await Promise.all([loadDashboard(),loadNonecapSettings()]);return;}await loadSettings();if(typeof loadNonecapSettings==='function')await loadNonecapSettings();if(requested){const update=await(await api('/api/files/'+requested)).json();if(fileId!==requested)return;fileInfo=update;queueDriveSync([fileInfo]);renderProgress();await loadRows();}else await loadFiles();}catch(error){if(error.status===404&&requested&&fileId===requested&&!busy){leaveDeletedFile();await loadFiles().catch(e=>notify(e.message,true));notify('File deleted.');}else notify(error.message,true);}finally{polling=false;}}
 async function release(){const body=assignment(),previous=fileId;current=null;healthy=true;resetCaptcha();if(body&&previous){try{await api('/api/files/'+previous+'/release',post(body));}catch{}}renderControls();}
 async function openFile(id,readOnly=false){
  if(busy)return;superView=false;$('super-view').hidden=true;busy=true;renderControls();await release();fileId=id;fileInfo=null;offset=0;dataOnly=readOnly;rowView=readOnly?'complete':'saved';rowsRequest++;filesRequest++;rowsKey='';
@@ -119,7 +121,7 @@ function switchMode(value){if(value==='helper'&&!officialEnabled())return;mode=v
 function bridge(action,payload={}){if(!officialEnabled())return Promise.reject(new Error('Official page disabled.'));return new Promise((resolve,reject)=>{const id=crypto.randomUUID(),timeout=setTimeout(()=>{bridgeCalls.delete(id);reject(new Error('Install and pair the Chrome helper.'));},action==='prepare'?25000:4000);bridgeCalls.set(id,{resolve,reject,timeout});window.postMessage({source:'ict-results-dashboard',id,action,payload},location.origin);});}
 window.addEventListener('message',event=>{if(event.source!==window||event.origin!==location.origin||event.data?.source!=='ict-results-helper')return;const pending=bridgeCalls.get(event.data.id);if(!pending)return;clearTimeout(pending.timeout);bridgeCalls.delete(event.data.id);event.data.error?pending.reject(new Error(event.data.error)):pending.resolve(event.data.result);});
 async function download(url,name){try{const response=await api(url),blob=await response.blob(),link=document.createElement('a'),object=URL.createObjectURL(blob);link.href=object;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(object),1000);}catch(error){notify(error.message,true);}}
-function setListView(value){listView=value;$('active-files').classList.toggle('active',value==='active');$('completed-files').classList.toggle('active',value==='completed');$('active-files').setAttribute('aria-pressed',String(value==='active'));$('completed-files').setAttribute('aria-pressed',String(value==='completed'));$('upload-form').hidden=!manager()||value==='completed';loadFiles().catch(error=>notify(error.message,true));}
+function setListView(value){listView=value;$('active-files').classList.toggle('active',value==='active');$('completed-files').classList.toggle('active',value==='completed');$('active-files').setAttribute('aria-pressed',String(value==='active'));$('completed-files').setAttribute('aria-pressed',String(value==='completed'));$('upload-form').hidden=!manager()||value==='completed';return loadFiles().catch(error=>notify(error.message,true));}
 async function startApp(){
  clearSavedApiKey();role=config.role;$('login').hidden=true;$('app').hidden=false;$('super-nav').hidden=role!=='superadmin';
  $('upload-form').hidden=!manager()||listView==='completed';$('admin-settings').hidden=!manager();
@@ -136,7 +138,7 @@ async function startApp(){
 }
 $('login-form').addEventListener('submit',async event=>{event.preventDefault();const button=event.currentTarget.querySelector('button');button.disabled=true;try{const data=await(await api('/api/session',post({password:$('password').value}))).json();$('password').value='';$('login-error').textContent='';config.role=data.role;await startApp();}catch(error){$('login-error').textContent=error.message;}finally{button.disabled=false;}});
 $('logout').addEventListener('click',async()=>{if(busy)return;await release();await api('/api/session',{method:'DELETE'});role=null;fileId=null;history.replaceState({},'','/');showLogin();});
-$('upload-form').addEventListener('submit',async event=>{event.preventDefault();if(!manager()||busy)return;const file=$('file').files[0];if(!file)return;busy=true;$('upload').disabled=true;try{const form=new FormData();form.append('file',file);form.append('year',$('year').value);await api('/api/admin/files',{method:'POST',body:form});$('file').value='';notify('Uploaded.');await loadFiles();}catch(error){notify(error.message,true);}finally{busy=false;$('upload').disabled=false;}});
+$('upload-form').addEventListener('submit',async event=>{event.preventDefault();if(!manager()||busy)return;const file=$('file').files[0];if(!file)return;busy=true;$('upload').disabled=true;try{const form=new FormData();form.append('file',file);form.append('year',$('year').value);const uploaded=await(await api('/api/admin/files',{method:'POST',body:form})).json();$('file').value='';notify('Uploaded · '+uploaded.complete+' complete · '+uploaded.partial+' partial.');await setListView(uploaded.remaining===0?'completed':'active');}catch(error){notify(error.message,true);}finally{busy=false;$('upload').disabled=false;}});
 $('back').addEventListener('click',async()=>{if(busy)return;await release();fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;history.replaceState({},'',home());$('work-view').hidden=true;$('files-view').hidden=false;await refresh();sendPresence(true);});
 $('active-files').addEventListener('click',()=>setListView('active'));$('completed-files').addEventListener('click',()=>setListView('completed'));
 $('official-page-enabled').addEventListener('change',()=>saveSettings());
@@ -144,12 +146,19 @@ $('next').addEventListener('click',()=>claim());$('skip').addEventListener('clic
 $('prepare').addEventListener('click',async()=>{if(!current||busy||!officialEnabled())return;busy=true;renderControls();try{await bridge('prepare',{nic:current.nic,year:fileInfo.exam_year});if(officialEnabled())workMessage('Complete CAPTCHA, then return and fetch.');}catch(error){workMessage(error.message,true);if(officialEnabled())$('helper-dialog').showModal();}finally{busy=false;renderControls();}});
 $('fetch-helper').addEventListener('click',async()=>{if(!current||busy||!officialEnabled())return;const nic=current.nic;busy=true;renderControls();try{const data=await bridge('read',{nic});if(!officialEnabled())return;if(data.nic!==nic)throw new Error('Different NIC. Open the official page again.');busy=false;await fetchResult(data.token);}catch(error){workMessage(error.message,true);}finally{busy=false;renderControls();}});
 $('helper-guide').addEventListener('click',()=>{if(officialEnabled())$('helper-dialog').showModal();});$('close-helper').addEventListener('click',()=>$('helper-dialog').close());$('origin').value=location.origin;
-$('auto-solve').addEventListener('click',()=>{autoSolveAll=false;doAutoSolve();});$('auto-solve-all').addEventListener('click',()=>{if(autoSolveAll){autoSolveAll=false;autoSolveMessage('Auto-solve stopped.');renderControls();return;}if(!window.confirm('Auto-solve all remaining NICs? This will use API credits.'))return;autoSolveAll=true;renderControls();doAutoSolve();});$('nonecap-key-btn').addEventListener('click',()=>{const input=$('nonecap-key-input');if(input)input.value='';$('remove-nonecap-key').hidden=!nonecapConfig.has_own_key;$('nonecap-key-dialog').showModal();});
+$('auto-solve').addEventListener('click',()=>{autoSolveAll=false;doAutoSolve();});$('auto-solve-all').addEventListener('click',()=>{if(autoSolveAll){autoSolveAll=false;autoSolveMessage('Auto-solve stopped.');renderControls();return;}if(!window.confirm('Auto-solve all remaining NICs? This will use API credits.'))return;autoSolveAll=true;renderControls();doAutoSolve();});$('nonecap-key-btn').addEventListener('click',()=>{for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}$('remove-nonecap-key').hidden=!nonecapConfig.has_own_key;$('nonecap-key-dialog').showModal();});
 $('download-results').addEventListener('click',()=>download('/api/files/'+fileId+'/excel',fileInfo.name));
 $('rows-view').addEventListener('change',()=>{rowView=$('rows-view').value;offset=0;loadRows().catch(error=>notify(error.message,true));});
 $('previous-page').addEventListener('click',()=>{offset=Math.max(0,offset-50);loadRows().catch(error=>notify(error.message,true));});$('next-page').addEventListener('click',()=>{offset+=50;loadRows().catch(error=>notify(error.message,true));});
 window.addEventListener('pagehide',()=>{if(role)navigator.sendBeacon('/api/presence',new Blob([JSON.stringify(presenceBody(true))],{type:'application/json'}));if(current&&fileId&&!busy){navigator.sendBeacon('/api/files/'+fileId+'/release',new Blob([JSON.stringify(assignment())],{type:'application/json'}));}});
 document.addEventListener('visibilitychange',()=>{sendPresence(true);if(!document.hidden){refresh();renew();}});
+async function queueDriveSync(files){
+ if(!role||driveSyncing)return;
+ const file=(files||[]).find(f=>f.onedrive_connected&&f.onedrive_synced===false&&(driveRetryAt.get(f.id)||0)<=Date.now());
+ if(!file)return;driveSyncing=true;driveRetryAt.set(file.id,Date.now()+30000);
+ try{const data=await(await api('/api/files/'+file.id+'/onedrive/sync',post({}))).json();if(data.synced)driveRetryAt.set(file.id,Date.now()+5000);}
+ catch{}finally{driveSyncing=false;}
+}
 function presenceBody(leaving=false){return {worker_id:workerId,file_id:fileId,page:superView?'superadmin':fileId?(dataOnly?'data':'work'):'files',visible:!document.hidden,leaving};}
 async function sendPresence(force=false){
  if(!role||presenceBusy||(!force&&Date.now()<nextPresenceAt))return;
@@ -167,13 +176,14 @@ async function loadDashboard(){
  $('monitor-status').textContent='Live · '+new Date().toLocaleTimeString();
  const labels={online_sessions:'Sessions',tabs:'Active tabs',editing:'Editing',files:'Files',remaining:'Remaining',complete:'Completed',partial:'Partial',errors:'Errors'};
  $('metrics').replaceChildren(...Object.entries(labels).map(([key,label])=>{const card=document.createElement('div'),number=document.createElement('strong'),name=document.createElement('span');number.textContent=data.counts[key]||0;name.textContent=label;card.append(number,name);return card;}));
- $('connect-microsoft').disabled=!data.microsoft_configured;$('microsoft-setup').hidden=data.microsoft_configured;
+ $('connect-microsoft').disabled=!data.onedrive_configured;$('microsoft-setup').hidden=data.onedrive_configured;queueDriveSync(data.files);
  const key=JSON.stringify(data.connections);if(key!==connectionsKey){connectionsKey=key;const selected=$('microsoft-account').value;
-  $('connections').replaceChildren(...data.connections.map(connection=>{const card=document.createElement('div'),text=document.createElement('div'),title=document.createElement('strong'),detail=document.createElement('span');card.className='connection-card';title.textContent=connection.display_name||connection.email;detail.textContent=connection.email+' · '+connection.files+' files';text.append(title,detail);card.append(text,action('Disconnect',()=>disconnectMicrosoft(connection)));return card;}));
-  $('microsoft-account').replaceChildren(...data.connections.map(connection=>{const option=document.createElement('option');option.value=connection.id;option.textContent=connection.email||connection.display_name;return option;}));
+  $('connections').replaceChildren(...data.connections.map(connection=>{const card=document.createElement('div'),text=document.createElement('div'),title=document.createElement('strong'),detail=document.createElement('span');card.className='connection-card';title.textContent=connection.display_name||connection.email;detail.textContent=(connection.email||'OneDrive')+' · '+connection.files+' files'+(connection.provider!=='rclone'?' · Reconnect required':'');text.append(title,detail);card.append(text,action('Disconnect',()=>disconnectMicrosoft(connection)));return card;}));
+  const writable=data.connections.filter(c=>c.provider==='rclone');
+  $('microsoft-account').replaceChildren(...writable.map(connection=>{const option=document.createElement('option');option.value=connection.id;option.textContent=connection.email||connection.display_name;return option;}));
   if(data.connections.some(c=>c.id===selected))$('microsoft-account').value=selected;
  }
- $('onedrive-form').hidden=!data.connections.length;
+ $('onedrive-form').hidden=!data.connections.some(c=>c.provider==='rclone');
  monitorRows('monitor-files',data.files,file=>[file.name,file.done+' / '+file.total,file.sessions,file.tabs,file.editing,
   (!file.excel_synced?'Excel pending':'Excel saved')+(file.onedrive?' · '+(file.onedrive.sync_error||(!file.onedrive.connection_id?'Disconnected':file.onedrive.synced_revision<file.revision?'OneDrive pending':'OneDrive saved')):'')]);
  monitorRows('monitor-tabs',data.tabs,tab=>[tab.session,tab.file_name||'—',tab.page,tab.nic||'—',tab.nic?'Editing':tab.visible?'Viewing':'Background',dateLabel(tab.last_seen)]);
@@ -190,14 +200,16 @@ async function showFiles(){
  await refresh();sendPresence(true);
 }
 async function disconnectMicrosoft(connection){
- if(!window.confirm('Disconnect '+connection.email+'? Linked workbooks will stop syncing. Saved results stay.'))return;
+ if(!window.confirm('Disconnect '+(connection.email||connection.display_name)+'? Linked workbooks will stop syncing. Saved results stay.'))return;
  try{await api('/api/superadmin/onedrive/connections/'+connection.id,{...post({confirmed:true}),method:'DELETE'});await loadDashboard();notify('Disconnected.');}catch(error){notify(error.message,true);}
 }
 $('overview-tab').addEventListener('click',()=>showOverview().catch(error=>notify(error.message,true)));
 $('files-tab').addEventListener('click',()=>showFiles().catch(error=>notify(error.message,true)));
 $('nonecap-enabled').addEventListener('change',()=>saveAccessSettings());
 $('nonecap-user-keys').addEventListener('change',()=>saveAccessSettings());
-$('connect-microsoft').addEventListener('click',async()=>{const button=$('connect-microsoft');button.disabled=true;try{const data=await(await api('/api/superadmin/onedrive/connect',post({}))).json();location.assign(data.url);}catch(error){button.disabled=false;notify(error.message,true);}});
+$('connect-microsoft').addEventListener('click',()=>$('drive-connect-dialog').showModal());
+$('close-drive-connect').addEventListener('click',()=>{$('drive-connection-file').value='';$('drive-connect-dialog').close();});
+$('drive-connect-form').addEventListener('submit',async event=>{event.preventDefault();const file=$('drive-connection-file').files[0];if(!file)return;const button=$('save-drive-connect');button.disabled=true;try{const form=new FormData();form.append('file',file);form.append('name',$('drive-label').value);await api('/api/superadmin/onedrive/connect',{method:'POST',body:form});$('drive-connection-file').value='';$('drive-connect-dialog').close();await loadDashboard();notify('OneDrive connected.');}catch(error){notify(error.message,true);}finally{button.disabled=false;}});
 $('onedrive-form').addEventListener('submit',async event=>{event.preventDefault();const button=$('link-workbook');button.disabled=true;try{await api('/api/superadmin/onedrive/files',post({connection_id:$('microsoft-account').value,url:$('onedrive-link').value,year:$('onedrive-year').value}));$('onedrive-link').value='';await loadDashboard();notify('Workbook added.');}catch(error){notify(error.message,true);}finally{button.disabled=false;}});
 $('close-nonecap-key').addEventListener('click',()=>$('nonecap-key-dialog').close());
 $('nonecap-key-form').addEventListener('submit',async event=>{event.preventDefault();const key=$('nonecap-key-input').value.trim();if(!key){notify('Enter an API key.',true);return;}try{await api('/api/nonecap/key',{...post({api_key:key}),method:'PUT'});$('nonecap-key-input').value='';$('nonecap-key-dialog').close();nonecapConfig.has_own_key=true;notify('API key saved.');renderNonecap();}catch(error){notify(error.message,true);}});
