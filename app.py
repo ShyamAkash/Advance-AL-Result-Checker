@@ -24,6 +24,7 @@ from starlette.concurrency import run_in_threadpool
 from web.blobs import VercelBlobs, XLSX_TYPE, XLSM_TYPE
 from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_workbook
 from web.official import OfficialError, fetch_official
+from web.nonecap import solve_nonecap, NonecapError
 from web import onedrive
 from web.store import LeaseLost, MissingFile, PostgresStore, StorageNotConfigured
 
@@ -200,7 +201,10 @@ def list_files(completed: bool=False, session=Depends(authenticated), store=Depe
 
 @app.get('/api/settings')
 def get_settings(session=Depends(authenticated), store=Depends(get_store)):
-    return store.get_settings()
+    settings = store.get_settings()
+    nonecap = store.get_nonecap_settings()
+    settings['nonecap_enabled'] = nonecap['nonecap_enabled']
+    return settings
 
 
 class Settings(BaseModel):
@@ -401,6 +405,87 @@ def sync_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_st
     if not try_snapshot(store,blobs,file_id):
         raise HTTPException(503,'Excel sync pending.')
     return {'ok':True}
+
+
+@app.get('/api/nonecap/settings')
+def nonecap_settings(session=Depends(authenticated), store=Depends(get_store)):
+    settings = store.get_nonecap_settings()
+    has_own_key = bool(store.get_nonecap_key(session['sid']))
+    is_superadmin = session['role'] == 'superadmin'
+    enabled = is_superadmin or bool(settings.get('nonecap_enabled'))
+    user_keys_allowed = is_superadmin or bool(settings.get('nonecap_user_keys_allowed'))
+    return {'enabled': enabled,
+            'user_keys_allowed': user_keys_allowed,
+            'has_own_key': has_own_key,
+            'nonecap_enabled': bool(settings.get('nonecap_enabled')),
+            'nonecap_user_keys_allowed': bool(settings.get('nonecap_user_keys_allowed'))}
+
+
+class NonecapSettings(BaseModel):
+    enabled: StrictBool
+    user_keys_allowed: StrictBool
+
+
+@app.put('/api/superadmin/nonecap/settings')
+def set_nonecap_settings(body: NonecapSettings, session=Depends(superadmin_session), store=Depends(get_store)):
+    result = store.set_nonecap_settings(body.enabled, body.user_keys_allowed)
+    return result
+
+
+class NonecapKey(BaseModel):
+    api_key: str = Field(min_length=1, max_length=512)
+
+
+@app.put('/api/nonecap/key')
+def set_nonecap_key(body: NonecapKey, session=Depends(authenticated), store=Depends(get_store)):
+    settings = store.get_nonecap_settings()
+    is_superadmin = session['role'] == 'superadmin'
+    if not is_superadmin and (not settings.get('nonecap_enabled') or not settings.get('nonecap_user_keys_allowed')):
+        raise HTTPException(403, 'Custom API keys are not enabled.')
+    store.save_nonecap_key(session['sid'], body.api_key.strip())
+    return {'ok': True}
+
+
+@app.delete('/api/nonecap/key')
+def delete_nonecap_key(session=Depends(authenticated), store=Depends(get_store)):
+    store.delete_nonecap_key(session['sid'])
+    return {'ok': True}
+
+
+class AutoSolve(Assignment):
+    pass
+
+
+@app.post('/api/files/{file_id}/auto-solve')
+async def auto_solve(file_id: UUID, body: AutoSolve, session=Depends(authenticated),
+                     store=Depends(get_store), blobs=Depends(get_blobs)):
+    settings = store.get_nonecap_settings()
+    is_superadmin = session['role'] == 'superadmin'
+    if not is_superadmin and not settings.get('nonecap_enabled'):
+        raise HTTPException(403, 'Auto-solve is not enabled.')
+    actor = owner(session, body.worker_id)
+    assigned = await run_in_threadpool(store.lease, file_id, body.item_id, actor, body.lease_token)
+    file = await run_in_threadpool(store.get_file, file_id)
+    # Resolve API key: user's own key if allowed/superadmin, else fall back to default key in NONECAP_API
+    api_key = None
+    if is_superadmin or settings.get('nonecap_user_keys_allowed'):
+        api_key = await run_in_threadpool(store.get_nonecap_key, session['sid'])
+    if not api_key:
+        api_key = os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY', '')
+    if not api_key:
+        raise HTTPException(503, 'No API key configured for auto-solve.')
+    try:
+        result = await solve_nonecap(assigned['nic'], api_key, file['exam_year'])
+    except NonecapError as exc:
+        saved = await run_in_threadpool(store.finish, file_id, body.item_id, actor, body.lease_token,
+                                        None, exc.message if exc.kind != 'invalid' else None, exc.kind == 'invalid')
+        synced = await run_in_threadpool(try_snapshot, store, blobs, file_id)
+        if exc.kind == 'invalid':
+            return {'item': saved, 'message': 'Invalid NIC.', 'excel_synced': synced}
+        raise HTTPException(502, exc.message) from None
+    saved = await run_in_threadpool(store.finish, file_id, body.item_id, actor, body.lease_token, result['values'])
+    synced = await run_in_threadpool(try_snapshot, store, blobs, file_id)
+    return {'item': saved, 'message': 'Saved.' if saved['status'] == 'complete' else 'Partially saved.', 'excel_synced': synced}
 
 
 @app.get('/api/helper-extension.zip')

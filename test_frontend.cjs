@@ -143,3 +143,26 @@ test('a successful retry clears the no-available-NIC message',async()=>{
  vm.runInContext(extract('async function claim()','async function renew()'),c);await c.claim();
  assert.equal(c.current.id,'next-item');assert.equal(c.message,'');
 });
+
+test('nonecap UI displays only when enabled and hides custom key button if disallowed',()=>{
+ const c=context();
+ c.nonecapConfig={enabled:false,user_keys_allowed:false,has_own_key:false};
+ c.autoSolving=false;c.autoSolveAll=false;
+ vm.runInContext(extract('function renderNonecap()','function renderControls()'),c);
+ c.renderNonecap();
+ assert.equal(c.$('nonecap-panel').hidden,true);
+
+ c.nonecapConfig={enabled:true,user_keys_allowed:false,has_own_key:false};
+ c.renderNonecap();
+ assert.equal(c.$('nonecap-panel').hidden,false);
+ assert.equal(c.$('nonecap-key-btn').hidden,true);
+
+ c.nonecapConfig={enabled:true,user_keys_allowed:true,has_own_key:false};
+ c.renderNonecap();
+ assert.equal(c.$('nonecap-panel').hidden,false);
+ assert.equal(c.$('nonecap-key-btn').hidden,false);
+
+ c.autoSolveAll=true;
+ c.renderNonecap();
+ assert.equal(c.$('auto-solve-all').textContent,'Stop');
+});
