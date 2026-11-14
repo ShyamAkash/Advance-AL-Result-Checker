@@ -143,3 +143,10 @@ Keep the NIC list and row layout fixed while users work. The app checks the NIC 
 Disconnect asks for confirmation, removes the app's encrypted credential cache and disables linked-file synchronization. It retains saved results and Blob downloads. It does not revoke Microsoft's consent; the account owner can additionally revoke the app in Microsoft's account/organization settings. Reconnecting the same account restores its existing workbook links; select **Sync** to publish pending results. Deleting a linked file after the usual confirmation removes only the app's database/Blob copy; it never deletes the original OneDrive workbook.
 
 The schema migration in `web/schema.sql` creates the monitoring and Microsoft tables automatically. **No manual SQL is required.** Live Microsoft consent and workbook writes require your app registration and were not tested against a real account in the development environment. Automated tests use recorded-shape mocked Graph responses and an isolated real PostgreSQL database.
+
+
+## Session privacy and upgrade fixes
+
+The database schema initializes cleanly on an empty database and upgrades existing deployments automatically; no manual SQL is needed. Personal API keys are kept only in the encrypted server-side record for the active login session. They are not saved or restored through browser storage. Older browser-stored keys are removed when the updated page loads or the session changes. Signing out deletes that session's encrypted key; expired/revoked keys are also cleaned up on subsequent session activity. Enter a key again after signing in with a new session.
+
+Superadmin permission switches use the settings returned by the server after saving. They are temporarily disabled while a save is pending, stale polls cannot overwrite a newer save, and the overview refreshes their state. These changes do not modify the provider's solving or request logic.

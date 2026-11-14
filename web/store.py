@@ -285,14 +285,21 @@ class PostgresStore(MonitoringStore):
     def save_nonecap_key(self, sid, api_key):
         encrypted = _fernet().encrypt(api_key.encode()).decode()
         with self.transaction() as conn:
+            # Serialize key creation against logout; never recreate a revoked credential.
+            if not conn.execute('''SELECT 1 FROM result_sessions WHERE sid=%s
+                AND NOT signed_out AND expires_at>now() FOR UPDATE''',(sid,)).fetchone():
+                return False
             conn.execute(
                 'INSERT INTO result_nonecap_keys(sid, encrypted_key) VALUES (%s, %s) '
                 'ON CONFLICT(sid) DO UPDATE SET encrypted_key=excluded.encrypted_key, created_at=now()',
                 (sid, encrypted))
+            return True
 
     def get_nonecap_key(self, sid):
         with self.transaction() as conn:
-            row = conn.execute('SELECT encrypted_key FROM result_nonecap_keys WHERE sid=%s', (sid,)).fetchone()
+            row = conn.execute('''SELECT k.encrypted_key FROM result_nonecap_keys k
+                JOIN result_sessions s ON s.sid=k.sid WHERE s.sid=%s
+                AND NOT s.signed_out AND s.expires_at>now()''', (sid,)).fetchone()
         if not row:
             return None
         try:

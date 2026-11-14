@@ -10,6 +10,8 @@ class MonitoringStore:
             # Bound diagnostic retention. Presence and flow cleanup work across Vercel instances.
             conn.execute("DELETE FROM result_sessions WHERE last_seen<now()-interval '7 days'")
             conn.execute('DELETE FROM result_microsoft_flows WHERE expires_at<now()')
+            conn.execute('''DELETE FROM result_nonecap_keys k USING result_sessions s
+                WHERE k.sid=s.sid AND (s.signed_out OR s.expires_at<=now())''')
 
     def presence(self, sid, role, expiry, worker_id, file_id, page, visible, agent='', leaving=False):
         self.record_session(sid,role,expiry,agent)
@@ -38,6 +40,7 @@ class MonitoringStore:
             conn.execute('UPDATE result_sessions SET signed_out=TRUE,last_seen=now() WHERE sid=%s',(sid,))
             conn.execute('DELETE FROM result_presence WHERE sid=%s',(sid,))
             conn.execute('DELETE FROM result_microsoft_flows WHERE sid=%s',(sid,))
+            conn.execute('DELETE FROM result_nonecap_keys WHERE sid=%s',(sid,))
 
     def dashboard(self):
         with self.transaction(snapshot=True) as conn:

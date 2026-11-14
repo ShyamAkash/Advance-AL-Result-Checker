@@ -442,7 +442,11 @@ def set_nonecap_key(body: NonecapKey, session=Depends(authenticated), store=Depe
     is_superadmin = session['role'] == 'superadmin'
     if not is_superadmin and (not settings.get('nonecap_enabled') or not settings.get('nonecap_user_keys_allowed')):
         raise HTTPException(403, 'Custom API keys are not enabled.')
-    store.save_nonecap_key(session['sid'], body.api_key.strip())
+    key=body.api_key.strip()
+    if not key:
+        raise HTTPException(400,'Enter an API key.')
+    if not store.save_nonecap_key(session['sid'], key):
+        raise HTTPException(401,'Sign in.')
     return {'ok': True}
 
 

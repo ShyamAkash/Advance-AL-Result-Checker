@@ -166,3 +166,48 @@ test('nonecap UI displays only when enabled and hides custom key button if disal
  c.renderNonecap();
  assert.equal(c.$('auto-solve-all').textContent,'Stop');
 });
+
+test('legacy browser credentials are erased from both storage areas',()=>{
+ const c=context(),removed=[];c.window={localStorage:{removeItem:key=>removed.push(['local',key])},sessionStorage:{removeItem:key=>removed.push(['session',key])}};
+ c.$('nonecap-key-input').value='old-private-key';
+ vm.runInContext(extract('function clearSavedApiKey()','function showLogin()'),c);c.clearSavedApiKey();
+ assert.deepEqual(removed,[['local','user_api_key'],['session','user_api_key']]);assert.equal(c.$('nonecap-key-input').value,'');
+});
+function accessContext(){
+ const c=context();c.accessSettingsVersion=0;c.accessSettingsSaving=false;c.autoSolving=false;c.autoSolveAll=false;
+ c.nonecapConfig={enabled:true,user_keys_allowed:true,has_own_key:false,nonecap_enabled:false,nonecap_user_keys_allowed:false};
+ vm.runInContext(extract('async function loadNonecapSettings()','function renderControls()'),c);return c;
+}
+test('a new login never restores another login’s browser-stored key',async()=>{
+ const c=accessContext(),requests=[];c.localStorage={getItem:()=>{throw new Error('Browser keys must not be read');}};
+ c.api=async(path,options)=>{requests.push({path,options});return {json:async()=>({enabled:true,user_keys_allowed:true,has_own_key:false,nonecap_enabled:true,nonecap_user_keys_allowed:true})};};
+ await c.loadNonecapSettings();assert.equal(requests.length,1);assert.equal(requests[0].options,undefined);assert.equal(c.nonecapConfig.has_own_key,false);
+});
+test('permission checkboxes retain the server-confirmed state after saving',async()=>{
+ const c=accessContext();c.role='superadmin';c.$('nonecap-enabled').checked=true;c.$('nonecap-user-keys').checked=true;
+ c.api=async()=>({json:async()=>({nonecap_enabled:true,nonecap_user_keys_allowed:true})});
+ await c.saveAccessSettings();assert.equal(c.$('nonecap-enabled').checked,true);assert.equal(c.$('nonecap-user-keys').checked,true);
+ assert.equal(c.nonecapConfig.nonecap_enabled,true);assert.equal(c.$('nonecap-enabled').disabled,false);
+});
+test('stale permission polls cannot overwrite a completed administrative change',async()=>{
+ const c=accessContext();c.role='superadmin';let answer;
+ c.api=async(path,options)=>options?{json:async()=>({nonecap_enabled:true,nonecap_user_keys_allowed:true})}:new Promise(resolve=>{answer=resolve;});
+ const polling=c.loadNonecapSettings();c.$('nonecap-enabled').checked=true;c.$('nonecap-user-keys').checked=true;await c.saveAccessSettings();
+ answer({json:async()=>({enabled:true,user_keys_allowed:true,has_own_key:false,nonecap_enabled:false,nonecap_user_keys_allowed:false})});await polling;
+ assert.equal(c.$('nonecap-enabled').checked,true);assert.equal(c.$('nonecap-user-keys').checked,true);
+});
+test('failed permission saves restore the last confirmed state and release the controls',async()=>{
+ const c=accessContext();c.role='superadmin';c.$('nonecap-enabled').checked=true;c.api=async()=>{throw new Error('Offline');};
+ await c.saveAccessSettings();assert.equal(c.$('nonecap-enabled').checked,false);assert.equal(c.$('nonecap-enabled').disabled,false);assert.equal(c.accessSettingsSaving,false);
+});
+test('ordinary roles cannot invoke the administrative permission save',async()=>{
+ const c=accessContext();let requests=0;c.api=async()=>{requests++;};await c.saveAccessSettings();assert.equal(requests,0);
+});
+test('superadmin overview refreshes permission state alongside monitoring',async()=>{
+ const c=context();c.superView=true;let settings=0,overview=0;c.loadNonecapSettings=async()=>{settings++;};c.loadDashboard=async()=>{overview++;};
+ vm.runInContext(extract('async function refresh()','async function release()'),c);await c.refresh();assert.equal(settings,1);assert.equal(overview,1);
+});
+test('sign-out UI clears remembered credentials and the previous permission cache',()=>{
+ const c=context();let cleared=0;c.clearSavedApiKey=()=>{cleared++;};c.nonecapConfig={has_own_key:true,enabled:true,user_keys_allowed:true};c.clearInterval=()=>{};c.timer=null;
+ vm.runInContext(extract('function showLogin()','function officialEnabled()'),c);c.showLogin();assert.equal(cleared,1);assert.equal(c.nonecapConfig.has_own_key,false);assert.equal(c.nonecapConfig.enabled,false);
+});
