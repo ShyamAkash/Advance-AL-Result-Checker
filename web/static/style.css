@@ -139,6 +139,11 @@ dialog code{color:var(--foreground)}
 @media(max-width:360px){#captcha{transform:scale(.85);transform-origin:top left;margin-bottom:-12px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}
 
+.nonecap-settings{display:flex;gap:20px;flex-wrap:wrap;align-items:center}
+.nonecap-user-panel{margin-top:16px;padding:16px;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel)}
+.nonecap-user-panel .actions{margin-bottom:8px}
+#auto-solve-message{font-size:13px;color:var(--muted);min-height:20px;margin:0}
+#auto-solve-message.error{color:var(--accent-text)}
 .muted{color:var(--muted)}
 .small{font-size:12px;margin-top:12px}
 .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:32px}

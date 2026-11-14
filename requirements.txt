@@ -8,3 +8,4 @@ vercel>=0.12.2,<0.13
 lxml>=5.3,<7
 msal>=1.31,<2
 cryptography>=44,<51
+nonecap>=0.12,<1

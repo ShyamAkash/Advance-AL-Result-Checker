@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import threading
 from contextlib import contextmanager
+from cryptography.fernet import Fernet, InvalidToken
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -15,6 +16,12 @@ from web.monitoring import MonitoringStore
 
 LEASE_SECONDS = 300
 SCHEMA = Path(__file__).with_name('schema.sql').read_text()
+
+
+def _fernet():
+    import hashlib, base64
+    raw = '\0'.join(os.environ.get(k, '') for k in ('SESSION_SECRET', 'APP_PASSWORD', 'ADMIN_PASSWORD', 'SUPERADMIN_PASSWORD'))
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(('nonecap-key-v1\0' + raw).encode()).digest()))
 
 
 class StorageNotConfigured(Exception):
@@ -261,6 +268,41 @@ class PostgresStore(MonitoringStore):
                 (Jsonb(data), status, note, 120 if status in ('partial','error') else 0, item_id)).fetchone()
             conn.execute('UPDATE result_files SET revision=revision+1 WHERE id=%s', (file_id,))
             return public_item(updated)
+
+    def get_nonecap_settings(self):
+        with self.transaction() as conn:
+            row = conn.execute('SELECT nonecap_enabled, nonecap_user_keys_allowed FROM result_settings WHERE id=1').fetchone()
+        return dict(row) if row else {'nonecap_enabled': False, 'nonecap_user_keys_allowed': False}
+
+    def set_nonecap_settings(self, enabled, user_keys_allowed):
+        with self.transaction() as conn:
+            row = conn.execute(
+                'UPDATE result_settings SET nonecap_enabled=%s, nonecap_user_keys_allowed=%s WHERE id=1 '
+                'RETURNING nonecap_enabled, nonecap_user_keys_allowed',
+                (enabled, user_keys_allowed)).fetchone()
+        return dict(row)
+
+    def save_nonecap_key(self, sid, api_key):
+        encrypted = _fernet().encrypt(api_key.encode()).decode()
+        with self.transaction() as conn:
+            conn.execute(
+                'INSERT INTO result_nonecap_keys(sid, encrypted_key) VALUES (%s, %s) '
+                'ON CONFLICT(sid) DO UPDATE SET encrypted_key=excluded.encrypted_key, created_at=now()',
+                (sid, encrypted))
+
+    def get_nonecap_key(self, sid):
+        with self.transaction() as conn:
+            row = conn.execute('SELECT encrypted_key FROM result_nonecap_keys WHERE sid=%s', (sid,)).fetchone()
+        if not row:
+            return None
+        try:
+            return _fernet().decrypt(row['encrypted_key'].encode()).decode()
+        except (InvalidToken, Exception):
+            return None
+
+    def delete_nonecap_key(self, sid):
+        with self.transaction() as conn:
+            conn.execute('DELETE FROM result_nonecap_keys WHERE sid=%s', (sid,))
 
     def snapshot(self, file_id):
         with self.transaction(snapshot=True) as conn:

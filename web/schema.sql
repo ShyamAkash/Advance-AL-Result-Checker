@@ -50,6 +50,16 @@ CREATE TABLE IF NOT EXISTS result_settings (
 );
 INSERT INTO result_settings(id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
+-- NoneCap auto-solve settings (superadmin-controlled)
+ALTER TABLE result_settings ADD COLUMN IF NOT EXISTS nonecap_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE result_settings ADD COLUMN IF NOT EXISTS nonecap_user_keys_allowed BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS result_nonecap_keys (
+    sid TEXT PRIMARY KEY REFERENCES result_sessions(sid) ON DELETE CASCADE,
+    encrypted_key TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS result_sessions (
     sid TEXT PRIMARY KEY,
     role TEXT NOT NULL CHECK (role IN ('user','admin','superadmin')),
