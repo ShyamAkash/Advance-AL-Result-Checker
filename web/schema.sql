@@ -49,3 +49,53 @@ CREATE TABLE IF NOT EXISTS result_settings (
     official_page_enabled BOOLEAN NOT NULL DEFAULT FALSE
 );
 INSERT INTO result_settings(id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS result_sessions (
+    sid TEXT PRIMARY KEY,
+    role TEXT NOT NULL CHECK (role IN ('user','admin','superadmin')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    signed_out BOOLEAN NOT NULL DEFAULT FALSE,
+    agent TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS result_presence (
+    sid TEXT NOT NULL REFERENCES result_sessions(sid) ON DELETE CASCADE,
+    worker_id UUID NOT NULL,
+    file_id UUID REFERENCES result_files(id) ON DELETE SET NULL,
+    page TEXT NOT NULL,
+    visible BOOLEAN NOT NULL DEFAULT TRUE,
+    last_seen TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(sid,worker_id)
+);
+CREATE INDEX IF NOT EXISTS result_presence_seen ON result_presence(last_seen);
+CREATE TABLE IF NOT EXISTS result_microsoft_flows (
+    state_hash TEXT PRIMARY KEY,
+    sid TEXT NOT NULL,
+    encrypted_flow TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL DEFAULT now()+interval '10 minutes'
+);
+CREATE TABLE IF NOT EXISTS result_onedrive_connections (
+    id UUID PRIMARY KEY,
+    account_key TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    encrypted_cache TEXT NOT NULL,
+    connected_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    refreshed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS result_onedrive_files (
+    file_id UUID PRIMARY KEY REFERENCES result_files(id) ON DELETE CASCADE,
+    connection_id UUID REFERENCES result_onedrive_connections(id) ON DELETE SET NULL,
+    account_key TEXT NOT NULL,
+    drive_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    web_url TEXT NOT NULL,
+    synced_revision BIGINT NOT NULL DEFAULT -1,
+    last_synced_at TIMESTAMPTZ,
+    sync_error TEXT NOT NULL DEFAULT '',
+    UNIQUE(drive_id,item_id)
+);
+
+CREATE INDEX IF NOT EXISTS result_sessions_seen ON result_sessions(last_seen);
+CREATE INDEX IF NOT EXISTS result_microsoft_flows_expiry ON result_microsoft_flows(expires_at);

@@ -12,6 +12,7 @@ Import this repository with the **FastAPI** framework and `app.py` entrypoint. S
 | `ADMIN_PASSWORD` | A different password for admins. Enter it in the same login form to open `/admin`. |
 | `DATABASE_URL` | A Neon PostgreSQL pooled connection string, normally with `-pooler` in the hostname and `sslmode=require`. |
 | `BLOB_READ_WRITE_TOKEN` | A token for a **private Vercel Blob store** linked to the project. |
+| `SUPERADMIN_PASSWORD` | A third, different password for `/superadmin`. Required for monitoring and OneDrive management. |
 | `SESSION_SECRET` | Optional independent, long random session-signing secret. |
 | `EXAM_YEAR` | Optional; defaults to `2025`, the official service's year during testing. |
 | `HCAPTCHA_SITEKEY` | Optional override only if the official results page changes its public key. An unrelated hCaptcha key will not authorise the official API. |
@@ -24,6 +25,7 @@ The required Neon and Blob credentials were not available in the implementation 
 
 - **User password:** opens `/`. Users can continue incomplete/partial files, manually verify CAPTCHA, view saved and completed results, and download Excel files at any stage. They cannot upload files or change admin settings.
 - **Admin password:** opens `/admin`. Admins can upload Excel files, view all files and results, download updated workbooks, delete files after confirmation, retry an Excel sync, and enable or disable the official-page section for everyone. Admin actions are enforced by the API, not only by hidden buttons.
+- **Superadmin password:** opens `/superadmin`, manages Microsoft connections and workbook links, views live monitoring, and inherits admin file controls.
 - The passwords must differ. Every login has its own signed session; every open tab also has its own worker ID. Older browser-only workspaces are no longer the source of shared progress.
 
 ## Input and migration
@@ -48,7 +50,7 @@ For a NIC-only workbook, the result fields start blank. The subject is always `I
 - Skipping releases the assignment and defers it for thirty seconds. Partial results and service errors are deferred for two minutes before retrying. If all remaining NICs are leased or deferred, the page shows `No available NICs.`
 - A partial response merges nonempty fields with previously saved fields; it does not erase values already collected. All six requested result fields must be present for a complete record.
 - Invalid NICs are terminal and remain labelled `Invalid NIC`. File progress counts completed and invalid records as processed. Admins can inspect the invalid rows and upload corrected source data if needed.
-- **In progress** lists files that still need work. **Completed** lists fully processed files for both roles. Each file has **Data** and **Download Excel** actions; partial files also have **Continue**.
+- **In progress** lists files that still need work. **Completed** lists fully processed files for all roles. Each file has **Data** and **Download Excel** actions; partial files also have **Continue**.
 - Admin file lists include **Delete** in both tabs. It asks for confirmation naming the file and explaining that deletion is permanent. Cancel sends no deletion request. Confirm removes the uploaded workbook, older stored snapshots for that file, and its database results, row mappings and assignments. Users cannot delete files.
 - If Blob cleanup fails, the API reports an error and keeps the database record so an admin can retry deletion. A per-file lock prevents concurrent saves from recreating deleted workbooks. Workers viewing a deleted file return to the file list on refresh.
 - **Data** opens a results view without claiming a NIC. Use **Filled**, **Completed** or **All NICs** to filter the table, with pagination for larger files.
@@ -95,14 +97,14 @@ Open `http://127.0.0.1:8000`. A real database and private Blob store are require
 ## Tests
 
 ```bat
-py -m unittest -v test_web
+py -m unittest -v test_web test_superadmin
 node --test test_frontend.cjs
 ```
 
 For the PostgreSQL integration tests, set `TEST_DATABASE_URL` to a PostgreSQL test connection and run:
 
 ```bat
-py -m unittest -v test_store
+py -m unittest -v test_store test_superadmin
 ```
 
 The integration suite creates and removes an isolated schema. It tests simultaneous claims, duplicate NICs, repeated requests, lease expiry, stale writers, heartbeats, partial merges, terminal invalid records, shared completion status, and serialized overwrites of the uploaded workbook, preservation of formatting and other Excel ZIP parts, recovery after Blob failure, saved/completed row filters, completed-file browsing, persistence of the admin setting, per-file title detection, first-row results in headerless workbooks, upgrades from the previous database schema, cascading deletion, cleanup failure recovery, and deletion racing a workbook save. Frontend tests cover confirmation, cancellation and role restrictions. It never uses the app's `DATABASE_URL` as a test fallback.
@@ -113,3 +115,31 @@ The old desktop app remains available separately:
 py -m pip install -r requirements-desktop.txt
 py checker.py
 ```
+
+## Superadmin and live monitoring
+
+Set `SUPERADMIN_PASSWORD` to a third, different password and redeploy. Enter it in the normal password form to open `/superadmin`. Superadmin inherits the admin file controls and alone can view monitoring, connect/disconnect Microsoft accounts, and add OneDrive workbook links. Ordinary admin and user API calls to these routes return 403. If the third password is unset, existing user/admin access continues and superadmin is disabled. Password changes invalidate existing signed cookies, even when `SESSION_SECRET` is configured.
+
+The overview refreshes every two seconds and displays active sessions, tabs, per-file session/tab counts, outstanding NIC leases, assigned NICs, progress, errors, Blob/OneDrive save status, Microsoft connections and the latest 200 sessions seen within 24 hours. Signing out revokes that session on the server and releases its assignments. Diagnostic session records are retained for seven days. A tab sends a heartbeat every 15 seconds; it is considered active for 75 seconds after the last heartbeat. A closed or disconnected browser may therefore remain visible briefly; outstanding editing leases can remain for up to five minutes. These are application sessions, not network connections or independently identified people: shared passwords cannot identify unique humans, and multiple logins by one person count separately. Anonymous visitors are not tracked. The dashboard uses hashed display labels, never session cookies, bearer tokens or refresh tokens.
+
+Layouts adapt to phones: file cards, wrapping controls, stacked upload/link forms, touch-sized buttons, responsive monitoring cards, and horizontally scrollable results tables. Password fields use 16px text on phones to prevent automatic iOS zoom.
+
+## Connect OneDrive for Business / SharePoint
+
+1. Register a **Web** application in Microsoft Entra. Use organizational accounts (single tenant or organizations) and add the exact redirect URI `https://YOUR-DEPLOYMENT/api/superadmin/onedrive/callback`.
+2. Add delegated Microsoft Graph permissions `Files.ReadWrite` and `User.Read`. MSAL also requests the standard sign-in and offline-access scopes. Grant tenant consent if your organization requires it. This is delegated access, not application-wide access.
+3. Set `MS_CLIENT_ID`, `MS_CLIENT_SECRET` (the secret **value**), `MS_TENANT_ID` (`organizations` or your tenant ID), and `MS_REDIRECT_URI` in Vercel.
+4. Generate an encryption key with `py -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` after installing requirements. Set its output as `ONEDRIVE_TOKEN_KEY`. Keep it separately from the database and do not commit it. Replacing it requires reconnecting Microsoft accounts.
+5. Sign in using the superadmin password, select **Connect Microsoft**, and complete Microsoft's sign-in and consent screen. Then select the connected account, paste an editable `.xlsx` OneDrive/SharePoint sharing link, choose the exam year, and add the workbook. The Microsoft account must have edit access. Adding the link redeems its sharing invitation for that account so subsequent writes can access it. Connecting does not expand access granted by the owner or tenant.
+
+Use a dedicated account containing only the result workbooks. `Files.ReadWrite` is broader than the selected file: Microsoft's permission is not restricted to the workbook linked in this interface. The backend exposes no arbitrary Graph proxy to admins or users. MSAL handles authorization-code validation and PKCE. A short-lived, single-use encrypted OAuth flow is bound to the initiating superadmin session. Cached tokens are encrypted in Neon; refresh and token-cache rotation are serialized across server instances. Configure application/platform logging to avoid collecting OAuth callback query strings. Secrets and provider error bodies are never returned in dashboard responses.
+
+Supported live workbooks are **OneDrive for Business and SharePoint `.xlsx` files**. Personal/consumer OneDrive is explicitly rejected: the supported Excel session workflow is organizational, and replacing whole personal-drive workbooks during coediting risks overwriting other edits. Personal OneDrive support is not included in this implementation. See Microsoft's [Excel API overview](https://learn.microsoft.com/en-us/graph/api/resources/excel?view=graph-rest-1.0) and [Excel range updates](https://learn.microsoft.com/en-us/graph/api/range-update?view=graph-rest-1.0).
+
+A linked workbook is imported once, its title-row decision saved, and a private Blob copy retained for downloads and recovery. Each saved result is committed to Neon and the Blob copy, then pushed to the linked workbook using value-only B:G range updates. Existing formatting and other columns are preserved. Nonempty app results are authoritative for those result cells; blank app fields do not erase independently populated cells. This is outgoing synchronization after app saves, not a bidirectional subscription: later manual workbook edits are not imported automatically into the app.
+
+Keep the NIC list and row layout fixed while users work. The app checks the NIC sequence on every pending sync and rechecks targeted NIC rows immediately before writing. Microsoft does not provide an atomic compare-and-write operation for a worksheet range; moving rows concurrently between that check and write can still race. For layout changes, stop work and import the revised workbook as a new file. Up to 20 separated changed-row groups (250 consecutive rows per request) are supported in one sync; contiguous result sheets are recommended. Writes for one file are serialized. A partially failed sync is safe to retry; already matching cells are skipped. **Sync** and Excel downloads retry pending writes. No polling path performs background cloud writes or requires a continuously running server.
+
+Disconnect asks for confirmation, removes the app's encrypted credential cache and disables linked-file synchronization. It retains saved results and Blob downloads. It does not revoke Microsoft's consent; the account owner can additionally revoke the app in Microsoft's account/organization settings. Reconnecting the same account restores its existing workbook links; select **Sync** to publish pending results. Deleting a linked file after the usual confirmation removes only the app's database/Blob copy; it never deletes the original OneDrive workbook.
+
+The schema migration in `web/schema.sql` creates the monitoring and Microsoft tables automatically. **No manual SQL is required.** Live Microsoft consent and workbook writes require your app registration and were not tested against a real account in the development environment. Automated tests use recorded-shape mocked Graph responses and an isolated real PostgreSQL database.

@@ -6,6 +6,9 @@ let busy=false,healthy=true,mode='inline',offset=0,polling=false,renewing=false,
 let listView='active',rowView='saved',dataOnly=false,rowsRequest=0,filesRequest=0,settingsVersion=0,settingsSaving=false;
 let filesKey='',rowsKey='';
 const bridgeCalls=new Map();
+let superView=false,nextPresenceAt=0,presenceBusy=false,connectionsKey='';
+function manager(){return role==='admin'||role==='superadmin';}
+function home(){return role==='superadmin'?'/superadmin':role==='admin'?'/admin':'/';}
 function notify(message,error=false){clearTimeout(noticeTimer);$('notice').textContent=message;$('notice').className=error?'error':'';$('notice').hidden=false;noticeTimer=setTimeout(()=>$('notice').hidden=true,4500);}
 function workMessage(message,error=false){$('work-message').textContent=message;$('work-message').className=error?'error':'';}
 async function api(path,options={}){let response;try{response=await fetch(path,{credentials:'same-origin',...options});}catch{const error=new Error('Connection lost.');error.status=0;throw error;}if(!response.ok){let data=await response.json().catch(()=>({}));const error=new Error(typeof data.detail==='string'?data.detail:'Request failed.');error.status=response.status;if(response.status===401){role=null;showLogin();}throw error;}return response;}
@@ -21,7 +24,7 @@ function applySettings(settings){
 }
 async function loadSettings(){const version=settingsVersion;const settings=await(await api('/api/settings')).json();if(version===settingsVersion&&!settingsSaving)applySettings(settings);}
 async function saveSettings(){
- if(role!=='admin'||settingsSaving)return;
+ if(!manager()||settingsSaving)return;
  settingsSaving=true;settingsVersion++;$('official-page-enabled').disabled=true;
  try{const options={...post({official_page_enabled:$('official-page-enabled').checked}),method:'PUT'};applySettings(await(await api('/api/admin/settings',options)).json());}
  catch(error){$('official-page-enabled').checked=officialEnabled();notify(error.message,true);}
@@ -48,18 +51,18 @@ async function loadFiles(){
  $('files-body').replaceChildren(...files.map(file=>{
   const row=document.createElement('tr'),name=cell(file.name);name.title=file.name;row.append(name,cell(file.done+' / '+file.total));
   const status=cell(''),label=document.createElement('span');label.className='status '+file.status;label.textContent=statusLabel(file.status);status.append(label);
-  if(role==='admin'&&!file.excel_synced){const pending=document.createElement('span');pending.className='sync-pending';pending.textContent='Excel pending';status.append(pending);}row.append(status);
+  if(manager()&&(!file.excel_synced||file.onedrive_synced===false)){const pending=document.createElement('span');pending.className='sync-pending';pending.textContent=file.onedrive_synced===false?'OneDrive pending':'Excel pending';status.append(pending);}row.append(status);
   const actions=cell('');actions.className='file-actions';
   if(file.remaining)actions.append(action('Continue',()=>openFile(file.id),true));
   actions.append(action('Data',()=>openFile(file.id,true)),action('Download Excel ↓',()=>download('/api/files/'+file.id+'/excel',file.name)));
-  if(role==='admin'&&!file.excel_synced)actions.append(action('Sync',async()=>{try{await api('/api/admin/files/'+file.id+'/sync',post({}));await loadFiles();}catch(error){notify(error.message,true);}}));
-  if(role==='admin'){const remove=action('Delete',()=>deleteFile(file));remove.className='plain danger';actions.append(remove);}
+  if(manager()&&(!file.excel_synced||file.onedrive_synced===false))actions.append(action('Sync',async()=>{try{await api('/api/admin/files/'+file.id+'/sync',post({}));await loadFiles();}catch(error){notify(error.message,true);}}));
+  if(manager()){const remove=action('Delete',()=>deleteFile(file));remove.className='plain danger';actions.append(remove);}
   row.append(actions);return row;
  }));$('empty').hidden=!!files.length;
 }
 async function deleteFile(file){
- if(role!=='admin'||busy)return;
- if(!window.confirm('Delete "'+file.name+'" and all saved results?\nThis cannot be undone.'))return;
+ if(!manager()||busy)return;
+ if(!window.confirm((file.onedrive_linked?'Remove the app’s copy of this linked workbook? The original OneDrive file stays.\n':'')+'Delete "'+file.name+'" and all saved results?\nThis cannot be undone.'))return;
  busy=true;filesRequest++;renderControls();
  try{await api('/api/admin/files/'+file.id,{...post({confirmed:true}),method:'DELETE'});filesKey='';await loadFiles();notify('Deleted.');}
  catch(error){if(error.status===404){filesKey='';await loadFiles().catch(e=>notify(e.message,true));notify('File already deleted.');}else notify(error.message,true);}
@@ -75,17 +78,17 @@ async function loadRows(){
  $('rows-empty').hidden=!!data.rows.length;$('previous-page').disabled=offset===0;$('next-page').disabled=!data.has_more;
  $('rows-page').textContent=data.rows.length?(offset+1)+'–'+(offset+data.rows.length):'0';
 }
-function leaveDeletedFile(){current=null;fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;filesRequest++;filesKey='';rowsKey='';healthy=true;resetCaptcha();history.replaceState({},'',role==='admin'?'/admin':'/');$('work-view').hidden=true;$('files-view').hidden=false;}
-async function refresh(){if(polling||!role||document.hidden)return;polling=true;const requested=fileId;try{await loadSettings();if(requested){const update=await(await api('/api/files/'+requested)).json();if(fileId!==requested)return;fileInfo=update;renderProgress();await loadRows();}else await loadFiles();}catch(error){if(error.status===404&&requested&&fileId===requested&&!busy){leaveDeletedFile();await loadFiles().catch(e=>notify(e.message,true));notify('File deleted.');}else notify(error.message,true);}finally{polling=false;}}
+function leaveDeletedFile(){current=null;fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;filesRequest++;filesKey='';rowsKey='';healthy=true;resetCaptcha();history.replaceState({},'',home());$('work-view').hidden=true;$('files-view').hidden=false;}
+async function refresh(){if(polling||!role||document.hidden)return;polling=true;const requested=fileId;try{if(superView){await loadDashboard();return;}await loadSettings();if(requested){const update=await(await api('/api/files/'+requested)).json();if(fileId!==requested)return;fileInfo=update;renderProgress();await loadRows();}else await loadFiles();}catch(error){if(error.status===404&&requested&&fileId===requested&&!busy){leaveDeletedFile();await loadFiles().catch(e=>notify(e.message,true));notify('File deleted.');}else notify(error.message,true);}finally{polling=false;}}
 async function release(){const body=assignment(),previous=fileId;current=null;healthy=true;resetCaptcha();if(body&&previous){try{await api('/api/files/'+previous+'/release',post(body));}catch{}}renderControls();}
 async function openFile(id,readOnly=false){
- if(busy)return;busy=true;renderControls();await release();fileId=id;fileInfo=null;offset=0;dataOnly=readOnly;rowView=readOnly?'complete':'saved';rowsRequest++;filesRequest++;rowsKey='';
- history.replaceState({},'',(role==='admin'?'/admin':'/')+'?file='+encodeURIComponent(id)+(readOnly?'&view=data':''));
+ if(busy)return;superView=false;$('super-view').hidden=true;busy=true;renderControls();await release();fileId=id;fileInfo=null;offset=0;dataOnly=readOnly;rowView=readOnly?'complete':'saved';rowsRequest++;filesRequest++;rowsKey='';
+ history.replaceState({},'',home()+'?file='+encodeURIComponent(id)+(readOnly?'&view=data':''));
  $('files-view').hidden=true;$('work-view').hidden=false;$('rows-body').replaceChildren();$('rows-empty').hidden=true;$('check-panel').hidden=readOnly;workMessage('');
  try{fileInfo=await(await api('/api/files/'+id)).json();dataOnly=readOnly||fileInfo.remaining===0;if(dataOnly)rowView='complete';renderProgress();await loadRows();busy=false;if(!dataOnly)await claim();}
- catch(error){notify(error.message,true);}finally{busy=false;renderControls();}
+ catch(error){notify(error.message,true);}finally{busy=false;renderControls();sendPresence(true);}
 }
-async function claim(){if(busy||!fileId||current||dataOnly)return;busy=true;renderControls();try{const data=await(await api('/api/files/'+fileId+'/claim',post({worker_id:workerId}))).json();current=data.item;healthy=true;nextRenewAt=Date.now()+30000;resetCaptcha();if(!current){fileInfo=await(await api('/api/files/'+fileId)).json();workMessage(fileInfo.remaining?'No available NICs.':'Complete.');renderProgress();}else if(mode==='inline')ensureCaptcha();}catch(error){workMessage(error.message,true);}finally{busy=false;renderControls();}}
+async function claim(){if(busy||!fileId||current||dataOnly)return;busy=true;renderControls();try{const data=await(await api('/api/files/'+fileId+'/claim',post({worker_id:workerId}))).json();current=data.item;healthy=true;nextRenewAt=Date.now()+30000;resetCaptcha();if(!current){fileInfo=await(await api('/api/files/'+fileId)).json();workMessage(fileInfo.remaining?'No available NICs.':'Complete.');renderProgress();}else{workMessage('');if(mode==='inline')ensureCaptcha();}}catch(error){workMessage(error.message,true);}finally{busy=false;renderControls();}}
 async function renew(){if(!current||!fileId||busy||renewing||Date.now()<nextRenewAt)return;renewing=true;const lease=current.lease_token;try{const data=await(await api('/api/files/'+fileId+'/heartbeat',post(assignment()))).json();if(current?.lease_token===lease){current.lease_until=data.lease_until;healthy=true;nextRenewAt=Date.now()+30000;renderControls();}}catch(error){if(current?.lease_token===lease){healthy=false;nextRenewAt=Date.now()+10000;if(error.status===409||error.status===401){current=null;resetCaptcha();}workMessage(error.message,true);renderControls();}}finally{renewing=false;}}
 async function fetchResult(verification){if(!current||busy||!healthy||!verification)return;const id=fileId,body={...assignment(),captcha_token:verification};busy=true;renderControls();try{const data=await(await api('/api/files/'+id+'/lookup',post(body))).json();current=null;healthy=true;resetCaptcha();workMessage(data.message,data.item.status==='invalid');fileInfo=await(await api('/api/files/'+id)).json();renderProgress();await loadRows();busy=false;if(fileInfo.remaining)await claim();}catch(error){resetCaptcha();if(error.status!==422){current=null;healthy=true;}workMessage(error.message,true);}finally{busy=false;token='';renderControls();}}
 function resetCaptcha(){token='';if(widgetId!==null&&window.hcaptcha){try{window.hcaptcha.reset(widgetId);}catch{}}renderControls();}
@@ -96,12 +99,25 @@ function switchMode(value){if(value==='helper'&&!officialEnabled())return;mode=v
 function bridge(action,payload={}){if(!officialEnabled())return Promise.reject(new Error('Official page disabled.'));return new Promise((resolve,reject)=>{const id=crypto.randomUUID(),timeout=setTimeout(()=>{bridgeCalls.delete(id);reject(new Error('Install and pair the Chrome helper.'));},action==='prepare'?25000:4000);bridgeCalls.set(id,{resolve,reject,timeout});window.postMessage({source:'ict-results-dashboard',id,action,payload},location.origin);});}
 window.addEventListener('message',event=>{if(event.source!==window||event.origin!==location.origin||event.data?.source!=='ict-results-helper')return;const pending=bridgeCalls.get(event.data.id);if(!pending)return;clearTimeout(pending.timeout);bridgeCalls.delete(event.data.id);event.data.error?pending.reject(new Error(event.data.error)):pending.resolve(event.data.result);});
 async function download(url,name){try{const response=await api(url),blob=await response.blob(),link=document.createElement('a'),object=URL.createObjectURL(blob);link.href=object;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(object),1000);}catch(error){notify(error.message,true);}}
-function setListView(value){listView=value;$('active-files').classList.toggle('active',value==='active');$('completed-files').classList.toggle('active',value==='completed');$('active-files').setAttribute('aria-pressed',String(value==='active'));$('completed-files').setAttribute('aria-pressed',String(value==='completed'));$('upload-form').hidden=role!=='admin'||value==='completed';loadFiles().catch(error=>notify(error.message,true));}
-async function startApp(){role=config.role;$('login').hidden=true;$('app').hidden=false;$('upload-form').hidden=role!=='admin'||listView==='completed';$('admin-settings').hidden=role!=='admin';$('page-title').textContent=role==='admin'?'Admin':'Files';$('year').value=config.year;document.title=role==='admin'?'Admin':'Files';history.replaceState({},'',(role==='admin'?'/admin':'/')+location.search);await loadSettings();clearInterval(timer);timer=setInterval(()=>{refresh();renew();},2000);const params=new URLSearchParams(location.search),requested=params.get('file');if(requested&&/^[a-f0-9-]{36}$/i.test(requested))await openFile(requested,params.get('view')==='data');else{fileId=null;dataOnly=false;$('files-view').hidden=false;$('work-view').hidden=true;await refresh();}}
+function setListView(value){listView=value;$('active-files').classList.toggle('active',value==='active');$('completed-files').classList.toggle('active',value==='completed');$('active-files').setAttribute('aria-pressed',String(value==='active'));$('completed-files').setAttribute('aria-pressed',String(value==='completed'));$('upload-form').hidden=!manager()||value==='completed';loadFiles().catch(error=>notify(error.message,true));}
+async function startApp(){
+ role=config.role;$('login').hidden=true;$('app').hidden=false;$('super-nav').hidden=role!=='superadmin';
+ $('upload-form').hidden=!manager()||listView==='completed';$('admin-settings').hidden=!manager();
+ $('page-title').textContent=manager()?'Admin':'Files';$('year').value=config.year;$('onedrive-year').value=config.year;
+ document.title=role==='superadmin'?'Superadmin':manager()?'Admin':'Files';
+ history.replaceState({},'',home()+location.search);await loadSettings();clearInterval(timer);
+ timer=setInterval(()=>{refresh();renew();sendPresence();},2000);
+ const params=new URLSearchParams(location.search),requested=params.get('file');
+ if(params.has('microsoft')){notify(params.get('microsoft')==='connected'?'Microsoft connected.':'Microsoft connection failed. Check the account and server configuration.',params.get('microsoft')!=='connected');history.replaceState({},'',home());}
+ if(requested&&/^[a-f0-9-]{36}$/i.test(requested))await openFile(requested,params.get('view')==='data');
+ else if(role==='superadmin'&&params.get('panel')!=='files')await showOverview();
+ else{superView=false;fileId=null;dataOnly=false;$('super-view').hidden=true;$('files-view').hidden=false;$('work-view').hidden=true;await refresh();}
+ sendPresence(true);
+}
 $('login-form').addEventListener('submit',async event=>{event.preventDefault();const button=event.currentTarget.querySelector('button');button.disabled=true;try{const data=await(await api('/api/session',post({password:$('password').value}))).json();$('password').value='';$('login-error').textContent='';config.role=data.role;await startApp();}catch(error){$('login-error').textContent=error.message;}finally{button.disabled=false;}});
 $('logout').addEventListener('click',async()=>{if(busy)return;await release();await api('/api/session',{method:'DELETE'});role=null;fileId=null;history.replaceState({},'','/');showLogin();});
-$('upload-form').addEventListener('submit',async event=>{event.preventDefault();if(role!=='admin'||busy)return;const file=$('file').files[0];if(!file)return;busy=true;$('upload').disabled=true;try{const form=new FormData();form.append('file',file);form.append('year',$('year').value);await api('/api/admin/files',{method:'POST',body:form});$('file').value='';notify('Uploaded.');await loadFiles();}catch(error){notify(error.message,true);}finally{busy=false;$('upload').disabled=false;}});
-$('back').addEventListener('click',async()=>{if(busy)return;await release();fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;history.replaceState({},'',role==='admin'?'/admin':'/');$('work-view').hidden=true;$('files-view').hidden=false;await refresh();});
+$('upload-form').addEventListener('submit',async event=>{event.preventDefault();if(!manager()||busy)return;const file=$('file').files[0];if(!file)return;busy=true;$('upload').disabled=true;try{const form=new FormData();form.append('file',file);form.append('year',$('year').value);await api('/api/admin/files',{method:'POST',body:form});$('file').value='';notify('Uploaded.');await loadFiles();}catch(error){notify(error.message,true);}finally{busy=false;$('upload').disabled=false;}});
+$('back').addEventListener('click',async()=>{if(busy)return;await release();fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;history.replaceState({},'',home());$('work-view').hidden=true;$('files-view').hidden=false;await refresh();sendPresence(true);});
 $('active-files').addEventListener('click',()=>setListView('active'));$('completed-files').addEventListener('click',()=>setListView('completed'));
 $('official-page-enabled').addEventListener('change',()=>saveSettings());
 $('next').addEventListener('click',()=>claim());$('skip').addEventListener('click',async()=>{if(busy)return;await release();await claim();});$('fetch-inline').addEventListener('click',()=>fetchResult(token));$('mode-inline').addEventListener('click',()=>switchMode('inline'));$('mode-helper').addEventListener('click',()=>switchMode('helper'));
@@ -111,6 +127,53 @@ $('helper-guide').addEventListener('click',()=>{if(officialEnabled())$('helper-d
 $('download-results').addEventListener('click',()=>download('/api/files/'+fileId+'/excel',fileInfo.name));
 $('rows-view').addEventListener('change',()=>{rowView=$('rows-view').value;offset=0;loadRows().catch(error=>notify(error.message,true));});
 $('previous-page').addEventListener('click',()=>{offset=Math.max(0,offset-50);loadRows().catch(error=>notify(error.message,true));});$('next-page').addEventListener('click',()=>{offset+=50;loadRows().catch(error=>notify(error.message,true));});
-window.addEventListener('pagehide',()=>{if(current&&fileId&&!busy){navigator.sendBeacon('/api/files/'+fileId+'/release',new Blob([JSON.stringify(assignment())],{type:'application/json'}));}});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden){refresh();renew();}});
+window.addEventListener('pagehide',()=>{if(role)navigator.sendBeacon('/api/presence',new Blob([JSON.stringify(presenceBody(true))],{type:'application/json'}));if(current&&fileId&&!busy){navigator.sendBeacon('/api/files/'+fileId+'/release',new Blob([JSON.stringify(assignment())],{type:'application/json'}));}});
+document.addEventListener('visibilitychange',()=>{sendPresence(true);if(!document.hidden){refresh();renew();}});
+function presenceBody(leaving=false){return {worker_id:workerId,file_id:fileId,page:superView?'superadmin':fileId?(dataOnly?'data':'work'):'files',visible:!document.hidden,leaving};}
+async function sendPresence(force=false){
+ if(!role||presenceBusy||(!force&&Date.now()<nextPresenceAt))return;
+ presenceBusy=true;nextPresenceAt=Date.now()+15000;
+ try{await api('/api/presence',post(presenceBody()));}catch(error){if(error.status!==401)nextPresenceAt=Date.now()+5000;}finally{presenceBusy=false;}
+}
+function dateLabel(value){return value?new Date(value).toLocaleString():'';}
+function monitorRows(id,rows,values){
+ $(id).replaceChildren(...rows.map(row=>{const tr=document.createElement('tr');for(const value of values(row))tr.append(cell(value??'—'));return tr;}));
+ if(!rows.length){const tr=document.createElement('tr'),td=cell('None');td.colSpan=8;tr.append(td);$(id).append(tr);}
+}
+async function loadDashboard(){
+ if(role!=='superadmin')return;
+ const data=await(await api('/api/superadmin/overview')).json();if(!superView)return;
+ $('monitor-status').textContent='Live · '+new Date().toLocaleTimeString();
+ const labels={online_sessions:'Sessions',tabs:'Active tabs',editing:'Editing',files:'Files',remaining:'Remaining',complete:'Completed',partial:'Partial',errors:'Errors'};
+ $('metrics').replaceChildren(...Object.entries(labels).map(([key,label])=>{const card=document.createElement('div'),number=document.createElement('strong'),name=document.createElement('span');number.textContent=data.counts[key]||0;name.textContent=label;card.append(number,name);return card;}));
+ $('connect-microsoft').disabled=!data.microsoft_configured;$('microsoft-setup').hidden=data.microsoft_configured;
+ const key=JSON.stringify(data.connections);if(key!==connectionsKey){connectionsKey=key;const selected=$('microsoft-account').value;
+  $('connections').replaceChildren(...data.connections.map(connection=>{const card=document.createElement('div'),text=document.createElement('div'),title=document.createElement('strong'),detail=document.createElement('span');card.className='connection-card';title.textContent=connection.display_name||connection.email;detail.textContent=connection.email+' · '+connection.files+' files';text.append(title,detail);card.append(text,action('Disconnect',()=>disconnectMicrosoft(connection)));return card;}));
+  $('microsoft-account').replaceChildren(...data.connections.map(connection=>{const option=document.createElement('option');option.value=connection.id;option.textContent=connection.email||connection.display_name;return option;}));
+  if(data.connections.some(c=>c.id===selected))$('microsoft-account').value=selected;
+ }
+ $('onedrive-form').hidden=!data.connections.length;
+ monitorRows('monitor-files',data.files,file=>[file.name,file.done+' / '+file.total,file.sessions,file.tabs,file.editing,
+  (!file.excel_synced?'Excel pending':'Excel saved')+(file.onedrive?' · '+(file.onedrive.sync_error||(!file.onedrive.connection_id?'Disconnected':file.onedrive.synced_revision<file.revision?'OneDrive pending':'OneDrive saved')):'')]);
+ monitorRows('monitor-tabs',data.tabs,tab=>[tab.session,tab.file_name||'—',tab.page,tab.nic||'—',tab.nic?'Editing':tab.visible?'Viewing':'Background',dateLabel(tab.last_seen)]);
+ monitorRows('monitor-sessions',data.sessions,session=>[session.session,session.role,session.signed_out?'Signed out':session.online?'Online':'Offline',session.tabs,dateLabel(session.created_at),dateLabel(session.last_seen),session.agent]);
+}
+async function showOverview(){
+ if(role!=='superadmin'||busy)return;await release();fileId=null;fileInfo=null;superView=true;rowsRequest++;filesRequest++;
+ $('files-view').hidden=true;$('work-view').hidden=true;$('super-view').hidden=false;history.replaceState({},'','/superadmin');
+ await loadDashboard();sendPresence(true);
+}
+async function showFiles(){
+ if(role!=='superadmin'||busy)return;await release();fileId=null;fileInfo=null;superView=false;
+ $('super-view').hidden=true;$('work-view').hidden=true;$('files-view').hidden=false;history.replaceState({},'','/superadmin?panel=files');
+ await refresh();sendPresence(true);
+}
+async function disconnectMicrosoft(connection){
+ if(!window.confirm('Disconnect '+connection.email+'? Linked workbooks will stop syncing. Saved results stay.'))return;
+ try{await api('/api/superadmin/onedrive/connections/'+connection.id,{...post({confirmed:true}),method:'DELETE'});await loadDashboard();notify('Disconnected.');}catch(error){notify(error.message,true);}
+}
+$('overview-tab').addEventListener('click',()=>showOverview().catch(error=>notify(error.message,true)));
+$('files-tab').addEventListener('click',()=>showFiles().catch(error=>notify(error.message,true)));
+$('connect-microsoft').addEventListener('click',async()=>{const button=$('connect-microsoft');button.disabled=true;try{const data=await(await api('/api/superadmin/onedrive/connect',post({}))).json();location.assign(data.url);}catch(error){button.disabled=false;notify(error.message,true);}});
+$('onedrive-form').addEventListener('submit',async event=>{event.preventDefault();const button=$('link-workbook');button.disabled=true;try{await api('/api/superadmin/onedrive/files',post({connection_id:$('microsoft-account').value,url:$('onedrive-link').value,year:$('onedrive-year').value}));$('onedrive-link').value='';await loadDashboard();notify('Workbook added.');}catch(error){notify(error.message,true);}finally{button.disabled=false;}});
 (async()=>{try{config=await(await fetch('/api/config')).json();if(config.role)await startApp();else{showLogin();if(!config.auth_configured)$('login-error').textContent='Set APP_PASSWORD and ADMIN_PASSWORD.';}}catch(error){showLogin();$('login-error').textContent=error.message||'Unavailable.';}})();

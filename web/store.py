@@ -11,6 +11,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from web.core import COLUMNS, valid_nic
+from web.monitoring import MonitoringStore
 
 LEASE_SECONDS = 300
 SCHEMA = Path(__file__).with_name('schema.sql').read_text()
@@ -41,6 +42,9 @@ def data_status(data):
 
 FILE_SUMMARY = '''
 SELECT f.id,f.name,f.exam_year,f.has_title_row,f.revision,f.excel_revision,f.created_at,
+    EXISTS(SELECT 1 FROM result_onedrive_files l WHERE l.file_id=f.id) AS onedrive_linked,
+    NOT EXISTS(SELECT 1 FROM result_onedrive_files l WHERE l.file_id=f.id AND
+       (l.connection_id IS NULL OR l.synced_revision<f.revision OR l.sync_error<>'')) AS onedrive_synced,
     count(i.id)::int AS total,
     count(*) FILTER (WHERE i.status='complete')::int AS complete,
     count(*) FILTER (WHERE i.status='invalid')::int AS invalid,
@@ -70,7 +74,7 @@ def public_item(row):
             'lease_until': row.get('lease_until')}
 
 
-class PostgresStore:
+class PostgresStore(MonitoringStore):
     def __init__(self, dsn=None):
         self._dsn = dsn
         self._initialized = False
