@@ -422,24 +422,31 @@ def nonecap_settings(session=Depends(authenticated), store=Depends(get_store)):
     settings = store.get_nonecap_settings()
     has_own_key = bool(store.get_nonecap_key(session['sid']))
     is_superadmin = session['role'] == 'superadmin'
+    common_configured = bool(os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY'))
     enabled = is_superadmin or bool(settings.get('nonecap_enabled'))
     user_keys_allowed = is_superadmin or bool(settings.get('nonecap_user_keys_allowed'))
+    common_key_allowed = is_superadmin or bool(settings.get('nonecap_common_key_allowed'))
     return {'enabled': enabled,
             'user_keys_allowed': user_keys_allowed,
+            'common_key_allowed': common_key_allowed,
+            'common_key_configured': common_configured,
             'has_own_key': has_own_key,
             'nonecap_enabled': bool(settings.get('nonecap_enabled')),
-            'nonecap_user_keys_allowed': bool(settings.get('nonecap_user_keys_allowed'))}
+            'nonecap_user_keys_allowed': bool(settings.get('nonecap_user_keys_allowed')),
+            'nonecap_common_key_allowed': bool(settings.get('nonecap_common_key_allowed'))}
 
 
 class NonecapSettings(BaseModel):
     enabled: StrictBool
     user_keys_allowed: StrictBool
+    common_key_allowed: StrictBool | None = None
 
 
 @app.put('/api/superadmin/nonecap/settings')
 def set_nonecap_settings(body: NonecapSettings, session=Depends(superadmin_session), store=Depends(get_store)):
-    result = store.set_nonecap_settings(body.enabled, body.user_keys_allowed)
-    return result
+    if body.common_key_allowed is None:
+        return store.set_nonecap_settings(body.enabled, body.user_keys_allowed)
+    return store.set_nonecap_settings(body.enabled, body.user_keys_allowed, body.common_key_allowed)
 
 
 class NonecapKey(BaseModel):
@@ -466,40 +473,200 @@ def delete_nonecap_key(session=Depends(authenticated), store=Depends(get_store))
     return {'ok': True}
 
 
+def resolve_nonecap_api_key(session, settings, store):
+    is_superadmin = session['role'] == 'superadmin'
+    if not is_superadmin and not settings.get('nonecap_enabled'):
+        raise HTTPException(403, 'Auto-solve is not enabled.')
+    api_key = None
+    if is_superadmin or settings.get('nonecap_user_keys_allowed'):
+        api_key = store.get_nonecap_key(session['sid'])
+    if api_key:
+        return api_key
+    if not is_superadmin and not settings.get('nonecap_common_key_allowed'):
+        if settings.get('nonecap_user_keys_allowed'):
+            raise HTTPException(403, 'Common API key is disabled for users. Enter your own API key.')
+        raise HTTPException(403, 'Common API key is disabled by superadmin.')
+    api_key = os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY', '')
+    if not api_key:
+        raise HTTPException(503, 'No API key configured for auto-solve.')
+    return api_key
+
+
 class AutoSolve(Assignment):
     pass
+
+
+class AutoSolveBatch(Worker):
+    count: int = Field(default=5, ge=1, le=5)
+    item_id: UUID | None = None
+    lease_token: UUID | None = None
 
 
 @app.post('/api/files/{file_id}/auto-solve')
 async def auto_solve(file_id: UUID, body: AutoSolve, session=Depends(authenticated),
                      store=Depends(get_store), blobs=Depends(get_blobs)):
-    settings = store.get_nonecap_settings()
-    is_superadmin = session['role'] == 'superadmin'
-    if not is_superadmin and not settings.get('nonecap_enabled'):
-        raise HTTPException(403, 'Auto-solve is not enabled.')
+    settings = await run_in_threadpool(store.get_nonecap_settings)
+    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store)
     actor = owner(session, body.worker_id)
     assigned = await run_in_threadpool(store.lease, file_id, body.item_id, actor, body.lease_token)
     file = await run_in_threadpool(store.get_file, file_id)
-    # Resolve API key: user's own key if allowed/superadmin, else fall back to default key in NONECAP_API
-    api_key = None
-    if is_superadmin or settings.get('nonecap_user_keys_allowed'):
-        api_key = await run_in_threadpool(store.get_nonecap_key, session['sid'])
-    if not api_key:
-        api_key = os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY', '')
-    if not api_key:
-        raise HTTPException(503, 'No API key configured for auto-solve.')
     try:
         result = await solve_nonecap(assigned['nic'], api_key, file['exam_year'])
     except NonecapError as exc:
-        saved = await run_in_threadpool(store.finish, file_id, body.item_id, actor, body.lease_token,
-                                        None, exc.message if exc.kind != 'invalid' else None, exc.kind == 'invalid')
-        synced = await run_in_threadpool(try_snapshot, store, blobs, file_id)
         if exc.kind == 'invalid':
+            saved = await run_in_threadpool(store.finish, file_id, body.item_id, actor, body.lease_token,
+                                            None, None, True)
+            synced = await run_in_threadpool(try_snapshot, store, blobs, file_id)
             return {'item': saved, 'message': 'Invalid NIC.', 'excel_synced': synced}
-        raise HTTPException(502, exc.message) from None
+        if exc.kind == 'unavailable':
+            await run_in_threadpool(store.finish, file_id, body.item_id, actor, body.lease_token,
+                                    None, exc.message, False)
+            await run_in_threadpool(try_snapshot, store, blobs, file_id)
+            return JSONResponse(status_code=502, content={'detail': exc.message, 'error_kind': exc.kind})
+        status_map = {
+            'key': 402,
+            'rate_limit': 429,
+            'captcha': 422,
+            'captcha_unavailable': 503,
+        }
+        content = {'detail': exc.message, 'error_kind': exc.kind}
+        if getattr(exc, 'retry_after', None) is not None:
+            content['retry_after'] = exc.retry_after
+        return JSONResponse(status_code=status_map.get(exc.kind, 502), content=content)
     saved = await run_in_threadpool(store.finish, file_id, body.item_id, actor, body.lease_token, result['values'])
     synced = await run_in_threadpool(try_snapshot, store, blobs, file_id)
     return {'item': saved, 'message': 'Saved.' if saved['status'] == 'complete' else 'Partially saved.', 'excel_synced': synced}
+
+
+@app.post('/api/files/{file_id}/auto-solve-batch')
+async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, session=Depends(authenticated),
+                           store=Depends(get_store), blobs=Depends(get_blobs)):
+    if (body.item_id is None) != (body.lease_token is None):
+        raise HTTPException(422, 'Provide both item_id and lease_token.')
+    settings = await run_in_threadpool(store.get_nonecap_settings)
+    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store)
+    actor = owner(session, body.worker_id)
+    items = await run_in_threadpool(
+        store.claim_batch, file_id, actor, body.count,
+        item_id=body.item_id, lease_token=body.lease_token,
+    )
+    file = await run_in_threadpool(store.get_file, file_id)
+    if not items:
+        return {
+            'claimed': 0, 'solved': 0, 'partial': 0, 'invalid': 0, 'errors': 0, 'released': 0,
+            'results': [], 'stop_reason': None, 'error': None, 'retry_after': None,
+            'excel_synced': file['excel_synced'], 'file': file,
+        }
+
+    async def solve_one(item):
+        try:
+            result = await solve_nonecap(item['nic'], api_key, file['exam_year'])
+            return {'item': item, 'ok': True, 'values': result['values']}
+        except NonecapError as exc:
+            return {
+                'item': item, 'ok': False, 'kind': exc.kind,
+                'message': exc.message, 'retry_after': getattr(exc, 'retry_after', None),
+            }
+        except Exception as exc:
+            return {
+                'item': item, 'ok': False, 'kind': 'captcha_unavailable',
+                'message': f'CAPTCHA service error: {str(exc)[:150]}', 'retry_after': None,
+            }
+
+    outcomes = await asyncio.gather(*(solve_one(item) for item in items))
+
+    def commit_outcomes():
+        solved = partial = invalid = errors = released = 0
+        changed = False
+        has_key_error = False
+        has_rate_limit = False
+        first_error = None
+        key_error_msg = None
+        rate_error_msg = None
+        retry_after = None
+        results = []
+        for outcome in outcomes:
+            item = outcome['item']
+            item_owner = item.get('lease_owner') or actor
+            item_uuid = UUID(str(item['id']))
+            item_token = UUID(str(item['lease_token'])) if item.get('lease_token') else None
+            if outcome['ok']:
+                try:
+                    saved = store.finish(file_id, item_uuid, item_owner, item_token, outcome['values'])
+                    changed = True
+                    if saved['status'] == 'complete':
+                        solved += 1
+                    else:
+                        partial += 1
+                    results.append({'id': item['id'], 'nic': item['nic'], 'status': saved['status'],
+                                    'message': 'Saved.' if saved['status'] == 'complete' else 'Partially saved.'})
+                except LeaseLost:
+                    errors += 1
+                    results.append({'id': item['id'], 'nic': item['nic'], 'status': 'lease_lost', 'message': 'Lease expired.'})
+            elif outcome['kind'] == 'invalid':
+                try:
+                    store.finish(file_id, item_uuid, item_owner, item_token, None, None, True)
+                    changed = True
+                    invalid += 1
+                    results.append({'id': item['id'], 'nic': item['nic'], 'status': 'invalid', 'message': 'Invalid NIC.'})
+                except LeaseLost:
+                    errors += 1
+                    results.append({'id': item['id'], 'nic': item['nic'], 'status': 'lease_lost', 'message': 'Lease expired.'})
+            elif outcome['kind'] == 'unavailable':
+                errors += 1
+                if not first_error:
+                    first_error = outcome['message']
+                try:
+                    store.finish(file_id, item_uuid, item_owner, item_token, None, outcome['message'], False)
+                    changed = True
+                except LeaseLost:
+                    pass
+                results.append({'id': item['id'], 'nic': item['nic'], 'status': 'error',
+                                'error_kind': 'unavailable', 'message': outcome['message']})
+            else:
+                released += 1
+                errors += 1
+                kind = outcome['kind']
+                if kind == 'key':
+                    has_key_error = True
+                    if not key_error_msg:
+                        key_error_msg = outcome['message']
+                elif kind == 'rate_limit':
+                    has_rate_limit = True
+                    if not rate_error_msg:
+                        rate_error_msg = outcome['message']
+                    if outcome.get('retry_after') is not None:
+                        retry_after = max(retry_after or 0, outcome['retry_after'])
+                if not first_error:
+                    first_error = outcome['message']
+                store.release(file_id, item_uuid, item_owner, item_token, defer=False)
+                results.append({'id': item['id'], 'nic': item['nic'], 'status': 'released',
+                                'error_kind': kind, 'message': outcome['message']})
+        synced = try_snapshot(store, blobs, file_id) if changed else file['excel_synced']
+        updated_file = store.get_file(file_id)
+        stop_reason = None
+        if has_key_error:
+            stop_reason = 'key'
+            first_error = key_error_msg
+        elif has_rate_limit and (solved + partial + invalid) == 0:
+            stop_reason = 'rate_limit'
+            first_error = rate_error_msg
+        return {
+            'claimed': len(items),
+            'solved': solved,
+            'partial': partial,
+            'invalid': invalid,
+            'errors': errors,
+            'released': released,
+            'results': results,
+            'stop_reason': stop_reason,
+            'error': first_error,
+            'retry_after': retry_after,
+            'excel_synced': synced,
+            'file': updated_file,
+        }
+
+    return await run_in_threadpool(commit_outcomes)
 
 
 @app.get('/api/helper-extension.zip')

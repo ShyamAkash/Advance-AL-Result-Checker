@@ -158,21 +158,32 @@ test('a successful retry clears the no-available-NIC message',async()=>{
 
 test('nonecap UI displays only when enabled and hides custom key button if disallowed',()=>{
  const c=context();
- c.nonecapConfig={enabled:false,user_keys_allowed:false,has_own_key:false};
+ c.nonecapConfig={enabled:false,user_keys_allowed:false,common_key_allowed:false,has_own_key:false};
  c.autoSolving=false;c.autoSolveAll=false;
  vm.runInContext(extract('function renderNonecap()','function renderControls()'),c);
  c.renderNonecap();
  assert.equal(c.$('nonecap-panel').hidden,true);
 
- c.nonecapConfig={enabled:true,user_keys_allowed:false,has_own_key:false};
+ c.nonecapConfig={enabled:true,user_keys_allowed:false,common_key_allowed:true,has_own_key:false};
  c.renderNonecap();
  assert.equal(c.$('nonecap-panel').hidden,false);
  assert.equal(c.$('nonecap-key-btn').hidden,true);
+ assert.equal(c.$('auto-solve').disabled,false);
+ assert.equal(c.$('auto-solve-5').disabled,false);
 
- c.nonecapConfig={enabled:true,user_keys_allowed:true,has_own_key:false};
+ c.nonecapConfig={enabled:true,user_keys_allowed:true,common_key_allowed:false,has_own_key:false};
  c.renderNonecap();
  assert.equal(c.$('nonecap-panel').hidden,false);
  assert.equal(c.$('nonecap-key-btn').hidden,false);
+ assert.equal(c.$('auto-solve').disabled,true);
+ assert.equal(c.$('auto-solve-5').disabled,true);
+ assert.match(c.$('auto-solve-message').textContent,/Enter your API key/);
+
+ c.nonecapConfig={enabled:true,user_keys_allowed:true,common_key_allowed:false,has_own_key:true};
+ c.renderNonecap();
+ assert.equal(c.$('auto-solve').disabled,false);
+ assert.equal(c.$('auto-solve-5').disabled,false);
+ assert.equal(c.$('auto-solve-message').textContent,'');
 
  c.autoSolveAll=true;
  c.renderNonecap();
@@ -196,10 +207,13 @@ test('a new login never restores another login’s browser-stored key',async()=>
  await c.loadNonecapSettings();assert.equal(requests.length,1);assert.equal(requests[0].options,undefined);assert.equal(c.nonecapConfig.has_own_key,false);
 });
 test('permission checkboxes retain the server-confirmed state after saving',async()=>{
- const c=accessContext();c.role='superadmin';c.$('nonecap-enabled').checked=true;c.$('nonecap-user-keys').checked=true;
- c.api=async()=>({json:async()=>({nonecap_enabled:true,nonecap_user_keys_allowed:true})});
- await c.saveAccessSettings();assert.equal(c.$('nonecap-enabled').checked,true);assert.equal(c.$('nonecap-user-keys').checked,true);
- assert.equal(c.nonecapConfig.nonecap_enabled,true);assert.equal(c.$('nonecap-enabled').disabled,false);
+ const c=accessContext();c.role='superadmin';c.$('nonecap-enabled').checked=true;c.$('nonecap-common-key').checked=true;c.$('nonecap-user-keys').checked=true;
+ let sent;
+ c.api=async(path,opts)=>{sent=JSON.parse(opts.body);return {json:async()=>({nonecap_enabled:true,nonecap_common_key_allowed:true,nonecap_user_keys_allowed:true})};};
+ await c.saveAccessSettings();
+ assert.equal(sent.common_key_allowed,true);
+ assert.equal(c.$('nonecap-enabled').checked,true);assert.equal(c.$('nonecap-common-key').checked,true);assert.equal(c.$('nonecap-user-keys').checked,true);
+ assert.equal(c.nonecapConfig.nonecap_enabled,true);assert.equal(c.nonecapConfig.nonecap_common_key_allowed,true);assert.equal(c.$('nonecap-enabled').disabled,false);
 });
 test('stale permission polls cannot overwrite a completed administrative change',async()=>{
  const c=accessContext();c.role='superadmin';let answer;
@@ -269,4 +283,56 @@ test('an unconfigured connection form never uploads a selected credential file',
  c.driveSetup={ready:false,issues:[{message:'Set ONEDRIVE_TOKEN_KEY in Vercel, then redeploy.'}]};
  vm.runInContext(extract("$('drive-connect-form').addEventListener", "$('onedrive-form').addEventListener"),c);
  await handler({preventDefault(){}});assert.equal(calls,0);assert.match(message,/ONEDRIVE_TOKEN_KEY/);
+});
+
+test('single auto-solve keeps assignment on key or captcha error and advances on success',async()=>{
+ const c=context();c.autoSolving=false;c.autoSolveAll=false;
+ vm.runInContext(extract('function autoSolveMessage(','async function startApp()'),c);
+ c.api=async()=>{throw Object.assign(new Error('Invalid or unauthorized NoneCap API key.'),{status:402,kind:'key'});};
+ await c.doAutoSolve();
+ assert.equal(c.current.id,'item');
+ assert.equal(c.$('auto-solve-message').className,'error');
+ assert.match(c.$('auto-solve-message').textContent,/API key/);
+
+ let claimed=0;c.claim=async()=>{claimed++;};
+ c.api=async path=>({json:async()=>path.endsWith('/auto-solve')?{item:{status:'complete'},message:'Saved.'}:{remaining:1,done:1,total:2}});
+ await c.doAutoSolve();
+ assert.equal(c.current,null);assert.equal(claimed,1);assert.equal(c.$('auto-solve-message').textContent,'Saved.');
+});
+
+test('auto-solve-5 runs one concurrent batch of 5 and re-claims next NIC',async()=>{
+ const c=context();c.autoSolving=false;c.autoSolveAll=false;c.nonecapConfig={enabled:true,common_key_allowed:true,has_own_key:false};
+ vm.runInContext(extract('function autoSolveMessage(','async function startApp()'),c);
+ let sent,claimed=0;c.claim=async()=>{claimed++;};
+ c.api=async(path,opts)=>{sent=JSON.parse(opts.body);return {json:async()=>({claimed:5,solved:4,partial:0,invalid:1,errors:0,file:{remaining:2,done:5,total:7}})};};
+ await c.doAutoSolveBatch(false);
+ assert.equal(sent.count,5);assert.equal(sent.item_id,'item');assert.equal(sent.lease_token,'lease');
+ assert.equal(claimed,1);assert.match(c.$('auto-solve-message').textContent,/4 saved, 1 invalid/);
+});
+
+test('auto-solve-all loops 5 at a time until done and stops immediately on key error',async()=>{
+ const c=context();c.autoSolving=false;c.autoSolveAll=false;c.nonecapConfig={enabled:true,common_key_allowed:true,has_own_key:false};
+ vm.runInContext(extract('function autoSolveMessage(','async function startApp()'),c);
+ let calls=0;
+ c.api=async()=>{calls++;
+  if(calls===1)return {json:async()=>({claimed:5,solved:5,partial:0,invalid:0,errors:0,file:{remaining:3,done:5,total:8}})};
+  return {json:async()=>({claimed:3,solved:3,partial:0,invalid:0,errors:0,file:{remaining:0,done:8,total:8}})};
+ };
+ await c.doAutoSolveBatch(true);
+ assert.equal(calls,2);assert.equal(c.autoSolveAll,false);assert.match(c.$('auto-solve-message').textContent,/All done! 8 saved/);
+
+ calls=0;
+ c.api=async()=>{calls++;return {json:async()=>({claimed:5,solved:1,partial:0,invalid:0,errors:4,stop_reason:'key',error:'Credits depleted.',file:{remaining:10,done:1,total:11}})};};
+ await c.doAutoSolveBatch(true);
+ assert.equal(calls,1);assert.equal(c.autoSolveAll,false);assert.equal(c.$('auto-solve-message').className,'error');
+ assert.match(c.$('auto-solve-message').textContent,/Credits depleted/);
+});
+
+test('auto-solve-all stops cleanly after current batch when user clicks Stop',async()=>{
+ const c=context();c.autoSolving=false;c.autoSolveAll=false;c.nonecapConfig={enabled:true,common_key_allowed:true,has_own_key:false};
+ vm.runInContext(extract('function autoSolveMessage(','async function startApp()'),c);
+ let calls=0,claimed=0;c.claim=async()=>{claimed++;};
+ c.api=async()=>{calls++;c.autoSolveAll=false;return {json:async()=>({claimed:5,solved:5,partial:0,invalid:0,errors:0,file:{remaining:5,done:5,total:10}})};};
+ await c.doAutoSolveBatch(true);
+ assert.equal(calls,1);assert.equal(claimed,1);assert.match(c.$('auto-solve-message').textContent,/Stopped\. 5 saved/);
 });
