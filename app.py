@@ -16,7 +16,7 @@ from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import psycopg
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
@@ -236,7 +236,7 @@ def publish_snapshot(store, blobs, file_id):
             content = update_workbook(blobs.get(file['source_url']), records, has_title_row=file['has_title_row'])
             blob = blobs.put(file['source_path'], content, workbook_type(file['name']), overwrite=True)
             store.mark_workbook(conn, file_id, file['revision'], blob)
-    return True  # Cloud transfers use a separate request so saves finish promptly.
+    return True
 
 
 def try_snapshot(store, blobs, file_id):
@@ -246,6 +246,11 @@ def try_snapshot(store, blobs, file_id):
         # The database commit is authoritative. A failed Blob update is
         # visible to admins and can be retried without resubmitting CAPTCHA.
         return False
+
+
+def schedule_onedrive_sync(tasks, store, file_id, file):
+    if file.get('onedrive_connected') is True:
+        tasks.add_task(onedrive.sync, store, file_id)
 
 
 @app.post('/api/admin/files')
@@ -331,7 +336,7 @@ def release(file_id: UUID,body: Assignment,session=Depends(authenticated),store=
 
 
 @app.post('/api/files/{file_id}/lookup')
-async def lookup(file_id: UUID,body: Verification,session=Depends(authenticated),
+async def lookup(file_id: UUID,body: Verification,background_tasks: BackgroundTasks,session=Depends(authenticated),
                  store=Depends(get_store),blobs=Depends(get_blobs)):
     actor=owner(session,body.worker_id)
     assigned=await run_in_threadpool(store.lease,file_id,body.item_id,actor,body.lease_token)
@@ -350,10 +355,12 @@ async def lookup(file_id: UUID,body: Verification,session=Depends(authenticated)
                                      None,None if exc.kind=='invalid' else exc.message,exc.kind=='invalid')
         synced=await run_in_threadpool(try_snapshot,store,blobs,file_id)
         if exc.kind=='invalid':
+            schedule_onedrive_sync(background_tasks,store,file_id,file)
             return {'item':saved,'message':'Invalid NIC.','excel_synced':synced}
         raise HTTPException(502,exc.message) from None
     saved=await run_in_threadpool(store.finish,file_id,body.item_id,actor,body.lease_token,result['values'])
     synced=await run_in_threadpool(try_snapshot,store,blobs,file_id)
+    schedule_onedrive_sync(background_tasks,store,file_id,file)
     return {'item':saved,'message':'Saved.' if saved['status']=='complete' else 'Partially saved.','excel_synced':synced}
 
 
@@ -503,7 +510,7 @@ class AutoSolveBatch(Worker):
 
 
 @app.post('/api/files/{file_id}/auto-solve')
-async def auto_solve(file_id: UUID, body: AutoSolve, session=Depends(authenticated),
+async def auto_solve(file_id: UUID, body: AutoSolve, background_tasks: BackgroundTasks, session=Depends(authenticated),
                      store=Depends(get_store), blobs=Depends(get_blobs)):
     settings = await run_in_threadpool(store.get_nonecap_settings)
     api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store)
@@ -517,6 +524,7 @@ async def auto_solve(file_id: UUID, body: AutoSolve, session=Depends(authenticat
             saved = await run_in_threadpool(store.finish, file_id, body.item_id, actor, body.lease_token,
                                             None, None, True)
             synced = await run_in_threadpool(try_snapshot, store, blobs, file_id)
+            schedule_onedrive_sync(background_tasks, store, file_id, file)
             return {'item': saved, 'message': 'Invalid NIC.', 'excel_synced': synced}
         if exc.kind == 'unavailable':
             await run_in_threadpool(store.finish, file_id, body.item_id, actor, body.lease_token,
@@ -535,11 +543,12 @@ async def auto_solve(file_id: UUID, body: AutoSolve, session=Depends(authenticat
         return JSONResponse(status_code=status_map.get(exc.kind, 502), content=content)
     saved = await run_in_threadpool(store.finish, file_id, body.item_id, actor, body.lease_token, result['values'])
     synced = await run_in_threadpool(try_snapshot, store, blobs, file_id)
+    schedule_onedrive_sync(background_tasks, store, file_id, file)
     return {'item': saved, 'message': 'Saved.' if saved['status'] == 'complete' else 'Partially saved.', 'excel_synced': synced}
 
 
 @app.post('/api/files/{file_id}/auto-solve-batch')
-async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, session=Depends(authenticated),
+async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks: BackgroundTasks, session=Depends(authenticated),
                            store=Depends(get_store), blobs=Depends(get_blobs)):
     if (body.item_id is None) != (body.lease_token is None):
         raise HTTPException(422, 'Provide both item_id and lease_token.')
@@ -666,7 +675,10 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, session=Depends(
             'file': updated_file,
         }
 
-    return await run_in_threadpool(commit_outcomes)
+    batch = await run_in_threadpool(commit_outcomes)
+    if batch['solved'] or batch['partial'] or batch['invalid']:
+        schedule_onedrive_sync(background_tasks, store, file_id, batch['file'])
+    return batch
 
 
 @app.get('/api/helper-extension.zip')
@@ -746,7 +758,7 @@ class OneDriveFile(BaseModel):
 
 
 @app.post('/api/superadmin/onedrive/files')
-def link_onedrive_file(body: OneDriveFile,session=Depends(superadmin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
+def link_onedrive_file(body: OneDriveFile,background_tasks: BackgroundTasks,session=Depends(superadmin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
     item,content=onedrive.resolve(store,body.connection_id,body.url)
     try:
         imported=import_workbook(content)
@@ -768,4 +780,5 @@ def link_onedrive_file(body: OneDriveFile,session=Depends(superadmin_session),st
             raise HTTPException(409,'This OneDrive workbook is already linked.') from None
         raise
     synced=try_snapshot(store,blobs,file_id)
+    background_tasks.add_task(onedrive.sync, store, file_id)
     return {**result,'excel_synced':synced}

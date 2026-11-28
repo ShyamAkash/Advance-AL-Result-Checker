@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import MagicMock,patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 from cryptography.fernet import Fernet
@@ -107,17 +107,29 @@ class RcloneSecurityTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(),b'workbook-test')
         self.assertFalse(folder.exists())
 
-    def test_upload_fences_cloud_version_and_forces_small_single_part_transfer(self):
-        with drive.Remote(CONFIG) as remote:
-            with patch.object(remote,'run') as call:
-                remote.upload(ITEM,b'workbook')
-            args=call.call_args.args
-            self.assertIn('--header-upload',args);self.assertIn('If-Match: "version-1"',args)
-            self.assertIn('--onedrive-upload-cutoff',args)
-            self.assertIn('cloud:Class.xlsx',args)
-            with patch.object(remote,'run') as call:
-                with self.assertRaises(drive.OneDriveError):remote.upload({**ITEM,'eTag':None},b'workbook')
-                call.assert_not_called()
+    def test_upload_uses_workbook_id_and_one_conditional_put(self):
+        item = {**ITEM, 'parentReference': {'driveId': 'drive-id'}}
+        with drive.Remote(CONFIG) as remote, patch.object(httpx, 'request') as request:
+            request.return_value = httpx.Response(200, json={'id': item['id']})
+            remote.upload(item, b'workbook')
+            request.assert_called_once()
+            self.assertEqual(request.call_args.args, (
+                'PUT', 'https://graph.microsoft.com/v1.0/drives/drive-id/items/item-id/content',
+            ))
+            self.assertEqual(request.call_args.kwargs['headers']['If-Match'], '"version-1"')
+            self.assertEqual(request.call_args.kwargs['content'], b'workbook')
+            self.assertFalse(request.call_args.kwargs['follow_redirects'])
+
+            request.reset_mock()
+            request.return_value = httpx.Response(412)
+            with self.assertRaisesRegex(drive.OneDriveError, 'Workbook changed'):
+                remote.upload(item, b'workbook')
+            request.assert_called_once()
+
+            request.reset_mock()
+            with self.assertRaises(drive.OneDriveError):
+                remote.upload({**item, 'eTag': None}, b'workbook')
+            request.assert_not_called()
 
     def test_subprocess_output_cannot_leak_credentials_and_does_not_inherit_app_secrets(self):
         with drive.Remote(CONFIG) as remote,patch.dict(os.environ,{'NONECAP_API':'private-app-secret','DATABASE_URL':'private-db-secret','RCLONE_CONFIG_CLOUD_TYPE':'local'}):
@@ -322,6 +334,7 @@ class RcloneDatabaseTests(unittest.TestCase):
 
         with patch.dict(os.environ, env), patch.object(drive.Remote, 'run') as rclone, \
              patch.object(server, 'try_snapshot', return_value=True), \
+             patch.object(drive, 'sync') as sync, \
              patch.object(httpx, 'request', side_effect=[
                  httpx.Response(200, json=item),
                  httpx.Response(302, headers={'Location': download_url}),
@@ -339,6 +352,7 @@ class RcloneDatabaseTests(unittest.TestCase):
             })
 
         self.assertEqual(response.status_code, 200, response.text)
+        sync.assert_called_once_with(self.store, UUID(response.json()['id']))
         rclone.assert_called_once_with('about', 'cloud:', '--json')
         _, share_url = graph.call_args_list[0].args
         self.assertTrue(share_url.endswith(drive.share_path(link)))

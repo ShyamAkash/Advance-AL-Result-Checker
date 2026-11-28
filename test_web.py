@@ -442,6 +442,28 @@ class AuthAndApiTests(unittest.TestCase):
         self.assertEqual(response.status_code,200,response.text);fetch.assert_awaited_once_with(NIC,'human-token','2025')
         self.assertNotIn('human-token',str(self.store.finish.call_args))
 
+    def test_lookup_starts_sync_for_a_linked_workbook_after_saving(self):
+        self.signin()
+        parsed = core.normalize_result(RESULT, NIC, '2025')
+
+        def sync_saved_workbook(store, file_id):
+            self.store.finish.assert_called_once()
+            return True
+
+        for connected in (False, True):
+            self.info['onedrive_connected'] = connected
+            self.store.finish.reset_mock()
+            with self.subTest(connected=connected), \
+                 patch.object(server, 'fetch_official', AsyncMock(return_value=parsed)), \
+                 patch.object(server.onedrive, 'sync', side_effect=sync_saved_workbook) as sync:
+                response = self.client.post(f'/api/files/{self.file_id}/lookup',
+                                            json=self.assignment(captcha_token='human-token'))
+            self.assertEqual(response.status_code, 200, response.text)
+            if connected:
+                sync.assert_called_once_with(self.store, self.file_id)
+            else:
+                sync.assert_not_called()
+
     def test_invalid_nic_saved_as_invalid_and_shown_specifically(self):
         self.signin();self.store.finish.return_value={**self.item,'status':'invalid'}
         with patch.object(server,'fetch_official',AsyncMock(side_effect=OfficialError('invalid','Invalid NIC.'))):

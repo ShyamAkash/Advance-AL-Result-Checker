@@ -1,4 +1,4 @@
-"""Request-scoped rclone transfers for personal/business OneDrive on Vercel.
+"""Request-scoped OneDrive transfers using rclone credentials and Microsoft Graph.
 
 Only a whitelisted OneDrive remote is accepted. No generic rclone command API,
 remote-control server, shell, user-supplied executable or alternate token host.
@@ -99,11 +99,14 @@ def normalize_config(value):
     return result
 
 
-def workbook_name(item):
+def workbook_item_path(item):
     name=str(item.get('name',''))
     if not name or '/' in name or '\\' in name or any(ord(c)<32 for c in name) or not name.lower().endswith(('.xlsx','.xlsm')):
         raise OneDriveError('Select an Excel workbook.')
-    return name
+    drive_id=(item.get('parentReference') or {}).get('driveId')
+    if not isinstance(drive_id,str) or not drive_id or not isinstance(item.get('id'),str) or not item['id']:
+        raise OneDriveError('OneDrive did not return the workbook ID.')
+    return item_path(drive_id,item['id'])
 
 
 class Remote:
@@ -169,27 +172,10 @@ class Remote:
         if remaining<1:raise OneDriveError('OneDrive sync timed out. Retry sync.')
         return Graph(json.loads(self.config['token'])['access_token'],timeout=min(10,remaining))
 
-    def scope(self,item):
-        name=workbook_name(item)
-        parent=item.get('parentReference') or {}
-        if not parent.get('id') or not parent.get('driveId'):
-            raise OneDriveError('Workbook folder information is unavailable.')
-        for key in ('id','driveId'):
-            if not re.fullmatch(r'[A-Za-z0-9_!#.\-]{1,300}',str(parent[key])):
-                raise OneDriveError('Invalid workbook location.')
-        self.write_config({**self.config,'drive_id':str(parent['driveId']),'root_folder_id':str(parent['id'])})
-        return 'cloud:'+name
-
     def download(self,item):
-        workbook_name(item)
         if int(item.get('size',MAX_UPLOAD_BYTES+1))>MAX_UPLOAD_BYTES:
             raise OneDriveError('Workbook exceeds 3 MB.')
-        drive_id=(item.get('parentReference') or {}).get('driveId')
-        if not drive_id or not item.get('id'):
-            raise OneDriveError('OneDrive did not return the workbook ID.')
-        # Graph already found the workbook. Download the same item by ID so
-        # adding a link does not depend on a second folder and filename lookup.
-        return self.graph.download(item_path(drive_id,item['id']),deadline=self.deadline)
+        return self.graph.download(workbook_item_path(item),deadline=self.deadline)
 
     def upload(self,item,content):
         etag=item.get('eTag')
@@ -197,12 +183,12 @@ class Remote:
             raise OneDriveError('Workbook version is unavailable. Refusing to overwrite it.')
         if len(content)>MAX_UPLOAD_BYTES:
             raise OneDriveError('Updated workbook exceeds 3 MB.')
-        extension='.xlsm' if str(item.get('name','')).lower().endswith('.xlsm') else '.xlsx'
-        source=self.folder/('updated'+extension);source.write_bytes(content)
-        # One request for our <=3MB files; carry If-Match on the content upload.
-        # Never retry a failed precondition with an unconditional overwrite.
-        self.run('copyto',source,self.scope(item),'--ignore-times','--no-traverse','--onedrive-upload-cutoff','10Mi',
-                 '--header-upload','If-Match: '+etag,'--no-update-modtime')
+        # Update the resolved file without resolving its name or parent folder.
+        path=workbook_item_path(item)
+        saved=self.graph.request('PUT',path+'/content',content=content,
+                                 headers={'Content-Type':'application/octet-stream','If-Match':etag})
+        if not isinstance(saved,dict) or saved.get('id')!=item['id']:
+            raise OneDriveError('Microsoft did not confirm the workbook update. Retry sync.')
 
 
 @contextmanager
