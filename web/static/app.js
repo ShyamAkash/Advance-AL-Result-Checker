@@ -9,6 +9,7 @@ const bridgeCalls=new Map();
 let superView=false,nextPresenceAt=0,presenceBusy=false,connectionsKey='';
 let nonecapConfig={enabled:false,user_keys_allowed:false,has_own_key:false},autoSolving=false,autoSolveAll=false;
 let accessSettingsSaving=false,accessSettingsVersion=0;
+let driveReady=false,driveConnecting=false;let driveSetup={ready:false,issues:[]};
 let driveSyncing=false;const driveRetryAt=new Map();
 function manager(){return role==='admin'||role==='superadmin';}
 function home(){return role==='superadmin'?'/superadmin':role==='admin'?'/admin':'/';}
@@ -170,13 +171,21 @@ function monitorRows(id,rows,values){
  $(id).replaceChildren(...rows.map(row=>{const tr=document.createElement('tr');for(const value of values(row))tr.append(cell(value??'—'));return tr;}));
  if(!rows.length){const tr=document.createElement('tr'),td=cell('None');td.colSpan=8;tr.append(td);$(id).append(tr);}
 }
+function renderDriveSetup(setup){
+ driveSetup=setup;driveReady=setup.ready===true;
+ const message=(setup.issues||[]).map(issue=>issue.message).filter(Boolean).join(' ')||'OneDrive is not ready. Check deployment setup.';
+ $('connect-microsoft').disabled=false;
+ $('microsoft-setup').hidden=driveReady;$('microsoft-setup').textContent=driveReady?'':message;
+ $('drive-connect-status').hidden=driveReady;$('drive-connect-status').textContent=driveReady?'':message;
+ $('save-drive-connect').disabled=driveConnecting||!driveReady;
+}
 async function loadDashboard(){
  if(role!=='superadmin')return;
  const data=await(await api('/api/superadmin/overview')).json();if(!superView)return;
  $('monitor-status').textContent='Live · '+new Date().toLocaleTimeString();
  const labels={online_sessions:'Sessions',tabs:'Active tabs',editing:'Editing',files:'Files',remaining:'Remaining',complete:'Completed',partial:'Partial',errors:'Errors'};
  $('metrics').replaceChildren(...Object.entries(labels).map(([key,label])=>{const card=document.createElement('div'),number=document.createElement('strong'),name=document.createElement('span');number.textContent=data.counts[key]||0;name.textContent=label;card.append(number,name);return card;}));
- $('connect-microsoft').disabled=!data.onedrive_configured;$('microsoft-setup').hidden=data.onedrive_configured;queueDriveSync(data.files);
+ renderDriveSetup(data.onedrive_setup||{ready:data.onedrive_configured===true,issues:[]});queueDriveSync(data.files);
  const key=JSON.stringify(data.connections);if(key!==connectionsKey){connectionsKey=key;const selected=$('microsoft-account').value;
   $('connections').replaceChildren(...data.connections.map(connection=>{const card=document.createElement('div'),text=document.createElement('div'),title=document.createElement('strong'),detail=document.createElement('span');card.className='connection-card';title.textContent=connection.display_name||connection.email;detail.textContent=(connection.email||'OneDrive')+' · '+connection.files+' files'+(connection.provider!=='rclone'?' · Reconnect required':'');text.append(title,detail);card.append(text,action('Disconnect',()=>disconnectMicrosoft(connection)));return card;}));
   const writable=data.connections.filter(c=>c.provider==='rclone');
@@ -207,9 +216,18 @@ $('overview-tab').addEventListener('click',()=>showOverview().catch(error=>notif
 $('files-tab').addEventListener('click',()=>showFiles().catch(error=>notify(error.message,true)));
 $('nonecap-enabled').addEventListener('change',()=>saveAccessSettings());
 $('nonecap-user-keys').addEventListener('change',()=>saveAccessSettings());
-$('connect-microsoft').addEventListener('click',()=>$('drive-connect-dialog').showModal());
+$('connect-microsoft').addEventListener('click',()=>{renderDriveSetup(driveSetup);$('drive-connect-dialog').showModal();});
 $('close-drive-connect').addEventListener('click',()=>{$('drive-connection-file').value='';$('drive-connect-dialog').close();});
-$('drive-connect-form').addEventListener('submit',async event=>{event.preventDefault();const file=$('drive-connection-file').files[0];if(!file)return;const button=$('save-drive-connect');button.disabled=true;try{const form=new FormData();form.append('file',file);form.append('name',$('drive-label').value);await api('/api/superadmin/onedrive/connect',{method:'POST',body:form});$('drive-connection-file').value='';$('drive-connect-dialog').close();await loadDashboard();notify('OneDrive connected.');}catch(error){notify(error.message,true);}finally{button.disabled=false;}});
+$('drive-connect-form').addEventListener('submit',async event=>{
+ event.preventDefault();
+ if(driveConnecting)return;
+ if(!driveReady){notify((driveSetup.issues||[]).map(issue=>issue.message).join(' ')||'Finish OneDrive deployment setup first.',true);return;}
+ const file=$('drive-connection-file').files[0];if(!file)return;
+ driveConnecting=true;renderDriveSetup(driveSetup);
+ try{const form=new FormData();form.append('file',file);form.append('name',$('drive-label').value);await api('/api/superadmin/onedrive/connect',{method:'POST',body:form});$('drive-connection-file').value='';$('drive-connect-dialog').close();await loadDashboard();notify('OneDrive connected.');}
+ catch(error){notify(error.message,true);}
+ finally{driveConnecting=false;renderDriveSetup(driveSetup);}
+});
 $('onedrive-form').addEventListener('submit',async event=>{event.preventDefault();const button=$('link-workbook');button.disabled=true;try{await api('/api/superadmin/onedrive/files',post({connection_id:$('microsoft-account').value,url:$('onedrive-link').value,year:$('onedrive-year').value}));$('onedrive-link').value='';await loadDashboard();notify('Workbook added.');}catch(error){notify(error.message,true);}finally{button.disabled=false;}});
 $('close-nonecap-key').addEventListener('click',()=>$('nonecap-key-dialog').close());
 $('nonecap-key-form').addEventListener('submit',async event=>{event.preventDefault();const key=$('nonecap-key-input').value.trim();if(!key){notify('Enter an API key.',true);return;}try{await api('/api/nonecap/key',{...post({api_key:key}),method:'PUT'});$('nonecap-key-input').value='';$('nonecap-key-dialog').close();nonecapConfig.has_own_key=true;notify('API key saved.');renderNonecap();}catch(error){notify(error.message,true);}});

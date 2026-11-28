@@ -231,3 +231,30 @@ test('fully filled uploads open Completed and show imported counts',async()=>{
  vm.runInContext(extract("$('upload-form').addEventListener", "$('back').addEventListener"),c);c.role='admin';await handler({preventDefault(){}});
  assert.equal(selected,'completed');assert.match(message,/3 complete/);assert.equal(c.busy,false);
 });
+
+function driveSetupContext(){
+ const c=context();c.driveReady=false;c.driveConnecting=false;c.driveSetup={ready:false,issues:[]};
+ vm.runInContext(extract('function renderDriveSetup(','async function loadDashboard()'),c);return c;
+}
+test('missing deployment setup leaves instructions accessible while blocking credential submission',()=>{
+ const c=driveSetupContext();c.renderDriveSetup({ready:false,issues:[{code:'token_key_missing',message:'Set ONEDRIVE_TOKEN_KEY in Vercel, then redeploy.'}]});
+ assert.equal(c.$('connect-microsoft').disabled,false);assert.equal(c.$('save-drive-connect').disabled,true);
+ assert.match(c.$('microsoft-setup').textContent,/ONEDRIVE_TOKEN_KEY/);assert.equal(c.$('microsoft-setup').hidden,false);
+ assert.equal(c.$('drive-connect-status').textContent,c.$('microsoft-setup').textContent);
+});
+test('deployment recovery enables submission and clears obsolete setup notices',()=>{
+ const c=driveSetupContext();c.renderDriveSetup({ready:false,issues:[{message:'Missing binary'}]});
+ c.renderDriveSetup({ready:true,issues:[]});assert.equal(c.driveReady,true);assert.equal(c.$('save-drive-connect').disabled,false);
+ assert.equal(c.$('microsoft-setup').hidden,true);assert.equal(c.$('drive-connect-status').textContent,'');
+});
+test('readiness polling cannot re-enable a connection submission already in progress',()=>{
+ const c=driveSetupContext();c.driveConnecting=true;c.renderDriveSetup({ready:true,issues:[]});
+ assert.equal(c.$('save-drive-connect').disabled,true);
+});
+test('an unconfigured connection form never uploads a selected credential file',async()=>{
+ const c=driveSetupContext();let handler,calls=0,message;
+ c.$('drive-connect-form').addEventListener=(event,fn)=>{handler=fn;};c.api=async()=>{calls++;};c.notify=value=>{message=value;};
+ c.driveSetup={ready:false,issues:[{message:'Set ONEDRIVE_TOKEN_KEY in Vercel, then redeploy.'}]};
+ vm.runInContext(extract("$('drive-connect-form').addEventListener", "$('onedrive-form').addEventListener"),c);
+ await handler({preventDefault(){}});assert.equal(calls,0);assert.match(message,/ONEDRIVE_TOKEN_KEY/);
+});

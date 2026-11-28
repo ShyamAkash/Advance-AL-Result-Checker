@@ -48,6 +48,41 @@ class ImportRecognitionTests(unittest.TestCase):
         self.assertEqual([data_status(r) for r in imported.records],['complete','partial'])
 
 
+class DriveReadinessTests(unittest.TestCase):
+    def test_missing_key_is_distinguished_from_missing_binary(self):
+        with patch.dict(os.environ,{'ONEDRIVE_TOKEN_KEY':''}),patch.object(drive,'binary_path',return_value='/private/rclone'):
+            status=drive.readiness()
+        self.assertFalse(status['ready']);self.assertEqual([i['code'] for i in status['issues']],['token_key_missing'])
+
+    def test_invalid_key_is_reported_without_echoing_its_value(self):
+        with patch.dict(os.environ,{'ONEDRIVE_TOKEN_KEY':'malformed-private-value'}),patch.object(drive,'binary_path',return_value='/private/rclone'):
+            status=drive.readiness()
+        self.assertEqual(status['issues'][0]['code'],'token_key_invalid')
+        self.assertNotIn('malformed-private-value',json.dumps(status))
+
+    def test_missing_binary_is_reported_without_exposing_internal_paths(self):
+        with patch.dict(os.environ,{'ONEDRIVE_TOKEN_KEY':Fernet.generate_key().decode()}),patch.object(drive,'binary_path',side_effect=drive.OneDriveError('/private/internal/path')):
+            status=drive.readiness()
+        self.assertFalse(status['ready']);self.assertEqual(status['issues'][0]['code'],'rclone_unavailable')
+        self.assertNotIn('/private/internal/path',json.dumps(status))
+
+    def test_all_missing_requirements_are_reported_together(self):
+        with patch.dict(os.environ,{'ONEDRIVE_TOKEN_KEY':''}),patch.object(drive,'binary_path',side_effect=drive.OneDriveError('Unavailable')):
+            status=drive.readiness()
+        self.assertEqual({i['code'] for i in status['issues']},{'token_key_missing','rclone_unavailable'})
+
+    def test_ready_requires_a_valid_key_and_available_binary(self):
+        with patch.dict(os.environ,{'ONEDRIVE_TOKEN_KEY':Fernet.generate_key().decode()}),patch.object(drive,'binary_path',return_value='/private/rclone'):
+            self.assertEqual(drive.readiness(),{'ready':True,'issues':[]});self.assertTrue(drive.configured())
+
+    def test_incomplete_setup_cannot_start_credential_refresh(self):
+        status={'ready':False,'issues':[{'code':'token_key_missing','message':'Set ONEDRIVE_TOKEN_KEY in Vercel, then redeploy.'}]}
+        with patch.object(drive,'readiness',return_value=status),patch.object(drive,'Remote') as remote:
+            with self.assertRaisesRegex(drive.OneDriveError,'ONEDRIVE_TOKEN_KEY'):
+                drive.connect_import(MagicMock(),CONFIG)
+            remote.assert_not_called()
+
+
 class RcloneSecurityTests(unittest.TestCase):
     def test_rejects_remote_code_execution_hooks_and_alternate_providers(self):
         for option,value in [('type','local'),('token_url','https://evil.example/token'),('auth_url','https://evil.example'),
@@ -249,6 +284,43 @@ class RcloneDatabaseTests(unittest.TestCase):
             second=pool.submit(drive.sync,self.store,self.file)
             self.assertFalse(second.result(1));proceed.set();self.assertTrue(first.result(3))
         self.remote.upload.assert_called_once()
+
+
+class DriveReadinessApiTests(unittest.TestCase):
+    def setUp(self):
+        import test_web
+        test_web.AuthAndApiTests.setUp(self)
+        env=patch.dict(os.environ,{'SUPERADMIN_PASSWORD':'synthetic-super'})
+        env.start();self.addCleanup(env.stop)
+        self.store.session_active.return_value=True
+        self.store.dashboard.return_value={'sessions':[],'connections':[],'counts':{}}
+
+    def signin(self,password):
+        self.assertEqual(self.client.post('/api/session',json={'password':password}).status_code,200)
+
+    def test_setup_diagnostics_are_visible_only_to_superadmin(self):
+        for password in ['test-user-password','test-admin-password']:
+            self.signin(password)
+            self.assertEqual(self.client.get('/api/superadmin/overview').status_code,403)
+        self.store.dashboard.assert_not_called()
+
+    def test_overview_reports_safe_setup_issues_without_returning_key_values(self):
+        self.signin('synthetic-super')
+        with patch.dict(os.environ,{'ONEDRIVE_TOKEN_KEY':'private-malformed-value'}),patch.object(drive,'binary_path',return_value='/private/internal/rclone'):
+            response=self.client.get('/api/superadmin/overview')
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertFalse(response.json()['onedrive_configured'])
+        self.assertEqual(response.json()['onedrive_setup']['issues'][0]['code'],'token_key_invalid')
+        self.assertNotIn('private-malformed-value',response.text);self.assertNotIn('/private/internal/rclone',response.text)
+
+    def test_incomplete_setup_rejects_connection_upload_without_contacting_microsoft(self):
+        self.signin('synthetic-super')
+        setup={'ready':False,'issues':[{'code':'token_key_missing','message':'Set ONEDRIVE_TOKEN_KEY in Vercel, then redeploy.'}]}
+        with patch.object(drive,'readiness',return_value=setup),patch.object(drive,'Remote') as remote:
+            response=self.client.post('/api/superadmin/onedrive/connect',files={'file':('connection.json',json.dumps({'remote':CONFIG}).encode(),'application/json')})
+        self.assertEqual(response.status_code,400);remote.assert_not_called()
+        self.assertIn('ONEDRIVE_TOKEN_KEY',response.json()['detail'])
+        self.assertNotIn('synthetic-refresh',response.text)
 
 
 if __name__=='__main__':unittest.main()

@@ -40,9 +40,29 @@ def binary_path():
     raise OneDriveError('OneDrive transfer executable is unavailable. Redeploy with the build step.')
 
 
+def readiness():
+    """Safe diagnostics for superadmin; never return credential values or paths."""
+    issues=[]
+    if not os.environ.get('ONEDRIVE_TOKEN_KEY','').strip():
+        issues.append({'code':'token_key_missing','message':'Set ONEDRIVE_TOKEN_KEY in Vercel, then redeploy.'})
+    else:
+        try:cipher()
+        except OneDriveError:
+            issues.append({'code':'token_key_invalid','message':'ONEDRIVE_TOKEN_KEY is invalid. Generate a new Fernet key, update it in Vercel, then redeploy.'})
+    try:binary_path()
+    except OneDriveError:
+        issues.append({'code':'rclone_unavailable','message':'rclone is missing from this deployment. Use the build command python tools/install_rclone.py, then redeploy.'})
+    return {'ready':not issues,'issues':issues}
+
+
 def configured():
-    try:binary_path();cipher();return True
-    except OneDriveError:return False
+    return readiness()['ready']
+
+
+def require_configured():
+    setup=readiness()
+    if not setup['ready']:
+        raise OneDriveError(' '.join(issue['message'] for issue in setup['issues']))
 
 
 def normalize_config(value):
@@ -198,6 +218,7 @@ def connection(store,connection_id):
 
 
 def connect_import(store,config,label=''):
+    require_configured()
     config=normalize_config(config)
     with Remote(config) as remote:
         remote.refresh()

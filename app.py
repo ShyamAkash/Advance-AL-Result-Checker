@@ -526,7 +526,9 @@ def presence(body: Presence, request: Request, session=Depends(authenticated),st
 
 @app.get('/api/superadmin/overview')
 def overview(session=Depends(superadmin_session),store=Depends(get_store)):
-    return {**store.dashboard(),'onedrive_configured':onedrive.configured(),'onedrive_provider':'rclone'}
+    setup=onedrive.readiness()
+    return {**store.dashboard(),'onedrive_configured':setup['ready'],
+            'onedrive_setup':setup,'onedrive_provider':'rclone'}
 
 
 @app.post('/api/superadmin/onedrive/connect')
