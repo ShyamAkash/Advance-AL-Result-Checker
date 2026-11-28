@@ -99,6 +99,13 @@ def normalize_config(value):
     return result
 
 
+def workbook_name(item):
+    name=str(item.get('name',''))
+    if not name or '/' in name or '\\' in name or any(ord(c)<32 for c in name) or not name.lower().endswith(('.xlsx','.xlsm')):
+        raise OneDriveError('Select an Excel workbook.')
+    return name
+
+
 class Remote:
     def __init__(self,config):
         self.config=normalize_config(config);self.deadline=time.monotonic()+DEADLINE_SECONDS
@@ -146,6 +153,8 @@ class Remote:
                 raise OneDriveError('Workbook changed during sync. Retry sync.')
             if b'401' in error or b'invalid_grant' in error:
                 raise OneDriveError('OneDrive authorization expired. Reconnect the account.')
+            if args[0]=='about':
+                raise OneDriveError('OneDrive could not verify the connected drive. Check the connection and retry.')
             if b'403' in error:
                 raise OneDriveError('OneDrive denied access to this workbook.')
             raise OneDriveError('OneDrive transfer failed. Check access and retry sync.')
@@ -161,10 +170,8 @@ class Remote:
         return Graph(json.loads(self.config['token'])['access_token'],timeout=min(10,remaining))
 
     def scope(self,item):
-        name=str(item.get('name',''))
+        name=workbook_name(item)
         parent=item.get('parentReference') or {}
-        if not name or '/' in name or '\\' in name or any(ord(c)<32 for c in name) or not name.lower().endswith(('.xlsx','.xlsm')):
-            raise OneDriveError('Select an Excel workbook.')
         if not parent.get('id') or not parent.get('driveId'):
             raise OneDriveError('Workbook folder information is unavailable.')
         for key in ('id','driveId'):
@@ -174,13 +181,15 @@ class Remote:
         return 'cloud:'+name
 
     def download(self,item):
+        workbook_name(item)
         if int(item.get('size',MAX_UPLOAD_BYTES+1))>MAX_UPLOAD_BYTES:
             raise OneDriveError('Workbook exceeds 3 MB.')
-        destination=self.folder/'input.xlsx'
-        self.run('copyto',self.scope(item),destination,'--max-size',str(MAX_UPLOAD_BYTES),'--no-traverse')
-        if not destination.is_file() or destination.stat().st_size>MAX_UPLOAD_BYTES:
-            raise OneDriveError('Workbook download unavailable or too large.')
-        return destination.read_bytes()
+        drive_id=(item.get('parentReference') or {}).get('driveId')
+        if not drive_id or not item.get('id'):
+            raise OneDriveError('OneDrive did not return the workbook ID.')
+        # Graph already found the workbook. Download the same item by ID so
+        # adding a link does not depend on a second folder and filename lookup.
+        return self.graph.download(item_path(drive_id,item['id']),deadline=self.deadline)
 
     def upload(self,item,content):
         etag=item.get('eTag')

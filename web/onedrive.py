@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import time
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
@@ -189,7 +190,7 @@ class Graph:
         except (httpx.HTTPError,ValueError):
             raise OneDriveError('Microsoft workbook service unavailable. Retry sync.') from None
 
-    def download(self,path):
+    def download(self,path,*,deadline=None):
         result=self.request('GET',path+'/content')
         if not isinstance(result,httpx.Response) or not result.is_redirect:
             raise OneDriveError('Microsoft workbook download unavailable.')
@@ -198,20 +199,29 @@ class Graph:
         # Do not forward bearer tokens to preauthenticated download URLs.
         try:
             for _ in range(4):
+                timeout=self.timeout
+                if deadline is not None:
+                    timeout=min(timeout,deadline-time.monotonic())
+                if timeout<=0:
+                    raise OneDriveError('OneDrive workbook download timed out. Retry.')
                 parts=urlsplit(url);host=(parts.hostname or '').lower()
                 if parts.scheme!='https' or parts.username or parts.password or parts.port not in (None,443) or not any(host==d or host.endswith('.'+d) for d in ('sharepoint.com','1drv.com','live.com','onedrive.com')):
                     raise OneDriveError('Microsoft returned an unsupported download host.')
-                with httpx.stream('GET',url,timeout=15,follow_redirects=False) as response:
+                with httpx.stream('GET',url,timeout=timeout,follow_redirects=False) as response:
                     if response.is_redirect:
                         url=response.headers.get('location','');continue
                     if response.status_code!=200:
                         raise OneDriveError('Microsoft workbook download unavailable.')
                     data=bytearray()
                     for block in response.iter_bytes():
+                        if deadline is not None and time.monotonic()>=deadline:
+                            raise OneDriveError('OneDrive workbook download timed out. Retry.')
                         data.extend(block)
                         if len(data)>MAX_UPLOAD_BYTES:
                             raise OneDriveError('Workbook exceeds 3 MB.')
                     return bytes(data)
+        except httpx.TimeoutException:
+            raise OneDriveError('OneDrive workbook download timed out. Retry.') from None
         except httpx.HTTPError:
             raise OneDriveError('Microsoft workbook download unavailable.') from None
         raise OneDriveError('Microsoft workbook download unavailable.')

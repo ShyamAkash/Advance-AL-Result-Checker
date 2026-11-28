@@ -2,6 +2,7 @@
 No live Microsoft account or CAPTCHA service is used.
 """
 import io
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -301,6 +302,50 @@ class RcloneDatabaseTests(unittest.TestCase):
                 self.assertEqual(response.status_code,200,response.text)
                 result=response.json();self.assertEqual((result['complete'],result['partial'],result['remaining']),(1,1,1))
         finally:server.app.dependency_overrides.clear()
+
+    def test_adding_sharing_link_downloads_the_resolved_workbook_by_id(self):
+        import app as server
+        from fastapi.testclient import TestClient
+
+        link = 'https://1drv.ms/x/example-workbook'
+        download_url = 'https://example.files.1drv.com/download'
+        item = {**ITEM, 'id': 'linked-item'}
+        content = workbook([['NIC'], [self.nic]])
+        env = {'APP_PASSWORD': 'synthetic-user', 'ADMIN_PASSWORD': 'synthetic-admin',
+               'SUPERADMIN_PASSWORD': 'synthetic-super', 'VERCEL': ''}
+        blobs = MagicMock()
+        blobs.put.return_value = {'url': 'blob', 'pathname': 'imported'}
+        server.app.dependency_overrides[server.get_store] = lambda: self.store
+        server.app.dependency_overrides[server.get_blobs] = lambda: blobs
+        self.addCleanup(server.app.dependency_overrides.clear)
+
+        with patch.dict(os.environ, env), patch.object(drive.Remote, 'run') as rclone, \
+             patch.object(server, 'try_snapshot', return_value=True), \
+             patch.object(httpx, 'request', side_effect=[
+                 httpx.Response(200, json=item),
+                 httpx.Response(302, headers={'Location': download_url}),
+                 httpx.Response(200, json={'eTag': item['eTag']}),
+             ]) as graph, \
+             patch.object(httpx, 'stream', return_value=nullcontext(httpx.Response(200, content=content))) as stream, \
+             TestClient(server.app) as client:
+            self.assertEqual(client.post('/api/session', json={'password': 'synthetic-super'}).status_code, 200)
+            response = client.post('/api/superadmin/onedrive/files', json={
+                'connection_id': str(self.connection), 'url': link, 'year': '2025',
+            })
+
+        self.assertEqual(response.status_code, 200, response.text)
+        rclone.assert_called_once_with('about', 'cloud:', '--json')
+        _, share_url = graph.call_args_list[0].args
+        self.assertTrue(share_url.endswith(drive.share_path(link)))
+        self.assertTrue(graph.call_args_list[1].args[1].endswith('/drives/drive-id/items/linked-item/content'))
+        self.assertTrue(graph.call_args_list[2].args[1].endswith('/drives/drive-id/items/linked-item?$select=eTag'))
+        self.assertEqual(stream.call_args.args, ('GET', download_url))
+        self.assertNotIn('headers', stream.call_args.kwargs)
+        self.assertEqual(blobs.put.call_args.args[1], content)
+        with self.store.transaction() as conn:
+            saved = conn.execute('SELECT connection_id FROM result_onedrive_files WHERE item_id=%s',
+                                 ('linked-item',)).fetchone()
+        self.assertEqual(saved['connection_id'], self.connection)
 
     def test_transfer_preserves_formatting_and_leaves_newer_database_revision_pending(self):
         def edit_during_transfer(*args):
