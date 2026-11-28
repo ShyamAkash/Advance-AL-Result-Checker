@@ -10,8 +10,9 @@ import hashlib
 import io
 import json
 import os
+import re
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -23,6 +24,10 @@ from web.store import MissingFile
 
 GRAPH='https://graph.microsoft.com/v1.0'
 SCOPES=['Files.ReadWrite','User.Read']
+DOWNLOAD_DOMAINS = (
+    'sharepoint.com', 'sharepointonline.com', '1drv.com', '1drv.ms',
+    'live.com', 'livefilestore.com', 'onedrive.com', 'svc.ms',
+)
 
 
 class OneDriveError(Exception):
@@ -191,25 +196,33 @@ class Graph:
             raise OneDriveError('Microsoft workbook service unavailable. Retry sync.') from None
 
     def download(self,path,*,deadline=None):
-        result=self.request('GET',path+'/content')
-        if not isinstance(result,httpx.Response) or not result.is_redirect:
+        url=GRAPH+path+'/content'
+        response=self.request('GET',path+'/content')
+        if not isinstance(response,httpx.Response) or not response.is_redirect:
             raise OneDriveError('Microsoft workbook download unavailable.')
-        url=result.headers.get('location','')
         # The download location is issued by Graph, never supplied by a browser.
         # Do not forward bearer tokens to preauthenticated download URLs.
         try:
             for _ in range(4):
+                location=response.headers.get('location')
+                if not location:
+                    raise OneDriveError('Microsoft returned a download redirect without a location.')
+                url=urljoin(url,location)
                 timeout=self.timeout
                 if deadline is not None:
                     timeout=min(timeout,deadline-time.monotonic())
                 if timeout<=0:
                     raise OneDriveError('OneDrive workbook download timed out. Retry.')
                 parts=urlsplit(url);host=(parts.hostname or '').lower()
-                if parts.scheme!='https' or parts.username or parts.password or parts.port not in (None,443) or not any(host==d or host.endswith('.'+d) for d in ('sharepoint.com','1drv.com','live.com','onedrive.com')):
-                    raise OneDriveError('Microsoft returned an unsupported download host.')
+                allowed_host=host=='graph.microsoft.com' or any(
+                    host==domain or host.endswith('.'+domain) for domain in DOWNLOAD_DOMAINS
+                )
+                if parts.scheme!='https' or parts.username is not None or parts.password is not None or parts.port not in (None,443) or not allowed_host:
+                    safe_host=f' ({host})' if re.fullmatch(r'[a-z0-9.-]{1,253}',host) else ''
+                    raise OneDriveError(f'Microsoft returned an unsupported download host{safe_host}.')
                 with httpx.stream('GET',url,timeout=timeout,follow_redirects=False) as response:
                     if response.is_redirect:
-                        url=response.headers.get('location','');continue
+                        continue
                     if response.status_code!=200:
                         raise OneDriveError('Microsoft workbook download unavailable.')
                     data=bytearray()
@@ -222,7 +235,7 @@ class Graph:
                     return bytes(data)
         except httpx.TimeoutException:
             raise OneDriveError('OneDrive workbook download timed out. Retry.') from None
-        except httpx.HTTPError:
+        except (httpx.HTTPError,ValueError):
             raise OneDriveError('Microsoft workbook download unavailable.') from None
         raise OneDriveError('Microsoft workbook download unavailable.')
 

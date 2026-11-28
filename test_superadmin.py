@@ -125,6 +125,17 @@ class MicrosoftValidationTests(unittest.TestCase):
         self.assertNotIn('upstream-token',str(error.exception))
         with self.assertRaises(onedrive.OneDriveError):onedrive.Graph('token').request('GET','https://evil.example')
 
+    def test_download_redirect_rejects_untrusted_hosts_without_revealing_signed_paths(self):
+        import httpx
+        target = 'https://files.1drv.com.untrusted.example/workbook?signature=test-secret'
+        with patch.object(httpx, 'request', return_value=httpx.Response(302, headers={'Location': target})), \
+             patch.object(httpx, 'stream') as stream:
+            with self.assertRaises(onedrive.OneDriveError) as error:
+                onedrive.Graph('token').download('/drives/drive-id/items/item-id')
+        self.assertIn('files.1drv.com.untrusted.example', str(error.exception))
+        self.assertNotIn('test-secret', str(error.exception))
+        stream.assert_not_called()
+
 
 @unittest.skipUnless(os.environ.get('TEST_DATABASE_URL'),'Set TEST_DATABASE_URL for isolated SQL tests.')
 class SuperadminDatabaseTests(unittest.TestCase):

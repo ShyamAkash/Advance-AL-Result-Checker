@@ -309,6 +309,7 @@ class RcloneDatabaseTests(unittest.TestCase):
 
         link = 'https://1drv.ms/x/example-workbook'
         download_url = 'https://example.files.1drv.com/download'
+        delivery_url = 'https://example.svc.ms/workbook'
         item = {**ITEM, 'id': 'linked-item'}
         content = workbook([['NIC'], [self.nic]])
         env = {'APP_PASSWORD': 'synthetic-user', 'ADMIN_PASSWORD': 'synthetic-admin',
@@ -326,7 +327,11 @@ class RcloneDatabaseTests(unittest.TestCase):
                  httpx.Response(302, headers={'Location': download_url}),
                  httpx.Response(200, json={'eTag': item['eTag']}),
              ]) as graph, \
-             patch.object(httpx, 'stream', return_value=nullcontext(httpx.Response(200, content=content))) as stream, \
+             patch.object(httpx, 'stream', side_effect=[
+                 nullcontext(httpx.Response(302, headers={'Location': delivery_url})),
+                 nullcontext(httpx.Response(302, headers={'Location': '/content'})),
+                 nullcontext(httpx.Response(200, content=content)),
+             ]) as stream, \
              TestClient(server.app) as client:
             self.assertEqual(client.post('/api/session', json={'password': 'synthetic-super'}).status_code, 200)
             response = client.post('/api/superadmin/onedrive/files', json={
@@ -339,8 +344,10 @@ class RcloneDatabaseTests(unittest.TestCase):
         self.assertTrue(share_url.endswith(drive.share_path(link)))
         self.assertTrue(graph.call_args_list[1].args[1].endswith('/drives/drive-id/items/linked-item/content'))
         self.assertTrue(graph.call_args_list[2].args[1].endswith('/drives/drive-id/items/linked-item?$select=eTag'))
-        self.assertEqual(stream.call_args.args, ('GET', download_url))
-        self.assertNotIn('headers', stream.call_args.kwargs)
+        self.assertEqual([request.args for request in stream.call_args_list], [
+            ('GET', download_url), ('GET', delivery_url), ('GET', 'https://example.svc.ms/content'),
+        ])
+        self.assertTrue(all('headers' not in request.kwargs for request in stream.call_args_list))
         self.assertEqual(blobs.put.call_args.args[1], content)
         with self.store.transaction() as conn:
             saved = conn.execute('SELECT connection_id FROM result_onedrive_files WHERE item_id=%s',
