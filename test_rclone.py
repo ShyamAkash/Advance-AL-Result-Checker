@@ -237,7 +237,7 @@ class RcloneDatabaseTests(unittest.TestCase):
             ]
             self.assertEqual(drive.connect_import(self.store, refreshed),
                              {'id': str(self.connection), 'name': 'Personal OneDrive'})
-            self.assertTrue(graph.call_args.args[1].endswith('/me/drive?$select=owner'))
+            self.assertTrue(graph.call_args.args[1].endswith('/me/drive?$select=id,owner'))
             graph.side_effect = None
             graph.reset_mock()
             graph.return_value = httpx.Response(401)
@@ -251,6 +251,32 @@ class RcloneDatabaseTests(unittest.TestCase):
                                  (self.connection,)).fetchone()
         self.assertEqual(link['connection_id'], self.connection)
         self.assertEqual(json.loads(drive.unseal(saved['encrypted_cache'])['token'])['access_token'], 'new-access')
+
+    def test_personal_onedrive_can_connect_when_graph_omits_the_owner_id(self):
+        drive_metadata = {'id': CONFIG['drive_id'], 'driveType': 'personal'}
+        profile = {'displayName': 'Personal OneDrive'}
+
+        def request(method, url, **kwargs):
+            if '/drives/' in url:
+                return httpx.Response(200, json=drive_metadata)
+            if '/me/drive?' in url:
+                return httpx.Response(200, json={**drive_metadata, 'owner': {'user': profile}})
+            return httpx.Response(403)
+
+        with patch.object(drive.Remote, 'refresh'), patch.object(httpx, 'request', side_effect=request):
+            connected = drive.connect_import(self.store, CONFIG)
+            self.assertEqual(connected['name'], 'Personal OneDrive')
+            self.assertEqual(drive.connect_import(self.store, CONFIG), connected)
+            profile['id'] = 'microsoft-account'
+            self.assertEqual(drive.connect_import(self.store, CONFIG), connected)
+
+        with patch.object(drive.Remote, 'refresh'), patch.object(httpx, 'request', side_effect=[
+            httpx.Response(200, json=drive_metadata),
+            httpx.Response(403),
+            httpx.Response(200, json={'owner': {'user': {'displayName': 'Missing ID'}}}),
+        ]):
+            with self.assertRaisesRegex(drive.OneDriveError, 'signed-in OneDrive account identity'):
+                drive.connect_import(self.store, CONFIG)
 
     def test_completed_and_partial_uploads_are_classified_and_only_remaining_nic_is_claimed(self):
         self.store.delete_file(self.file,lambda *args:None)

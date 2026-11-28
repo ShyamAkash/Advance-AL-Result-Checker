@@ -230,19 +230,34 @@ def connect_import(store,config,label=''):
         except GraphError as exc:
             if exc.status_code not in (401,403):
                 raise
-            # The default rclone grant can read drives but lacks User.Read for /me.
-            # Use the signed-in user's own drive to identify the account, even
-            # when the selected drive belongs to another user or a library.
-            own_drive=remote.graph.request('GET','/me/drive?$select=owner')
-            profile=(own_drive.get('owner') or {}).get('user') or {}
+            profile={}
         account_id=profile.get('id')
+        personal_key=None
         if not isinstance(account_id,str) or not account_id:
+            # The default rclone grant can read drives but lacks User.Read for /me.
+            own_drive=remote.graph.request('GET','/me/drive?$select=id,owner')
+            profile=(own_drive.get('owner') or {}).get('user') or {}
+            account_id=profile.get('id')
+            # Microsoft can omit the owner ID on personal drives. The /me route
+            # identifies the sign-in independently of the selected drive.
+            own_drive_id=own_drive.get('id')
+            if config['drive_type']=='personal' and isinstance(own_drive_id,str) and own_drive_id:
+                personal_key=f"rclone-personal:{own_drive_id}:{config['drive_id']}"
+        account_key='rclone:'+account_id+':'+config['drive_id'] if isinstance(account_id,str) and account_id else None
+        if not account_key and not personal_key:
             raise OneDriveError('Microsoft did not return the signed-in OneDrive account identity.')
-        key='rclone:'+account_id+':'+config['drive_id']
         encrypted=seal(remote.config)
         name=(label or str(profile.get('displayName') or 'OneDrive'))[:200]
         email=str(profile.get('mail') or profile.get('userPrincipalName') or profile.get('email') or '')[:300]
     with store.transaction() as conn:
+        key=account_key or personal_key
+        if personal_key:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",(personal_key,))
+        if account_key and personal_key:
+            existing=conn.execute('SELECT 1 FROM result_onedrive_connections WHERE account_key=%s',
+                                  (personal_key,)).fetchone()
+            if existing:
+                key=personal_key
         saved=conn.execute('''INSERT INTO result_onedrive_connections(id,account_key,display_name,email,encrypted_cache,provider)
             VALUES (%s,%s,%s,%s,%s,'rclone') ON CONFLICT(account_key) DO UPDATE SET
             display_name=excluded.display_name,email=excluded.email,encrypted_cache=excluded.encrypted_cache,
