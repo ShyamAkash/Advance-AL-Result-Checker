@@ -103,7 +103,13 @@ async function loadFiles(){
  $('files-body').replaceChildren(...files.map(file=>{
   const row=document.createElement('tr'),name=cell(file.name);name.title=file.name;row.append(name,cell(file.done+' / '+file.total));
   const status=cell(''),label=document.createElement('span');label.className='status '+file.status;label.textContent=statusLabel(file.status);status.append(label);
-  if(manager()&&(!file.excel_synced||file.onedrive_synced===false)){const pending=document.createElement('span');pending.className='sync-pending';pending.textContent=file.onedrive_synced===false?'OneDrive pending':'Excel pending';status.append(pending);}row.append(status);
+  if(manager()&&(!file.excel_synced||file.onedrive_synced===false)){
+   const pending=document.createElement('span');pending.className='sync-pending';
+   if(file.onedrive_retry_at)pending.textContent='OneDrive locked · Close workbook in Excel';
+   else pending.textContent=file.onedrive_synced===false?'OneDrive pending':'Excel pending';
+   status.append(pending);
+  }
+  row.append(status);
   const actions=cell('');actions.className='file-actions';
   if(file.remaining)actions.append(action('Continue',()=>openFile(file.id),true));
   actions.append(action('Data',()=>openFile(file.id,true)),action('Download Excel ↓',()=>download('/api/files/'+file.id+'/excel',file.name)));
@@ -323,7 +329,9 @@ window.addEventListener('pagehide',()=>{if(role)navigator.sendBeacon('/api/prese
 document.addEventListener('visibilitychange',()=>{sendPresence(true);if(!document.hidden){refresh();renew();}});
 async function queueDriveSync(files){
  if(!role||driveSyncing)return;
- const file=(files||[]).find(f=>f.onedrive_connected&&f.onedrive_synced===false&&(driveRetryAt.get(f.id)||0)<=Date.now());
+ const now=Date.now();
+ const file=(files||[]).find(f=>f.onedrive_connected&&f.onedrive_synced===false&&
+  (driveRetryAt.get(f.id)||0)<=now&&(!f.onedrive_retry_at||Date.parse(f.onedrive_retry_at)<=now));
  if(!file)return;driveSyncing=true;driveRetryAt.set(file.id,Date.now()+30000);
  try{const data=await(await api('/api/files/'+file.id+'/onedrive/sync',post({}))).json();if(data.synced)driveRetryAt.set(file.id,Date.now()+5000);}
  catch{}finally{driveSyncing=false;}

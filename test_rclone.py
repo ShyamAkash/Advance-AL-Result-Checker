@@ -127,6 +127,13 @@ class RcloneSecurityTests(unittest.TestCase):
             request.assert_called_once()
 
             request.reset_mock()
+            request.return_value = httpx.Response(423, headers={'Retry-After': '45'})
+            with self.assertRaisesRegex(drive.GraphError, 'workbook locked') as locked:
+                remote.upload(item, b'workbook')
+            self.assertEqual(locked.exception.retry_after, '45')
+            request.assert_called_once()
+
+            request.reset_mock()
             with self.assertRaises(drive.OneDriveError):
                 remote.upload({**item, 'eTag': None}, b'workbook')
             request.assert_not_called()
@@ -392,6 +399,39 @@ class RcloneDatabaseTests(unittest.TestCase):
         self.remote.upload.side_effect=drive.OneDriveError('Workbook changed during sync. Retry sync.')
         with patch.object(drive,'Remote',return_value=self.remote):self.assertFalse(drive.sync(self.store,self.file))
         self.assertEqual(self.remote.upload.call_count,1);self.assertFalse(self.store.get_file(self.file)['onedrive_synced'])
+
+    def test_locked_workbook_retries_after_deadline_with_latest_saved_result(self):
+        self.remote.upload.side_effect = [
+            drive.GraphError(423, drive.WORKBOOK_LOCKED_MESSAGE, retry_after='45'), None,
+        ]
+        with patch.object(drive, 'Remote', return_value=self.remote):
+            self.assertFalse(drive.sync(self.store, self.file))
+            self.assertFalse(drive.sync(self.store, self.file))
+            self.remote.upload.assert_called_once()
+            self.assertIsNotNone(self.store.get_file(self.file)['onedrive_retry_at'])
+            item = self.store.claim(self.file, 'worker')
+            self.store.finish(self.file, item['id'], 'worker', item['lease_token'], {'ICT Grade': 'A'})
+            with self.store.transaction() as conn:
+                state = conn.execute("""SELECT sync_error,sync_retry_at>clock_timestamp()+interval '30 seconds' AS waiting
+                    FROM result_onedrive_files WHERE file_id=%s""", (self.file,)).fetchone()
+                self.assertEqual(state['sync_error'], drive.WORKBOOK_LOCKED_MESSAGE)
+                self.assertTrue(state['waiting'])
+                conn.execute("""UPDATE result_onedrive_files SET sync_retry_at=clock_timestamp()-interval '1 second'
+                    WHERE file_id=%s""", (self.file,))
+            self.assertTrue(drive.sync(self.store, self.file))
+        status = self.store.get_file(self.file)
+        self.assertTrue(status['onedrive_synced'])
+        self.assertIsNone(status['onedrive_retry_at'])
+        self.assertEqual(self.remote.upload.call_count, 2)
+        content = self.remote.upload.call_args.args[1]
+        self.assertEqual(import_workbook(content).records[0]['ICT Grade'], 'A')
+
+    def test_sync_skips_upload_when_onedrive_has_the_saved_values(self):
+        self.remote.download.return_value = workbook([['Title'], [self.nic, 'Student']])
+        with patch.object(drive, 'Remote', return_value=self.remote):
+            self.assertTrue(drive.sync(self.store, self.file))
+        self.remote.upload.assert_not_called()
+        self.assertTrue(self.store.get_file(self.file)['onedrive_synced'])
 
     def test_disconnect_retains_file_and_original_workbook(self):
         with patch.object(drive,'Remote') as remote:

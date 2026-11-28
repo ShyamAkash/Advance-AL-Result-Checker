@@ -6,6 +6,7 @@ The linked workbook NIC layout is fixed at import; structural edits stop publish
 from __future__ import annotations
 
 import base64
+from email.utils import parsedate_to_datetime
 import hashlib
 import io
 import json
@@ -28,6 +29,7 @@ DOWNLOAD_DOMAINS = (
     'sharepoint.com', 'sharepointonline.com', '1drv.com', '1drv.ms',
     'live.com', 'livefilestore.com', 'onedrive.com', 'svc.ms',
 )
+WORKBOOK_LOCKED_MESSAGE = 'OneDrive has the workbook locked. Close it in Excel or Excel for web. Sync will retry.'
 
 
 class OneDriveError(Exception):
@@ -35,9 +37,21 @@ class OneDriveError(Exception):
 
 
 class GraphError(OneDriveError):
-    def __init__(self, status_code, message):
+    def __init__(self, status_code, message, retry_after=None):
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after = retry_after
+
+
+def locked_retry_delay(value):
+    if not value:
+        return 15
+    if re.fullmatch(r'[0-9]{1,9}', value):
+        return max(1, int(value))
+    try:
+        return max(1, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 15
 
 
 def cipher():
@@ -184,9 +198,10 @@ class Graph:
                 messages={401:'Microsoft authorization expired. Reconnect the account.',
                           403:'Microsoft denied access to this workbook.',404:'OneDrive workbook not found.',
                           409:'Workbook is busy. Retry sync.',412:'Workbook changed. Retry sync.',
-                          423:'Workbook is locked. Retry sync.',429:'Microsoft is busy. Retry sync later.'}
+                          423:WORKBOOK_LOCKED_MESSAGE,429:'Microsoft is busy. Retry sync later.'}
                 raise GraphError(response.status_code,
-                                 messages.get(response.status_code,'Microsoft workbook service unavailable. Retry sync.'))
+                                 messages.get(response.status_code,'Microsoft workbook service unavailable. Retry sync.'),
+                                 retry_after=response.headers.get('retry-after'))
             if response.status_code==204:
                 return {}
             if response.is_redirect:

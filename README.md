@@ -161,6 +161,8 @@ Each transfer downloads the latest workbook, checks the stored NIC sequence and 
 
 The app sends one Microsoft Graph content update by workbook ID with the downloaded eTag in `If-Match`. Conflicts leave the file pending. If another result commits during a transfer, the app records the revision it sent and keeps the newer revision pending. Cloud I/O does not hold the file's result-save row lock. Per-connection locks protect token refresh and rotation. Temporary rclone configs use mode 0600 and are removed after use.
 
+If OneDrive locks a workbook, close it in Excel or Excel for web. Saved results stay queued, and the app retries at or after Microsoft's retry interval while a signed-in tab is open.
+
 Existing Entra-linked accounts display **Reconnect required**. Import a new connection for the same verified drive to restore its existing file links and keep all saved results. Disconnect asks for confirmation, removes credentials, and preserves saved results/downloads. Deleting a linked file removes the app's database/Blob copy and does not delete the original OneDrive workbook.
 
 ### Verification limits

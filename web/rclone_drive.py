@@ -19,7 +19,10 @@ from uuid import uuid4
 
 import psycopg
 from web.core import COLUMNS, MAX_UPLOAD_BYTES, import_workbook, update_workbook
-from web.onedrive import Graph, GraphError, OneDriveError, seal, unseal, cipher, item_path, share_path, microsoft_url
+from web.onedrive import (
+    Graph, GraphError, OneDriveError, WORKBOOK_LOCKED_MESSAGE, locked_retry_delay,
+    seal, unseal, cipher, item_path, share_path, microsoft_url,
+)
 from web.store import MissingFile
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -259,7 +262,8 @@ def connect_import(store,config,label=''):
             provider='rclone',refreshed_at=now() RETURNING id''',
             (uuid4(),key,name,email,encrypted)).fetchone()
         # Existing Graph links for this verified drive retain all database results.
-        conn.execute('''UPDATE result_onedrive_files l SET connection_id=%s,account_key=%s,sync_error='Reconnected. Retry sync.'
+        conn.execute('''UPDATE result_onedrive_files l
+            SET connection_id=%s,account_key=%s,sync_error='Reconnected. Retry sync.',sync_retry_at=NULL
             WHERE l.drive_id=%s AND (l.connection_id IS NULL OR EXISTS(
               SELECT 1 FROM result_onedrive_connections c WHERE c.id=l.connection_id AND c.provider<>'rclone'))''',
             (saved['id'],key,config['drive_id']))
@@ -302,7 +306,8 @@ def disconnect(store,connection_id):
     with store.transaction() as conn:
         if not conn.execute('DELETE FROM result_onedrive_connections WHERE id=%s RETURNING id',(connection_id,)).fetchone():
             raise OneDriveError('OneDrive account already disconnected.')
-        conn.execute("UPDATE result_onedrive_files SET sync_error='OneDrive account disconnected.' WHERE connection_id IS NULL")
+        conn.execute("""UPDATE result_onedrive_files SET sync_error='OneDrive account disconnected.',sync_retry_at=NULL
+            WHERE connection_id IS NULL""")
 
 
 def sync(store,file_id):
@@ -311,30 +316,39 @@ def sync(store,file_id):
         with store.transaction() as conn:
             if not conn.execute('SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) AS ok',('drive-file:'+str(file_id),)).fetchone()['ok']:
                 return False
-            file,records=store.snapshot(file_id)
-            linked=conn.execute('SELECT * FROM result_onedrive_files WHERE file_id=%s',(file_id,)).fetchone()
+            linked=conn.execute('''SELECT *,sync_retry_at>clock_timestamp() AS retry_wait
+                FROM result_onedrive_files WHERE file_id=%s''',(file_id,)).fetchone()
             if not linked:return True
-            if linked['synced_revision']>=file['revision'] and not linked['sync_error']:return True
-            with connection(store,linked['connection_id']) as (remote,account):
-                remote.refresh();path=item_path(linked['drive_id'],linked['item_id'])
-                item=remote.graph.request('GET',path)
-                content=remote.download(item)
-                imported=import_workbook(content)
-                if imported.has_title_row!=file['has_title_row'] or [r['NIC'] for r in imported.records]!=[r['NIC'] for r in records]:
-                    raise OneDriveError('NIC rows changed in OneDrive. Restore the original NIC layout before syncing.')
-                # Preserve manually populated remote cells when the app has no value.
-                merged=[{c:record.get(c) or original.get(c,'') for c in COLUMNS} for record,original in zip(records,imported.records)]
-                updated=update_workbook(content,merged,has_title_row=file['has_title_row'])
-                if updated!=content:
-                    remote.upload(item,updated)
+            if linked['retry_wait']:return False
+            try:
+                file,records=store.snapshot(file_id)
+                if linked['synced_revision']>=file['revision'] and not linked['sync_error']:return True
+                with connection(store,linked['connection_id']) as (remote,account):
+                    remote.refresh();path=item_path(linked['drive_id'],linked['item_id'])
+                    item=remote.graph.request('GET',path)
+                    content=remote.download(item)
+                    imported=import_workbook(content)
+                    if imported.has_title_row!=file['has_title_row'] or [r['NIC'] for r in imported.records]!=[r['NIC'] for r in records]:
+                        raise OneDriveError('NIC rows changed in OneDrive. Restore the original NIC layout before syncing.')
+                    # Preserve manually populated remote cells when the app has no value.
+                    merged=[{c:record.get(c) or original.get(c,'') for c in COLUMNS} for record,original in zip(records,imported.records)]
+                    if merged!=imported.records:
+                        updated=update_workbook(content,merged,has_title_row=file['has_title_row'])
+                        if updated!=content:
+                            remote.upload(item,updated)
+            except (ConnectionBusy,psycopg.errors.LockNotAvailable):return False
+            except MissingFile:return True
+            except Exception as exc:
+                message=str(exc) if isinstance(exc,OneDriveError) else 'OneDrive sync failed. Retry sync.'
+                delay=locked_retry_delay(exc.retry_after) if isinstance(exc,GraphError) and exc.status_code==423 else None
+                conn.execute('''UPDATE result_onedrive_files
+                    SET sync_error=%s,sync_retry_at=clock_timestamp()+(%s * interval '1 second')
+                    WHERE file_id=%s AND connection_id IS NOT DISTINCT FROM %s''',
+                    (message,delay,file_id,linked['connection_id']))
+                return False
             # A result committed during this transfer leaves the file pending.
-            conn.execute('''UPDATE result_onedrive_files SET synced_revision=%s,last_synced_at=now(),sync_error=''
+            conn.execute('''UPDATE result_onedrive_files
+                SET synced_revision=%s,last_synced_at=now(),sync_error='',sync_retry_at=NULL
                 WHERE file_id=%s AND connection_id=%s''',(file['revision'],file_id,linked['connection_id']))
         return True
     except (ConnectionBusy,psycopg.errors.LockNotAvailable):return False
-    except MissingFile:return True
-    except Exception as exc:
-        message=str(exc) if isinstance(exc,OneDriveError) else 'OneDrive sync failed. Retry sync.'
-        with store.transaction() as conn:
-            conn.execute('UPDATE result_onedrive_files SET sync_error=%s WHERE file_id=%s',(message,file_id))
-        return False

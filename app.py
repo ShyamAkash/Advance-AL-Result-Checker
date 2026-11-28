@@ -420,6 +420,9 @@ def sync_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_st
         raise HTTPException(503,'Excel sync pending.')
     synced=onedrive.sync(store,file_id)
     if not synced:
+        file=store.get_file(file_id)
+        if file.get('onedrive_retry_at'):
+            raise HTTPException(423,onedrive.WORKBOOK_LOCKED_MESSAGE)
         raise HTTPException(503,'OneDrive sync pending.')
     return {'ok':True}
 

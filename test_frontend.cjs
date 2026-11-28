@@ -251,6 +251,15 @@ test('unlinked, disconnected and already-synced files do not make cloud requests
  vm.runInContext(extract('async function queueDriveSync(','function presenceBody('),c);
  await c.queueDriveSync([{id:'old',onedrive_connected:false,onedrive_synced:false},{id:'saved',onedrive_connected:true,onedrive_synced:true}]);assert.equal(requests,0);
 });
+test('automatic OneDrive sync waits until the server retry deadline',async()=>{
+ const c=context();c.driveSyncing=false;c.driveRetryAt=new Map();let requests=0;
+ c.api=async()=>{requests++;return {json:async()=>({synced:true})};};
+ vm.runInContext(extract('async function queueDriveSync(','function presenceBody('),c);
+ const file={id:'locked',onedrive_connected:true,onedrive_synced:false,onedrive_retry_at:new Date(Date.now()+45000).toISOString()};
+ await c.queueDriveSync([file]);assert.equal(requests,0);
+ file.onedrive_retry_at=new Date(Date.now()-1000).toISOString();
+ await c.queueDriveSync([file]);assert.equal(requests,1);
+});
 test('fully filled uploads open Completed and show imported counts',async()=>{
  const c=context();let handler,selected,message;c.$('upload-form').addEventListener=(event,fn)=>{handler=fn;};c.$('file').files=[{}];c.$('year').value='2025';c.FormData=class{append(){}};
  c.api=async()=>({json:async()=>({complete:3,partial:0,remaining:0})});c.setListView=async value=>{selected=value;};c.notify=value=>{message=value;};
