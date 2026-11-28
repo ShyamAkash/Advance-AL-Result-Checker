@@ -308,7 +308,7 @@ class RcloneDatabaseTests(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         link = 'https://1drv.ms/x/example-workbook'
-        download_url = 'https://example.files.1drv.com/download'
+        download_url = 'https://my.microsoftpersonalcontent.com/download'
         delivery_url = 'https://example.svc.ms/workbook'
         item = {**ITEM, 'id': 'linked-item'}
         content = workbook([['NIC'], [self.nic]])

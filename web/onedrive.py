@@ -214,7 +214,7 @@ class Graph:
                 if timeout<=0:
                     raise OneDriveError('OneDrive workbook download timed out. Retry.')
                 parts=urlsplit(url);host=(parts.hostname or '').lower()
-                allowed_host=host=='graph.microsoft.com' or any(
+                allowed_host=host in ('graph.microsoft.com','my.microsoftpersonalcontent.com') or any(
                     host==domain or host.endswith('.'+domain) for domain in DOWNLOAD_DOMAINS
                 )
                 if parts.scheme!='https' or parts.username is not None or parts.password is not None or parts.port not in (None,443) or not allowed_host:

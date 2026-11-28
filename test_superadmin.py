@@ -127,12 +127,12 @@ class MicrosoftValidationTests(unittest.TestCase):
 
     def test_download_redirect_rejects_untrusted_hosts_without_revealing_signed_paths(self):
         import httpx
-        target = 'https://files.1drv.com.untrusted.example/workbook?signature=test-secret'
+        target = 'https://my.microsoftpersonalcontent.com.untrusted.example/workbook?signature=test-secret'
         with patch.object(httpx, 'request', return_value=httpx.Response(302, headers={'Location': target})), \
              patch.object(httpx, 'stream') as stream:
             with self.assertRaises(onedrive.OneDriveError) as error:
                 onedrive.Graph('token').download('/drives/drive-id/items/item-id')
-        self.assertIn('files.1drv.com.untrusted.example', str(error.exception))
+        self.assertIn('my.microsoftpersonalcontent.com.untrusted.example', str(error.exception))
         self.assertNotIn('test-secret', str(error.exception))
         stream.assert_not_called()
 
