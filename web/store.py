@@ -205,7 +205,8 @@ class PostgresStore(MonitoringStore):
             # workers. Transaction locks are compatible with Neon pooling.
             conn.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))', (owner,))
             conn.execute('''UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL
-                WHERE lease_owner=%s AND (file_id<>%s OR lease_until<=clock_timestamp())''', (owner, file_id))
+                WHERE (lease_owner=%s OR lease_owner LIKE %s) AND (file_id<>%s OR lease_until<=clock_timestamp())''',
+                (owner, owner + ':batch:%', file_id))
             current = conn.execute('''SELECT * FROM result_items WHERE file_id=%s AND lease_owner=%s
                 AND lease_until>clock_timestamp() FOR UPDATE''', (file_id, owner)).fetchone()
             if current:
@@ -222,6 +223,51 @@ class PostgresStore(MonitoringStore):
               FROM next_item n WHERE i.id=n.id RETURNING i.*''',
               (file_id, owner, token, LEASE_SECONDS)).fetchone()
             return public_item(row)
+
+    def claim_batch(self, file_id, owner_prefix, count=5, *, item_id=None, lease_token=None):
+        """Claim up to ``count`` available NICs for concurrent processing."""
+        count = max(1, min(int(count), 5))
+        with self.transaction() as conn:
+            if not conn.execute('SELECT 1 FROM result_files WHERE id=%s', (file_id,)).fetchone():
+                raise MissingFile
+            conn.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))', (owner_prefix,))
+            conn.execute('''UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL
+                WHERE (lease_owner=%s OR lease_owner LIKE %s)
+                  AND (file_id<>%s OR lease_until<=clock_timestamp())''',
+                (owner_prefix, owner_prefix + ':batch:%', file_id))
+            claimed = []
+            if item_id is not None and lease_token is not None:
+                current = conn.execute('''UPDATE result_items SET lease_until=clock_timestamp()+(%s * interval '1 second')
+                    WHERE id=%s AND file_id=%s AND lease_owner=%s AND lease_token=%s
+                      AND lease_until>clock_timestamp() RETURNING *''',
+                    (LEASE_SECONDS, item_id, file_id, owner_prefix, lease_token)).fetchone()
+                if current:
+                    claimed.append({**public_item(current), 'lease_owner': current['lease_owner']})
+            elif item_id is None:
+                current = conn.execute('''UPDATE result_items SET lease_until=clock_timestamp()+(%s * interval '1 second')
+                    WHERE file_id=%s AND lease_owner=%s AND lease_until>clock_timestamp() RETURNING *''',
+                    (LEASE_SECONDS, file_id, owner_prefix)).fetchone()
+                if current:
+                    claimed.append({**public_item(current), 'lease_owner': current['lease_owner']})
+            needed = count - len(claimed)
+            if needed > 0:
+                candidates = conn.execute('''SELECT id FROM result_items
+                    WHERE file_id=%s
+                      AND status IN ('pending','partial','error')
+                      AND next_attempt_at<=clock_timestamp()
+                      AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+                    ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'error' THEN 1 ELSE 2 END, position
+                    FOR UPDATE SKIP LOCKED LIMIT %s''', (file_id, needed)).fetchall()
+                for candidate in candidates:
+                    slot_owner = f'{owner_prefix}:batch:{uuid4().hex[:12]}'
+                    slot_token = uuid4()
+                    row = conn.execute('''UPDATE result_items
+                        SET lease_owner=%s,lease_token=%s,lease_until=clock_timestamp()+(%s * interval '1 second')
+                        WHERE id=%s RETURNING *''',
+                        (slot_owner, slot_token, LEASE_SECONDS, candidate['id'])).fetchone()
+                    if row:
+                        claimed.append({**public_item(row), 'lease_owner': row['lease_owner']})
+            return claimed
 
     def lease(self, file_id, item_id, owner, token):
         with self.transaction() as conn:
@@ -273,15 +319,28 @@ class PostgresStore(MonitoringStore):
 
     def get_nonecap_settings(self):
         with self.transaction() as conn:
-            row = conn.execute('SELECT nonecap_enabled, nonecap_user_keys_allowed FROM result_settings WHERE id=1').fetchone()
-        return dict(row) if row else {'nonecap_enabled': False, 'nonecap_user_keys_allowed': False}
-
-    def set_nonecap_settings(self, enabled, user_keys_allowed):
-        with self.transaction() as conn:
             row = conn.execute(
-                'UPDATE result_settings SET nonecap_enabled=%s, nonecap_user_keys_allowed=%s WHERE id=1 '
-                'RETURNING nonecap_enabled, nonecap_user_keys_allowed',
-                (enabled, user_keys_allowed)).fetchone()
+                'SELECT nonecap_enabled, nonecap_user_keys_allowed, nonecap_common_key_allowed '
+                'FROM result_settings WHERE id=1').fetchone()
+        return dict(row) if row else {
+            'nonecap_enabled': False,
+            'nonecap_user_keys_allowed': False,
+            'nonecap_common_key_allowed': False,
+        }
+
+    def set_nonecap_settings(self, enabled, user_keys_allowed, common_key_allowed=None):
+        with self.transaction() as conn:
+            if common_key_allowed is None:
+                row = conn.execute(
+                    'UPDATE result_settings SET nonecap_enabled=%s, nonecap_user_keys_allowed=%s WHERE id=1 '
+                    'RETURNING nonecap_enabled, nonecap_user_keys_allowed, nonecap_common_key_allowed',
+                    (enabled, user_keys_allowed)).fetchone()
+            else:
+                row = conn.execute(
+                    'UPDATE result_settings SET nonecap_enabled=%s, nonecap_user_keys_allowed=%s, '
+                    'nonecap_common_key_allowed=%s WHERE id=1 '
+                    'RETURNING nonecap_enabled, nonecap_user_keys_allowed, nonecap_common_key_allowed',
+                    (enabled, user_keys_allowed, common_key_allowed)).fetchone()
         return dict(row)
 
     def save_nonecap_key(self, sid, api_key):

@@ -7,7 +7,7 @@ let listView='active',rowView='saved',dataOnly=false,rowsRequest=0,filesRequest=
 let filesKey='',rowsKey='';
 const bridgeCalls=new Map();
 let superView=false,nextPresenceAt=0,presenceBusy=false,connectionsKey='';
-let nonecapConfig={enabled:false,user_keys_allowed:false,has_own_key:false},autoSolving=false,autoSolveAll=false;
+let nonecapConfig={enabled:false,user_keys_allowed:false,common_key_allowed:false,common_key_configured:false,has_own_key:false,nonecap_enabled:false,nonecap_user_keys_allowed:false,nonecap_common_key_allowed:false},autoSolving=false,autoSolveAll=false;
 let accessSettingsSaving=false,accessSettingsVersion=0;
 let driveReady=false,driveConnecting=false;let driveSetup={ready:false,issues:[]};
 let driveSyncing=false;const driveRetryAt=new Map();
@@ -15,11 +15,11 @@ function manager(){return role==='admin'||role==='superadmin';}
 function home(){return role==='superadmin'?'/superadmin':role==='admin'?'/admin':'/';}
 function notify(message,error=false){clearTimeout(noticeTimer);$('notice').textContent=message;$('notice').className=error?'error':'';$('notice').hidden=false;noticeTimer=setTimeout(()=>$('notice').hidden=true,4500);}
 function workMessage(message,error=false){$('work-message').textContent=message;$('work-message').className=error?'error':'';}
-async function api(path,options={}){let response;try{response=await fetch(path,{credentials:'same-origin',...options});}catch{const error=new Error('Connection lost.');error.status=0;throw error;}if(!response.ok){let data=await response.json().catch(()=>({}));const error=new Error(typeof data.detail==='string'?data.detail:'Request failed.');error.status=response.status;if(response.status===401){role=null;showLogin();}throw error;}return response;}
+async function api(path,options={}){let response;try{response=await fetch(path,{credentials:'same-origin',...options});}catch{const error=new Error('Connection lost.');error.status=0;throw error;}if(!response.ok){let data=await response.json().catch(()=>({}));const error=new Error(typeof data.detail==='string'?data.detail:'Request failed.');error.status=response.status;if(typeof data.error_kind==='string')error.kind=data.error_kind;if(typeof data.retry_after==='number')error.retryAfter=data.retry_after;if(response.status===401){role=null;showLogin();}throw error;}return response;}
 const post=body=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 function assignment(){return current?{worker_id:workerId,item_id:current.id,lease_token:current.lease_token}:null;}
 function clearSavedApiKey(){for(const name of ['localStorage','sessionStorage']){try{window[name].removeItem('user_api_key');}catch{}}for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}}
-function showLogin(){clearSavedApiKey();nonecapConfig={enabled:false,user_keys_allowed:false,has_own_key:false};clearInterval(timer);current=null;token='';$('app').hidden=true;$('login').hidden=false;resetCaptcha();}
+function showLogin(){clearSavedApiKey();nonecapConfig={enabled:false,user_keys_allowed:false,common_key_allowed:false,common_key_configured:false,has_own_key:false,nonecap_enabled:false,nonecap_user_keys_allowed:false,nonecap_common_key_allowed:false};autoSolving=false;autoSolveAll=false;clearInterval(timer);current=null;token='';$('app').hidden=true;$('login').hidden=false;resetCaptcha();}
 function officialEnabled(){return config?.official_page_enabled===true;}
 function applySettings(settings){
  config.official_page_enabled=settings.official_page_enabled===true;
@@ -41,15 +41,46 @@ async function loadNonecapSettings(){
 }
 async function saveAccessSettings(){
  if(role!=='superadmin'||accessSettingsSaving)return;
- accessSettingsSaving=true;accessSettingsVersion++;$('nonecap-enabled').disabled=true;$('nonecap-user-keys').disabled=true;
+ accessSettingsSaving=true;accessSettingsVersion++;$('nonecap-enabled').disabled=true;$('nonecap-common-key').disabled=true;$('nonecap-user-keys').disabled=true;
  try{
-  const options={...post({enabled:$('nonecap-enabled').checked,user_keys_allowed:$('nonecap-user-keys').checked}),method:'PUT'};
+  const options={...post({enabled:$('nonecap-enabled').checked,common_key_allowed:Boolean($('nonecap-common-key').checked),user_keys_allowed:$('nonecap-user-keys').checked}),method:'PUT'};
   const result=await(await api('/api/superadmin/nonecap/settings',options)).json();
-  nonecapConfig={...nonecapConfig,...result,enabled:role==='superadmin'||result.nonecap_enabled===true,user_keys_allowed:role==='superadmin'||result.nonecap_user_keys_allowed===true};
+  nonecapConfig={...nonecapConfig,...result,enabled:role==='superadmin'||result.nonecap_enabled===true,common_key_allowed:role==='superadmin'||result.nonecap_common_key_allowed===true,user_keys_allowed:role==='superadmin'||result.nonecap_user_keys_allowed===true};
  }catch(error){notify(error.message,true);}
- finally{accessSettingsVersion++;accessSettingsSaving=false;$('nonecap-enabled').disabled=false;$('nonecap-user-keys').disabled=false;renderNonecap();}
+ finally{accessSettingsVersion++;accessSettingsSaving=false;$('nonecap-enabled').disabled=false;$('nonecap-common-key').disabled=false;$('nonecap-user-keys').disabled=false;renderNonecap();}
 }
-function renderNonecap(){const show=nonecapConfig.enabled&&!!current&&!dataOnly;$('nonecap-panel').hidden=!show;if(show){const available=!!current&&healthy&&!busy;$('auto-solve').disabled=!available||autoSolving;$('auto-solve-all').disabled=(!available&&!autoSolveAll)||!fileInfo||fileInfo.remaining===0;$('auto-solve-all').textContent=autoSolveAll?'Stop':'Auto-solve all';$('auto-solve-all').className=autoSolveAll?'plain danger':'outline';$('nonecap-key-btn').hidden=!nonecapConfig.user_keys_allowed;}if(role==='superadmin'){$('nonecap-enabled').checked=nonecapConfig.nonecap_enabled;$('nonecap-user-keys').checked=nonecapConfig.nonecap_user_keys_allowed;}}
+function renderNonecap(){
+ const show=nonecapConfig.enabled&&!dataOnly&&(!!current||autoSolving||autoSolveAll);
+ $('nonecap-panel').hidden=!show;
+ if(show){
+  const hasKey=!!(nonecapConfig.has_own_key||nonecapConfig.common_key_allowed);
+  const available=!!current&&healthy&&!busy&&!autoSolving&&hasKey;
+  const batchAvailable=healthy&&!busy&&!autoSolving&&!!fileInfo&&fileInfo.remaining>0&&hasKey;
+  $('auto-solve').disabled=!available;
+  $('auto-solve-5').disabled=!batchAvailable;
+  $('auto-solve-all').disabled=(!batchAvailable&&!autoSolveAll)||!fileInfo||fileInfo.remaining===0;
+  $('auto-solve-all').textContent=autoSolveAll?'Stop':'Auto-solve all';
+  $('auto-solve-all').className=autoSolveAll?'plain danger':'outline';
+  $('nonecap-key-btn').hidden=!nonecapConfig.user_keys_allowed;
+  $('nonecap-key-btn').disabled=autoSolving||autoSolveAll;
+  const msgEl=$('auto-solve-message');
+  if(!hasKey&&!autoSolving&&!autoSolveAll&&!msgEl.textContent){
+   msgEl.textContent=nonecapConfig.user_keys_allowed?'Enter your API key to use auto-solve.':'Common API key is disabled by superadmin.';
+   msgEl.className='error';
+  }else if(hasKey&&!autoSolving&&!autoSolveAll&&(msgEl.textContent==='Enter your API key to use auto-solve.'||msgEl.textContent==='Common API key is disabled by superadmin.')){
+   msgEl.textContent='';
+   msgEl.className='';
+  }
+ }
+ if(role==='superadmin'){
+  $('nonecap-enabled').checked=!!nonecapConfig.nonecap_enabled;
+  $('nonecap-common-key').checked=!!nonecapConfig.nonecap_common_key_allowed;
+  $('nonecap-user-keys').checked=!!nonecapConfig.nonecap_user_keys_allowed;
+  const missingCommon=!!nonecapConfig.nonecap_common_key_allowed&&nonecapConfig.common_key_configured===false;
+  $('nonecap-common-status').hidden=!missingCommon;
+  $('nonecap-common-status').textContent=missingCommon?'Set NONECAP_API in environment variables to enable the common key.':'';
+ }
+}
 function renderControls(){const available=!!current&&healthy&&!busy&&!dataOnly;$('fetch-inline').disabled=!available||!token;$('fetch-helper').disabled=!available||!officialEnabled();$('prepare').disabled=!available||!officialEnabled();$('skip').disabled=!available;$('next').disabled=busy||!!current||!fileInfo||fileInfo.remaining===0||dataOnly;$('back').disabled=busy;$('logout').disabled=busy;$('nic').textContent=current?.nic||'—';$('item-status').textContent=current?.status==='partial'?'Partial':'';$('previous-result').textContent=current?[current.values?.['Student Name'],current.values?.['ICT Grade']].filter(Boolean).join(' · '):'';if(typeof renderNonecap==='function')renderNonecap();}
 function renderProgress(){
  if(!fileInfo)return;
@@ -99,11 +130,11 @@ async function loadRows(){
  $('rows-empty').hidden=!!data.rows.length;$('previous-page').disabled=offset===0;$('next-page').disabled=!data.has_more;
  $('rows-page').textContent=data.rows.length?(offset+1)+'–'+(offset+data.rows.length):'0';
 }
-function leaveDeletedFile(){current=null;fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;filesRequest++;filesKey='';rowsKey='';healthy=true;resetCaptcha();history.replaceState({},'',home());$('work-view').hidden=true;$('files-view').hidden=false;}
+function leaveDeletedFile(){autoSolving=false;autoSolveAll=false;current=null;fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;filesRequest++;filesKey='';rowsKey='';healthy=true;resetCaptcha();history.replaceState({},'',home());$('work-view').hidden=true;$('files-view').hidden=false;}
 async function refresh(){if(polling||!role||document.hidden)return;polling=true;const requested=fileId;try{if(superView){await Promise.all([loadDashboard(),loadNonecapSettings()]);return;}await loadSettings();if(typeof loadNonecapSettings==='function')await loadNonecapSettings();if(requested){const update=await(await api('/api/files/'+requested)).json();if(fileId!==requested)return;fileInfo=update;queueDriveSync([fileInfo]);renderProgress();await loadRows();}else await loadFiles();}catch(error){if(error.status===404&&requested&&fileId===requested&&!busy){leaveDeletedFile();await loadFiles().catch(e=>notify(e.message,true));notify('File deleted.');}else notify(error.message,true);}finally{polling=false;}}
 async function release(){const body=assignment(),previous=fileId;current=null;healthy=true;resetCaptcha();if(body&&previous){try{await api('/api/files/'+previous+'/release',post(body));}catch{}}renderControls();}
 async function openFile(id,readOnly=false){
- if(busy)return;superView=false;$('super-view').hidden=true;busy=true;renderControls();await release();fileId=id;fileInfo=null;offset=0;dataOnly=readOnly;rowView=readOnly?'complete':'saved';rowsRequest++;filesRequest++;rowsKey='';
+ if(busy)return;superView=false;$('super-view').hidden=true;autoSolving=false;autoSolveAll=false;$('auto-solve-message').textContent='';$('auto-solve-message').className='';busy=true;renderControls();await release();fileId=id;fileInfo=null;offset=0;dataOnly=readOnly;rowView=readOnly?'complete':'saved';rowsRequest++;filesRequest++;rowsKey='';
  history.replaceState({},'',home()+'?file='+encodeURIComponent(id)+(readOnly?'&view=data':''));
  $('files-view').hidden=true;$('work-view').hidden=false;$('rows-body').replaceChildren();$('rows-empty').hidden=true;$('check-panel').hidden=readOnly;workMessage('');
  try{fileInfo=await(await api('/api/files/'+id)).json();dataOnly=readOnly||fileInfo.remaining===0;if(dataOnly)rowView='complete';renderProgress();await loadRows();busy=false;if(!dataOnly)await claim();}
@@ -152,6 +183,114 @@ function bridge(action,payload={}){if(!officialEnabled())return Promise.reject(n
 window.addEventListener('message',event=>{if(event.source!==window||event.origin!==location.origin||event.data?.source!=='ict-results-helper')return;const pending=bridgeCalls.get(event.data.id);if(!pending)return;clearTimeout(pending.timeout);bridgeCalls.delete(event.data.id);event.data.error?pending.reject(new Error(event.data.error)):pending.resolve(event.data.result);});
 async function download(url,name){try{const response=await api(url),blob=await response.blob(),link=document.createElement('a'),object=URL.createObjectURL(blob);link.href=object;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(object),1000);}catch(error){notify(error.message,true);}}
 function setListView(value){listView=value;$('active-files').classList.toggle('active',value==='active');$('completed-files').classList.toggle('active',value==='completed');$('active-files').setAttribute('aria-pressed',String(value==='active'));$('completed-files').setAttribute('aria-pressed',String(value==='completed'));$('upload-form').hidden=!manager()||value==='completed';return loadFiles().catch(error=>notify(error.message,true));}
+function autoSolveMessage(message,error=false){const el=$('auto-solve-message');el.textContent=message;el.className=error?'error':'';}
+async function doAutoSolve(){
+ if(!current||!fileId||busy||!healthy||autoSolving)return;
+ const id=fileId;autoSolving=true;busy=true;renderControls();autoSolveMessage('Solving CAPTCHA...');
+ try{
+  const data=await(await api('/api/files/'+id+'/auto-solve',post(assignment()))).json();
+  current=null;healthy=true;resetCaptcha();
+  autoSolveMessage(data.message,data.item?.status==='invalid');workMessage(data.message,data.item?.status==='invalid');
+  fileInfo=await(await api('/api/files/'+id)).json();renderProgress();await loadRows();
+  autoSolving=false;busy=false;
+  if(fileInfo.remaining&&fileId===id)await claim();
+ }catch(error){
+  if(error.status===409||error.status===502){
+   current=null;healthy=true;resetCaptcha();
+   if(error.status===502&&fileId===id){fileInfo=await(await api('/api/files/'+id)).json().catch(()=>fileInfo);renderProgress();await loadRows().catch(()=>{});}
+  }
+  autoSolveMessage(error.message,true);
+ }finally{
+  autoSolving=false;busy=false;renderControls();
+ }
+}
+async function doAutoSolveBatch(loop=false){
+ if(!fileId||busy||!healthy||autoSolving)return;
+ if(!nonecapConfig.has_own_key&&!nonecapConfig.common_key_allowed){
+  autoSolveMessage(nonecapConfig.user_keys_allowed?'Enter your API key to use auto-solve.':'Common API key is disabled by superadmin.',true);
+  return;
+ }
+ const id=fileId;autoSolving=true;busy=true;autoSolveAll=!!loop;renderControls();
+ let totalSaved=0,totalInvalid=0,totalErrors=0,emptyBatches=0;
+ try{
+  do{
+   const tally=(totalSaved||totalInvalid)?' ('+totalSaved+' saved'+(totalInvalid?', '+totalInvalid+' invalid':'')+')':'';
+   autoSolveMessage('Solving up to 5 NICs concurrently...'+tally);
+   const payload={worker_id:workerId,count:5,...(current?{item_id:current.id,lease_token:current.lease_token}:{})};
+   current=null;resetCaptcha();
+   const data=await(await api('/api/files/'+id+'/auto-solve-batch',post(payload))).json();
+   if(fileId!==id){autoSolveAll=false;break;}
+   const batchSaved=(data.solved||0)+(data.partial||0);
+   totalSaved+=batchSaved;totalInvalid+=data.invalid||0;totalErrors+=data.errors||0;
+   if(data.file)fileInfo=data.file;
+   else fileInfo=await(await api('/api/files/'+id)).json();
+   renderProgress();await loadRows();
+   if(data.claimed===0){
+    autoSolveAll=false;
+    autoSolveMessage(fileInfo.remaining?'No available NICs to auto-solve right now.':'Completed! '+totalSaved+' saved, '+totalInvalid+' invalid.');
+    break;
+   }
+   if(data.stop_reason==='key'){
+    autoSolveAll=false;
+    const prefixMsg=totalSaved||totalInvalid?totalSaved+' saved'+(totalInvalid?', '+totalInvalid+' invalid':'')+'. Stopped: ':'';
+    autoSolveMessage(prefixMsg+(data.error||'Invalid or depleted NoneCap API key.'),true);
+    break;
+   }
+   if(data.stop_reason==='rate_limit'){
+    if(!autoSolveAll){
+     autoSolveMessage(data.error||'NoneCap rate limit reached. Retry shortly.',true);
+     break;
+    }
+    emptyBatches++;
+    if(emptyBatches>=3){
+     autoSolveAll=false;
+     autoSolveMessage(data.error||'Auto-solve paused due to rate limit.',true);
+     break;
+    }
+    const waitSec=Math.min(Math.max(data.retry_after||3,2),15);
+    autoSolveMessage('Rate limit reached. Waiting '+waitSec+'s before retrying...',true);
+    await new Promise(resolve=>setTimeout(resolve,waitSec*1000));
+    if(!autoSolveAll||fileId!==id)break;
+    continue;
+   }
+   if(batchSaved===0&&(data.invalid||0)===0){
+    emptyBatches++;
+    if(autoSolveAll&&emptyBatches>=3){
+     autoSolveAll=false;
+     autoSolveMessage(data.error||'Auto-solve stopped after repeated errors.',true);
+     break;
+    }
+   }else{
+    emptyBatches=0;
+   }
+   if(!fileInfo.remaining){
+    autoSolveAll=false;
+    autoSolveMessage('All done! '+totalSaved+' saved, '+totalInvalid+' invalid.');
+    break;
+   }
+   if(!loop){
+    const parts=[];
+    if(batchSaved)parts.push(batchSaved+' saved');
+    if(data.invalid)parts.push(data.invalid+' invalid');
+    if(data.errors)parts.push(data.errors+' failed');
+    const summary=parts.length?'Batch done: '+parts.join(', ')+'.':'No NICs processed.';
+    const onlyError=batchSaved===0&&!data.invalid&&(data.errors||0)>0;
+    autoSolveMessage(onlyError&&data.error?data.error:summary,onlyError);
+    break;
+   }
+   if(!autoSolveAll){
+    autoSolveMessage('Stopped. '+totalSaved+' saved, '+totalInvalid+' invalid.');
+    break;
+   }
+  }while(autoSolveAll&&fileId===id);
+ }catch(error){
+  autoSolveAll=false;
+  autoSolveMessage(error.message,true);
+ }finally{
+  autoSolving=false;autoSolveAll=false;busy=false;renderControls();
+  if(fileId===id&&!current&&!dataOnly&&fileInfo&&fileInfo.remaining>0)await claim();
+ }
+}
 async function startApp(){
  clearSavedApiKey();role=config.role;$('login').hidden=true;$('app').hidden=false;$('super-nav').hidden=role!=='superadmin';
  $('upload-form').hidden=!manager()||listView==='completed';$('admin-settings').hidden=!manager();
@@ -176,7 +315,7 @@ $('next').addEventListener('click',()=>claim());$('skip').addEventListener('clic
 $('prepare').addEventListener('click',async()=>{if(!current||busy||!officialEnabled())return;busy=true;renderControls();try{await bridge('prepare',{nic:current.nic,year:fileInfo.exam_year});if(officialEnabled())workMessage('Complete CAPTCHA, then return and fetch.');}catch(error){workMessage(error.message,true);if(officialEnabled())$('helper-dialog').showModal();}finally{busy=false;renderControls();}});
 $('fetch-helper').addEventListener('click',async()=>{if(!current||busy||!officialEnabled())return;const nic=current.nic;busy=true;renderControls();try{const data=await bridge('read',{nic});if(!officialEnabled())return;if(data.nic!==nic)throw new Error('Different NIC. Open the official page again.');busy=false;await fetchResult(data.token);}catch(error){workMessage(error.message,true);}finally{busy=false;renderControls();}});
 $('helper-guide').addEventListener('click',()=>{if(officialEnabled())$('helper-dialog').showModal();});$('close-helper').addEventListener('click',()=>$('helper-dialog').close());$('origin').value=location.origin;
-$('auto-solve').addEventListener('click',()=>{autoSolveAll=false;doAutoSolve();});$('auto-solve-all').addEventListener('click',()=>{if(autoSolveAll){autoSolveAll=false;autoSolveMessage('Auto-solve stopped.');renderControls();return;}if(!window.confirm('Auto-solve all remaining NICs? This will use API credits.'))return;autoSolveAll=true;renderControls();doAutoSolve();});$('nonecap-key-btn').addEventListener('click',()=>{for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}$('remove-nonecap-key').hidden=!nonecapConfig.has_own_key;$('nonecap-key-dialog').showModal();});
+$('auto-solve').addEventListener('click',()=>{autoSolveAll=false;doAutoSolve();});$('auto-solve-5').addEventListener('click',()=>{autoSolveAll=false;doAutoSolveBatch(false);});$('auto-solve-all').addEventListener('click',()=>{if(autoSolveAll){autoSolveAll=false;autoSolveMessage('Stopping after current batch finishes...');renderControls();return;}if(!window.confirm('Auto-solve all remaining NICs (5 at a time)? This will use API credits.'))return;doAutoSolveBatch(true);});$('nonecap-key-btn').addEventListener('click',()=>{for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}$('nonecap-key-hint').textContent=nonecapConfig.common_key_allowed?'Enter your API key for auto-solving, or remove it to use the common key.':'Enter your own NoneCap API key for auto-solving (common key is disabled).';$('remove-nonecap-key').hidden=!nonecapConfig.has_own_key;$('nonecap-key-dialog').showModal();});
 $('download-results').addEventListener('click',()=>download('/api/files/'+fileId+'/excel',fileInfo.name));
 $('rows-view').addEventListener('change',()=>{rowView=$('rows-view').value;offset=0;loadRows().catch(error=>notify(error.message,true));});
 $('previous-page').addEventListener('click',()=>{offset=Math.max(0,offset-50);loadRows().catch(error=>notify(error.message,true));});$('next-page').addEventListener('click',()=>{offset+=50;loadRows().catch(error=>notify(error.message,true));});
@@ -244,6 +383,7 @@ async function disconnectMicrosoft(connection){
 $('overview-tab').addEventListener('click',()=>showOverview().catch(error=>notify(error.message,true)));
 $('files-tab').addEventListener('click',()=>showFiles().catch(error=>notify(error.message,true)));
 $('nonecap-enabled').addEventListener('change',()=>saveAccessSettings());
+$('nonecap-common-key').addEventListener('change',()=>saveAccessSettings());
 $('nonecap-user-keys').addEventListener('change',()=>saveAccessSettings());
 $('connect-microsoft').addEventListener('click',()=>{renderDriveSetup(driveSetup);$('drive-connect-dialog').showModal();});
 $('close-drive-connect').addEventListener('click',()=>{$('drive-connection-file').value='';$('drive-connect-dialog').close();});
@@ -260,5 +400,5 @@ $('drive-connect-form').addEventListener('submit',async event=>{
 $('onedrive-form').addEventListener('submit',async event=>{event.preventDefault();const button=$('link-workbook');button.disabled=true;try{await api('/api/superadmin/onedrive/files',post({connection_id:$('microsoft-account').value,url:$('onedrive-link').value,year:$('onedrive-year').value}));$('onedrive-link').value='';await loadDashboard();notify('Workbook added.');}catch(error){notify(error.message,true);}finally{button.disabled=false;}});
 $('close-nonecap-key').addEventListener('click',()=>$('nonecap-key-dialog').close());
 $('nonecap-key-form').addEventListener('submit',async event=>{event.preventDefault();const key=$('nonecap-key-input').value.trim();if(!key){notify('Enter an API key.',true);return;}try{await api('/api/nonecap/key',{...post({api_key:key}),method:'PUT'});$('nonecap-key-input').value='';$('nonecap-key-dialog').close();nonecapConfig.has_own_key=true;notify('API key saved.');renderNonecap();}catch(error){notify(error.message,true);}});
-$('remove-nonecap-key').addEventListener('click',async()=>{try{await api('/api/nonecap/key',{method:'DELETE'});clearSavedApiKey();$('nonecap-key-input').value='';$('nonecap-key-dialog').close();nonecapConfig.has_own_key=false;notify('Using default key.');renderNonecap();}catch(error){notify(error.message,true);}});
+$('remove-nonecap-key').addEventListener('click',async()=>{try{await api('/api/nonecap/key',{method:'DELETE'});clearSavedApiKey();$('nonecap-key-input').value='';$('nonecap-key-dialog').close();nonecapConfig.has_own_key=false;notify(nonecapConfig.common_key_allowed?'Using common API key.':'API key removed.');renderNonecap();}catch(error){notify(error.message,true);}});
 (async()=>{clearSavedApiKey();try{config=await(await fetch('/api/config')).json();if(config.role)await startApp();else{showLogin();if(!config.auth_configured)$('login-error').textContent='Set APP_PASSWORD and ADMIN_PASSWORD.';}}catch(error){showLogin();$('login-error').textContent=error.message||'Unavailable.';}})();

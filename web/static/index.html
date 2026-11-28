@@ -19,7 +19,8 @@
 <header class="section-head"><h1>Superadmin</h1><span id="monitor-status" class="muted" role="status">Live</span></header>
 <div id="metrics" class="metrics"></div>
 <section class="dashboard-section"><div class="section-head"><h2>Auto-Solve (NoneCap)</h2></div>
-<div class="nonecap-settings"><label class="setting"><input id="nonecap-enabled" type="checkbox">Enable auto-solve</label><label class="setting"><input id="nonecap-user-keys" type="checkbox">Allow users to use their own API key</label></div>
+<div class="nonecap-settings"><label class="setting"><input id="nonecap-enabled" type="checkbox">Enable auto-solve</label><label class="setting"><input id="nonecap-common-key" type="checkbox">Allow users to use common API key</label><label class="setting"><input id="nonecap-user-keys" type="checkbox">Allow users to use their own API key</label></div>
+<p id="nonecap-common-status" class="muted small" hidden></p>
 </section>
 <section class="dashboard-section"><div class="section-head"><h2>OneDrive</h2><button id="connect-microsoft">Connect OneDrive</button></div>
 <p id="microsoft-setup" class="muted" hidden>OneDrive needs deployment setup.</p>
@@ -46,7 +47,7 @@
 <div id="inline-panel"><div id="captcha"></div><button id="fetch-inline" disabled>Fetch</button></div>
 <div id="helper-panel" hidden><div class="actions"><button id="prepare" disabled>Open official page ↗</button><button id="fetch-helper" disabled>Fetch</button><button id="helper-guide" class="plain">Helper</button></div></div>
 <p id="work-message" role="status"></p>
-<div id="nonecap-panel" class="nonecap-user-panel" hidden><div class="actions"><button id="auto-solve" disabled>Auto-solve</button><button id="auto-solve-all" class="outline" disabled>Auto-solve all</button><button id="nonecap-key-btn" class="plain" hidden>API Key</button></div><p id="auto-solve-message" role="status"></p></div>
+<div id="nonecap-panel" class="nonecap-user-panel" hidden><div class="actions"><button id="auto-solve" disabled>Auto-solve</button><button id="auto-solve-5" class="outline" disabled>Auto-solve 5</button><button id="auto-solve-all" class="outline" disabled>Auto-solve all</button><button id="nonecap-key-btn" class="plain" hidden>API Key</button></div><p id="auto-solve-message" role="status"></p></div>
 <div class="actions bottom-actions"><button id="next" class="outline">Next NIC →</button><button id="skip" class="plain" disabled>Skip</button></div>
 </section>
 <section id="file-results"><div class="section-head"><h2 id="data-title">Current data</h2><button id="download-results" class="plain">Download Excel ↓</button></div>
@@ -62,6 +63,6 @@
 <p>Run <a href="/api/superadmin/onedrive/setup">setup</a> once on your computer with <code>py connect_onedrive.py</code>, then upload its connection file. <a href="https://rclone.org/downloads/" target="_blank" rel="noopener">rclone</a> must be installed.</p>
 <p id="drive-connect-status" class="muted" role="status" aria-live="polite" hidden></p>
 <form id="drive-connect-form" class="connect-form"><label>Name<input id="drive-label" maxlength="200" autocomplete="off" placeholder="My OneDrive"></label><label>Connection file<input id="drive-connection-file" type="file" accept=".json,application/json" required></label><button id="save-drive-connect" type="submit" disabled>Connect</button></form></dialog>
-<dialog id="nonecap-key-dialog"><div class="section-head"><h2>API Key</h2><button id="close-nonecap-key" class="plain" aria-label="Close">×</button></div><p>Enter your API key for auto-solving. Leave empty to use the default key.</p><form id="nonecap-key-form"><input id="nonecap-key-input" type="password" placeholder="API key" autocomplete="off"><div class="actions" style="margin-top:12px"><button type="submit">Save</button><button id="remove-nonecap-key" type="button" class="plain danger">Remove</button></div></form></dialog>
+<dialog id="nonecap-key-dialog"><div class="section-head"><h2>API Key</h2><button id="close-nonecap-key" class="plain" aria-label="Close">×</button></div><p id="nonecap-key-hint">Enter your API key for auto-solving.</p><form id="nonecap-key-form"><input id="nonecap-key-input" type="password" placeholder="API key" autocomplete="off"><div class="actions" style="margin-top:12px"><button type="submit">Save</button><button id="remove-nonecap-key" type="button" class="plain danger">Remove</button></div></form></dialog>
 </body>
 </html>

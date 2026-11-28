@@ -56,6 +56,20 @@ class PostgresQueueTests(unittest.TestCase):
         assigned=[item['nic'] for item in results if item]
         self.assertEqual(len(assigned),4);self.assertEqual(len(set(assigned)),4)
 
+    def test_claim_batch_claims_five_distinct_nics_and_preserves_current_item(self):
+        nics=['200012345678','912345678V','200112345678','200212345678','200312345678','200412345678']
+        file=self.file(nics)
+        first=self.store.claim(file,'session-a:worker-1')
+        batch=self.store.claim_batch(file,'session-a:worker-1',5,item_id=first['id'],lease_token=first['lease_token'])
+        self.assertEqual(len(batch),5)
+        self.assertEqual(batch[0]['nic'],first['nic'])
+        self.assertEqual(len({item['nic'] for item in batch}),5)
+        other=self.store.claim(file,'session-b:worker-2')
+        self.assertEqual(other['nic'],'200412345678')
+        for item in batch:
+            self.store.finish(file,item['id'],item['lease_owner'],item['lease_token'],complete(item['nic']))
+        self.assertEqual(self.store.get_file(file)['complete'],5)
+
     def test_duplicate_input_rows_share_one_assignment_and_keep_export_order(self):
         file=self.file(['200012345678','200012345678','912345678V'])
         first=self.store.claim(file,'a');second=self.store.claim(file,'b')
