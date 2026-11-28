@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import psycopg
 from web.core import COLUMNS, MAX_UPLOAD_BYTES, import_workbook, update_workbook
-from web.onedrive import OneDriveError, Graph, seal, unseal, cipher, item_path, share_path, microsoft_url
+from web.onedrive import Graph, GraphError, OneDriveError, seal, unseal, cipher, item_path, share_path, microsoft_url
 from web.store import MissingFile
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -222,24 +222,38 @@ def connect_import(store,config,label=''):
     config=normalize_config(config)
     with Remote(config) as remote:
         remote.refresh()
-        profile=remote.graph.request('GET','/me?$select=id,displayName,mail,userPrincipalName')
         drive=remote.graph.request('GET','/drives/'+quote(config['drive_id'],safe='')+'?$select=id,driveType')
         if drive.get('id')!=config['drive_id'] or drive.get('driveType')!=config['drive_type']:
             raise OneDriveError('OneDrive identity does not match the connection file.')
-        key='rclone:'+str(profile['id'])+':'+config['drive_id'];encrypted=seal(remote.config)
+        try:
+            profile=remote.graph.request('GET','/me?$select=id,displayName,mail,userPrincipalName')
+        except GraphError as exc:
+            if exc.status_code not in (401,403):
+                raise
+            # The default rclone grant can read drives but lacks User.Read for /me.
+            # Use the signed-in user's own drive to identify the account, even
+            # when the selected drive belongs to another user or a library.
+            own_drive=remote.graph.request('GET','/me/drive?$select=owner')
+            profile=(own_drive.get('owner') or {}).get('user') or {}
+        account_id=profile.get('id')
+        if not isinstance(account_id,str) or not account_id:
+            raise OneDriveError('Microsoft did not return the signed-in OneDrive account identity.')
+        key='rclone:'+account_id+':'+config['drive_id']
+        encrypted=seal(remote.config)
+        name=(label or str(profile.get('displayName') or 'OneDrive'))[:200]
+        email=str(profile.get('mail') or profile.get('userPrincipalName') or profile.get('email') or '')[:300]
     with store.transaction() as conn:
         saved=conn.execute('''INSERT INTO result_onedrive_connections(id,account_key,display_name,email,encrypted_cache,provider)
             VALUES (%s,%s,%s,%s,%s,'rclone') ON CONFLICT(account_key) DO UPDATE SET
             display_name=excluded.display_name,email=excluded.email,encrypted_cache=excluded.encrypted_cache,
             provider='rclone',refreshed_at=now() RETURNING id''',
-            (uuid4(),key,(label or str(profile.get('displayName') or 'OneDrive'))[:200],
-             str(profile.get('mail') or profile.get('userPrincipalName') or '')[:300],encrypted)).fetchone()
+            (uuid4(),key,name,email,encrypted)).fetchone()
         # Existing Graph links for this verified drive retain all database results.
         conn.execute('''UPDATE result_onedrive_files l SET connection_id=%s,account_key=%s,sync_error='Reconnected. Retry sync.'
             WHERE l.drive_id=%s AND (l.connection_id IS NULL OR EXISTS(
               SELECT 1 FROM result_onedrive_connections c WHERE c.id=l.connection_id AND c.provider<>'rclone'))''',
             (saved['id'],key,config['drive_id']))
-    return {'id':str(saved['id']),'name':(label or str(profile.get('displayName') or 'OneDrive'))[:200]}
+    return {'id':str(saved['id']),'name':name}
 
 
 def resolve(store,connection_id,value):

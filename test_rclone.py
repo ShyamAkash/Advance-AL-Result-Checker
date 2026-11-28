@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import MagicMock,patch
 from uuid import uuid4
 
+import httpx
 from cryptography.fernet import Fernet
 from openpyxl import Workbook,load_workbook
 from web import rclone_drive as drive
@@ -218,6 +219,38 @@ class RcloneDatabaseTests(unittest.TestCase):
         with self.store.transaction() as conn:
             stored=conn.execute('SELECT encrypted_cache FROM result_onedrive_connections WHERE id=%s',(self.connection,)).fetchone()['encrypted_cache']
         self.assertNotIn('rotated',stored);self.assertIn('rotated',drive.unseal(stored)['token'])
+
+    def test_reconnect_uses_drive_owner_when_profile_access_is_denied(self):
+        profile = {'id': 'microsoft-account', 'displayName': 'Personal OneDrive'}
+        verified_drive = {'id': CONFIG['drive_id'], 'driveType': 'personal'}
+        with self.store.transaction() as conn:
+            conn.execute('UPDATE result_onedrive_connections SET account_key=%s WHERE id=%s',
+                         ('rclone:microsoft-account:drive-id', self.connection))
+        refreshed = {**CONFIG, 'token': json.dumps({
+            'access_token': 'new-access', 'refresh_token': 'new-refresh', 'token_type': 'Bearer',
+        })}
+        with patch.object(drive.Remote, 'refresh'), patch.object(httpx, 'request') as graph:
+            graph.side_effect = [
+                httpx.Response(200, json=verified_drive),
+                httpx.Response(401, json={'error': {'code': 'InvalidAuthenticationToken'}}),
+                httpx.Response(200, json={'owner': {'user': profile}}),
+            ]
+            self.assertEqual(drive.connect_import(self.store, refreshed),
+                             {'id': str(self.connection), 'name': 'Personal OneDrive'})
+            self.assertTrue(graph.call_args.args[1].endswith('/me/drive?$select=owner'))
+            graph.side_effect = None
+            graph.reset_mock()
+            graph.return_value = httpx.Response(401)
+            with self.assertRaisesRegex(drive.OneDriveError, 'authorization expired'):
+                drive.connect_import(self.store, CONFIG)
+            graph.assert_called_once()
+        with self.store.transaction() as conn:
+            link = conn.execute('SELECT connection_id FROM result_onedrive_files WHERE file_id=%s',
+                                (self.file,)).fetchone()
+            saved = conn.execute('SELECT encrypted_cache FROM result_onedrive_connections WHERE id=%s',
+                                 (self.connection,)).fetchone()
+        self.assertEqual(link['connection_id'], self.connection)
+        self.assertEqual(json.loads(drive.unseal(saved['encrypted_cache'])['token'])['access_token'], 'new-access')
 
     def test_completed_and_partial_uploads_are_classified_and_only_remaining_nic_is_claimed(self):
         self.store.delete_file(self.file,lambda *args:None)

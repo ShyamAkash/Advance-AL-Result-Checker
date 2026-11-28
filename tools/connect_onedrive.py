@@ -14,9 +14,12 @@ def main():
     if not binary:
         raise SystemExit('Install rclone from https://rclone.org/downloads/ and run this script again.')
     print('Sign in to Microsoft and choose your OneDrive when prompted.')
+    print('For My files, choose OneDrive Personal or Business. For a SharePoint library, choose the site by name or URL.')
     with tempfile.TemporaryDirectory(prefix='results-onedrive-') as folder:
         config=Path(folder)/'rclone.conf'
-        result=subprocess.run([binary,'config','create','results','onedrive','--no-output','--config',str(config)],check=False)
+        # Reconnect opens the interactive drive selector. Config create takes defaults.
+        config.write_text('[results]\ntype = onedrive\n', encoding='utf-8')
+        result=subprocess.run([binary,'config','reconnect','results:','--config',str(config)],check=False)
         if result.returncode:
             raise SystemExit('Connection cancelled or unavailable. No file exported.')
         result=subprocess.run([binary,'config','dump','--config',str(config)],capture_output=True,text=True,check=True)

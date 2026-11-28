@@ -28,6 +28,12 @@ class OneDriveError(Exception):
     pass
 
 
+class GraphError(OneDriveError):
+    def __init__(self, status_code, message):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def cipher():
     try:
         return Fernet(os.environ.get('ONEDRIVE_TOKEN_KEY','').encode())
@@ -173,7 +179,8 @@ class Graph:
                           403:'Microsoft denied access to this workbook.',404:'OneDrive workbook not found.',
                           409:'Workbook is busy. Retry sync.',412:'Workbook changed. Retry sync.',
                           423:'Workbook is locked. Retry sync.',429:'Microsoft is busy. Retry sync later.'}
-                raise OneDriveError(messages.get(response.status_code,'Microsoft workbook service unavailable. Retry sync.'))
+                raise GraphError(response.status_code,
+                                 messages.get(response.status_code,'Microsoft workbook service unavailable. Retry sync.'))
             if response.status_code==204:
                 return {}
             if response.is_redirect:
