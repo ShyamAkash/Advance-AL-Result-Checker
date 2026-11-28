@@ -449,6 +449,20 @@ class AuthAndApiTests(unittest.TestCase):
         self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.json()['message'],'Invalid NIC.')
         self.assertTrue(self.store.finish.call_args.args[-1])
 
+    def test_manual_lookup_preserves_row_on_transport_or_total_timeout(self):
+        import asyncio
+        self.signin()
+
+        async def stalled(*args):
+            await asyncio.sleep(30)
+
+        for fetch in [AsyncMock(side_effect=official.OfficialTimeout()), stalled]:
+            with self.subTest(fetch=fetch), patch.object(server, 'fetch_official', fetch), patch.object(server, 'MANUAL_LOOKUP_TIMEOUT_SECONDS', 0.02):
+                response = self.client.post(f'/api/files/{self.file_id}/lookup', json=self.assignment(captcha_token='human-token'))
+                self.assertEqual(response.status_code, 504)
+                self.store.finish.assert_not_called()
+                self.blobs.put.assert_not_called()
+
     def test_bad_captcha_keeps_assignment_and_does_not_write_result(self):
         self.signin()
         with patch.object(server,'fetch_official',AsyncMock(side_effect=OfficialError('captcha','Complete a fresh CAPTCHA.'))):
@@ -548,6 +562,11 @@ class OfficialTests(unittest.IsolatedAsyncioTestCase):
     async def test_outage_mentions_results_not_misclassified(self):
         with self.assertRaises(OfficialError) as error:await self.request(503,{'message':'Result service temporarily unavailable; no records found'})
         self.assertEqual(error.exception.kind,'unavailable')
+
+    async def test_gateway_timeout_is_retryable_even_with_generic_error_body(self):
+        for status in (408, 504):
+            with self.subTest(status=status), self.assertRaises(official.OfficialTimeout):
+                await self.request(status, {'message': 'Gateway error'})
 
     async def test_good_json_result(self):
         self.assertEqual((await self.request(200,RESULT))['values']['ICT Grade'],'A')

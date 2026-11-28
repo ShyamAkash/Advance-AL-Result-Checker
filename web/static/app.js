@@ -110,10 +110,39 @@ async function openFile(id,readOnly=false){
  catch(error){notify(error.message,true);}finally{busy=false;renderControls();sendPresence(true);}
 }
 async function claim(){if(busy||!fileId||current||dataOnly)return;busy=true;renderControls();try{const data=await(await api('/api/files/'+fileId+'/claim',post({worker_id:workerId}))).json();current=data.item;healthy=true;nextRenewAt=Date.now()+30000;resetCaptcha();if(!current){fileInfo=await(await api('/api/files/'+fileId)).json();workMessage(fileInfo.remaining?'No available NICs.':'Complete.');renderProgress();}else{workMessage('');if(mode==='inline')ensureCaptcha();}}catch(error){workMessage(error.message,true);}finally{busy=false;renderControls();}}
-async function renew(){if(!current||!fileId||busy||renewing||Date.now()<nextRenewAt)return;renewing=true;const lease=current.lease_token;try{const data=await(await api('/api/files/'+fileId+'/heartbeat',post(assignment()))).json();if(current?.lease_token===lease){current.lease_until=data.lease_until;healthy=true;nextRenewAt=Date.now()+30000;renderControls();}}catch(error){if(current?.lease_token===lease){healthy=false;nextRenewAt=Date.now()+10000;if(error.status===409||error.status===401){current=null;resetCaptcha();}workMessage(error.message,true);renderControls();}}finally{renewing=false;}}
-async function fetchResult(verification){if(!current||busy||!healthy||!verification)return;const id=fileId,body={...assignment(),captcha_token:verification};busy=true;renderControls();try{const data=await(await api('/api/files/'+id+'/lookup',post(body))).json();current=null;healthy=true;resetCaptcha();workMessage(data.message,data.item.status==='invalid');fileInfo=await(await api('/api/files/'+id)).json();renderProgress();await loadRows();busy=false;if(fileInfo.remaining)await claim();}catch(error){resetCaptcha();if(error.status!==422){current=null;healthy=true;}workMessage(error.message,true);}finally{busy=false;token='';renderControls();}}
-function autoSolveMessage(msg,error=false){$('auto-solve-message').textContent=msg;$('auto-solve-message').className=error?'error':'';}
-async function doAutoSolve(){if(!current||busy||autoSolving||!nonecapConfig.enabled)return;const id=fileId,body=assignment();autoSolving=true;autoSolveMessage('Solving CAPTCHA and retrieving result…');renderControls();try{const data=await(await api('/api/files/'+id+'/auto-solve',post(body))).json();current=null;healthy=true;resetCaptcha();autoSolveMessage(data.message,data.item?.status==='invalid');fileInfo=await(await api('/api/files/'+id)).json();renderProgress();await loadRows();autoSolving=false;if(autoSolveAll&&fileInfo.remaining>0){await claim();if(current)setTimeout(()=>{if(autoSolveAll)doAutoSolve();},600);else{autoSolveAll=false;autoSolveMessage('All items completed.');renderControls();}}else{autoSolveAll=false;renderControls();if(fileInfo.remaining>0)await claim();}}catch(error){autoSolving=false;current=null;healthy=true;autoSolveMessage(error.message,true);if(error.status===401||error.status===403||error.status===503||(error.message&&error.message.toLowerCase().includes('key'))){autoSolveAll=false;}else if(autoSolveAll&&fileInfo&&fileInfo.remaining>0){await claim();if(current)setTimeout(()=>{if(autoSolveAll)doAutoSolve();},1500);else autoSolveAll=false;}else{autoSolveAll=false;if(fileInfo?.remaining)await claim();}}finally{autoSolving=false;renderControls();}}
+async function renew(){if(!current||!fileId||busy||renewing||Date.now()<nextRenewAt)return;renewing=true;const lease=current.lease_token;try{const data=await(await api('/api/files/'+fileId+'/heartbeat',post(assignment()))).json();if(current?.lease_token===lease){current.lease_until=data.lease_until;if(!healthy)workMessage('Assignment active. Complete a fresh CAPTCHA to continue.');healthy=true;nextRenewAt=Date.now()+30000;renderControls();}}catch(error){if(current?.lease_token===lease){healthy=false;nextRenewAt=Date.now()+10000;if(error.status===409||error.status===401){current=null;resetCaptcha();}workMessage(error.message,true);renderControls();}}finally{renewing=false;}}
+async function fetchResult(verification){
+ if(!current||busy||!healthy||!verification)return;
+ const id=fileId, body={...assignment(),captcha_token:verification};
+ busy=true;
+ renderControls();
+ try{
+  const data=await(await api('/api/files/'+id+'/lookup',post(body))).json();
+  current=null;
+  healthy=true;
+  resetCaptcha();
+  workMessage(data.message,data.item.status==='invalid');
+  fileInfo=await(await api('/api/files/'+id)).json();
+  renderProgress();
+  await loadRows();
+  busy=false;
+  if(fileInfo.remaining)await claim();
+ }catch(error){
+  resetCaptcha();
+  if(error.status===504 && current){
+   healthy=false;
+   nextRenewAt=0;
+   workMessage('Lookup timed out. Checking your assignment before you retry.',true);
+  }else{
+   if(error.status!==422){current=null;healthy=true;}
+   workMessage(error.message,true);
+  }
+ }finally{
+  busy=false;
+  token='';
+  renderControls();
+ }
+}
 function resetCaptcha(){token='';if(widgetId!==null&&window.hcaptcha){try{window.hcaptcha.reset(widgetId);}catch{}}renderControls();}
 function captchaError(){workMessage(officialEnabled()?'CAPTCHA unavailable. Use Official page.':'CAPTCHA unavailable. Retry.',true);}
 function ensureCaptcha(){if(!current||mode!=='inline')return;if(window.hcaptcha){renderCaptcha();return;}if(widgetLoading)return;widgetLoading=true;window.resultsCaptchaReady=renderCaptcha;const script=document.createElement('script');script.src='https://js.hcaptcha.com/1/api.js?onload=resultsCaptchaReady&render=explicit';script.async=true;script.defer=true;script.onerror=()=>{widgetLoading=false;script.remove();captchaError();};document.head.append(script);}

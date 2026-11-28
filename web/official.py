@@ -13,6 +13,11 @@ class OfficialError(Exception):
         super().__init__(message)
 
 
+class OfficialTimeout(OfficialError):
+    def __init__(self):
+        super().__init__('unavailable', 'Results service timed out.')
+
+
 def error_text(data):
     if isinstance(data, dict):
         parts = []
@@ -49,9 +54,11 @@ async def fetch_official(nic, token, year):
                 params={'index':'', 'nic':nic, 'h-captcha-response':token},
                 headers={'Accept':'application/json'})
     except httpx.TimeoutException:
-        raise OfficialError('unavailable', 'Results service timed out.') from None
+        raise OfficialTimeout() from None
     except httpx.RequestError:
         raise OfficialError('unavailable', 'Results service unavailable.') from None
+    if response.status_code in (408, 504):
+        raise OfficialTimeout()
     try:
         data = response.json()
     except ValueError:

@@ -25,6 +25,18 @@ test('CAPTCHA failure retains the same assigned NIC for fresh verification',asyn
  const c=context();c.api=async()=>{throw Object.assign(new Error('Complete a fresh CAPTCHA.'),{status:422});};
  vm.runInContext(extract('async function fetchResult(','function resetCaptcha()'),c);await c.fetchResult('human-token');assert.equal(c.current.id,'item');assert.equal(c.token,'');assert.equal(c.busy,false);
 });
+test('manual timeout rechecks the lease without replaying the lookup',async()=>{
+ const c=context();let lookups=0;
+ c.api=async path=>{
+  if(path.endsWith('/heartbeat'))return {json:async()=>({lease_until:'future'})};
+  lookups++;throw Object.assign(new Error('Timed out'),{status:504});
+ };
+ vm.runInContext(extract('async function renew()','function resetCaptcha()'),c);
+ await c.fetchResult('human-token');
+ assert.equal(c.current.id,'item');assert.equal(c.token,'');assert.equal(c.healthy,false);
+ await c.renew();
+ assert.equal(c.healthy,true);assert.equal(lookups,1);assert.match(c.message,/fresh CAPTCHA/);
+});
 test('expired assignments cannot be resubmitted',async()=>{
  const c=context();c.api=async()=>{throw Object.assign(new Error('Assignment expired.'),{status:409});};
  vm.runInContext(extract('async function fetchResult(','function resetCaptcha()'),c);await c.fetchResult('human-token');assert.equal(c.current,null);assert.equal(c.token,'');

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -23,12 +24,13 @@ from starlette.concurrency import run_in_threadpool
 
 from web.blobs import VercelBlobs, XLSX_TYPE, XLSM_TYPE
 from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_workbook
-from web.official import OfficialError, fetch_official
+from web.official import OfficialError, OfficialTimeout, fetch_official
 from web.nonecap import solve_nonecap, NonecapError
 from web import rclone_drive as onedrive
 from web.store import LeaseLost, MissingFile, PostgresStore, StorageNotConfigured
 
 ROOT = Path(__file__).parent
+MANUAL_LOOKUP_TIMEOUT_SECONDS = 25
 PUBLIC_SITE_KEY = '883479e0-e276-482c-915f-00b65eaa4356'
 app = FastAPI(title='Results', docs_url=None, redoc_url=None, openapi_url=None)
 app.mount('/static', StaticFiles(directory=ROOT / 'web' / 'static'), name='static')
@@ -335,7 +337,12 @@ async def lookup(file_id: UUID,body: Verification,session=Depends(authenticated)
     assigned=await run_in_threadpool(store.lease,file_id,body.item_id,actor,body.lease_token)
     file=await run_in_threadpool(store.get_file,file_id)
     try:
-        result=await fetch_official(assigned['nic'],body.captcha_token,file['exam_year'])
+        result = await asyncio.wait_for(
+            fetch_official(assigned['nic'], body.captcha_token, file['exam_year']),
+            timeout=MANUAL_LOOKUP_TIMEOUT_SECONDS,
+        )
+    except (asyncio.TimeoutError, OfficialTimeout):
+        raise HTTPException(504, 'Lookup timed out. Complete a fresh CAPTCHA to retry this NIC.') from None
     except OfficialError as exc:
         if exc.kind=='captcha':
             raise HTTPException(422,exc.message) from None
