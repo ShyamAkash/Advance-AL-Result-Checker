@@ -11,7 +11,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from web.core import COLUMNS, valid_nic
+from web.core import COLUMNS, TEMPLATE_RESULTS, valid_nic
 from web.monitoring import MonitoringStore
 
 LEASE_SECONDS = 300
@@ -38,13 +38,15 @@ class LeaseLost(Exception):
 
 def clean_data(nic: str, data: dict | None = None):
     data = data or {}
-    return {column: nic if column == 'NIC' else str(data.get(column) or '').strip()[:32000] for column in COLUMNS}
+    columns = [*COLUMNS, 'Index Number'] if 'Index Number' in data else COLUMNS
+    return {column: nic if column == 'NIC' else str(data.get(column) or '').strip()[:32000] for column in columns}
 
 
 def data_status(data):
-    if all(data.get(column) for column in COLUMNS[1:]):
+    fields = TEMPLATE_RESULTS if 'Index Number' in data else COLUMNS[1:]
+    if all(data.get(column) for column in fields):
         return 'complete'
-    return 'partial' if any(data.get(column) for column in COLUMNS[1:]) else 'pending'
+    return 'partial' if any(data.get(column) for column in fields) else 'pending'
 
 
 FILE_SUMMARY = '''
@@ -78,7 +80,7 @@ def public_file(row):
 def public_item(row):
     if row is None:
         return None
-    return {'id': str(row['id']), 'nic': row['nic'], 'values': row['data'],
+    return {'id': str(row['id']), 'nic': row['data'].get('NIC', row['nic']), 'values': row['data'],
             'status': row['status'], 'note': row['note'],
             'lease_token': str(row['lease_token']) if row.get('lease_token') else None,
             'lease_until': row.get('lease_until')}
@@ -124,9 +126,16 @@ class PostgresStore(MonitoringStore):
         # A unique item for each NIC prevents duplicate rows being handed to
         # different workers. The original row order is retained separately.
         items = {}
+        invalid_ids = set()
+        row_keys = []
         for position, record in enumerate(records):
-            nic = record['NIC']
-            data = clean_data(nic, record)
+            # Missing NICs identify separate students. Keep this internal join key
+            # out of the workbook and the public result data.
+            nic = record['NIC'] or f'missing-row-{position}'
+            row_keys.append(nic)
+            if record.get('_invalid') or not valid_nic(record['NIC']):
+                invalid_ids.add(nic)
+            data = clean_data(record['NIC'], record)
             if nic in items:
                 existing = items[nic]['data']
                 existing.update({k: v for k, v in data.items() if v})
@@ -139,10 +148,10 @@ class PostgresStore(MonitoringStore):
                 cur.executemany('''INSERT INTO result_items(id,file_id,nic,position,data,status,note)
                     VALUES (%s,%s,%s,%s,%s,%s,%s)''',
                     [(item['id'], file_id, nic, item['position'], Jsonb(item['data']),
-                      data_status(item['data']) if valid_nic(nic) else 'invalid',
-                      '' if valid_nic(nic) else 'Invalid NIC.') for nic, item in items.items()])
+                      'invalid' if nic in invalid_ids else data_status(item['data']),
+                      'Invalid NIC.' if nic in invalid_ids else '') for nic, item in items.items()])
                 cur.executemany('INSERT INTO result_file_rows(file_id,ordinal,nic) VALUES (%s,%s,%s)',
-                                [(file_id, i, record['NIC']) for i, record in enumerate(records)])
+                                [(file_id, i, key) for i, key in enumerate(row_keys)])
         return self.get_file(file_id)
 
     def delete_file(self, file_id, remove_blobs):
@@ -180,7 +189,7 @@ class PostgresStore(MonitoringStore):
             filters = {
                 'all': '',
                 'complete': " AND status='complete'",
-                'saved': " AND EXISTS (SELECT 1 FROM jsonb_each_text(data - 'NIC') AS field WHERE field.value<>'')",
+                'saved': " AND EXISTS (SELECT 1 FROM jsonb_each_text(CASE WHEN data ? 'Index Number' THEN data - 'NIC' - 'Student Name' ELSE data - 'NIC' END) AS field WHERE field.value<>'')",
             }
             condition = filters[view]
             rows = conn.execute('SELECT id,nic,data,status,note FROM result_items WHERE file_id=%s' +
@@ -307,9 +316,10 @@ class PostgresStore(MonitoringStore):
             data = clean_data(row['nic'], row['data'])
             if result:
                 data.update({key: str(value).strip()[:32000] for key, value in result.items()
-                             if key in COLUMNS[1:] and value is not None and str(value).strip()})
+                             if key in data and key != 'NIC' and value is not None and str(value).strip()})
             status = 'invalid' if invalid else 'error' if error else data_status(data)
-            note = 'Invalid NIC.' if invalid else error or ('Missing: ' + ', '.join(c for c in COLUMNS[1:] if not data[c]) if status=='partial' else '')
+            fields = TEMPLATE_RESULTS if 'Index Number' in data else COLUMNS[1:]
+            note = 'Invalid NIC.' if invalid else error or ('Missing: ' + ', '.join(c for c in fields if not data[c]) if status=='partial' else '')
             updated = conn.execute('''UPDATE result_items SET data=%s,status=%s,note=%s,attempts=attempts+1,
                 lease_owner=NULL,lease_token=NULL,lease_until=NULL,
                 next_attempt_at=clock_timestamp()+(%s * interval '1 second'),updated_at=clock_timestamp()
@@ -378,9 +388,9 @@ class PostgresStore(MonitoringStore):
             file = conn.execute('SELECT * FROM result_files WHERE id=%s', (file_id,)).fetchone()
             if not file:
                 raise MissingFile
-            rows = conn.execute('''SELECT i.data FROM result_file_rows r JOIN result_items i
+            rows = conn.execute('''SELECT i.data, i.status FROM result_file_rows r JOIN result_items i
                 ON i.file_id=r.file_id AND i.nic=r.nic WHERE r.file_id=%s ORDER BY r.ordinal''', (file_id,)).fetchall()
-        return dict(file), [row['data'] for row in rows]
+        return dict(file), [dict(row['data'], _invalid=True) if row['status']=='invalid' else row['data'] for row in rows]
 
     def metadata(self, file_id):
         with self.transaction() as conn:
@@ -399,9 +409,9 @@ class PostgresStore(MonitoringStore):
             file = conn.execute('SELECT * FROM result_files WHERE id=%s FOR UPDATE', (file_id,)).fetchone()
             if not file:
                 raise MissingFile
-            rows = conn.execute('''SELECT i.data FROM result_file_rows r JOIN result_items i
+            rows = conn.execute('''SELECT i.data, i.status FROM result_file_rows r JOIN result_items i
                 ON i.file_id=r.file_id AND i.nic=r.nic WHERE r.file_id=%s ORDER BY r.ordinal''', (file_id,)).fetchall()
-            yield dict(file), [row['data'] for row in rows], conn
+            yield dict(file), [dict(row['data'], _invalid=True) if row['status']=='invalid' else row['data'] for row in rows], conn
 
     def mark_workbook(self, conn, file_id, revision, blob):
         conn.execute('UPDATE result_files SET excel_revision=%s,excel_url=%s,excel_path=%s WHERE id=%s',

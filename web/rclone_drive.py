@@ -18,7 +18,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 import psycopg
-from web.core import COLUMNS, MAX_UPLOAD_BYTES, import_workbook, update_workbook
+from web.core import MAX_UPLOAD_BYTES, import_workbook, update_workbook
 from web.onedrive import (
     Graph, GraphError, OneDriveError, WORKBOOK_LOCKED_MESSAGE, locked_retry_delay,
     seal, unseal, cipher, item_path, share_path, microsoft_url,
@@ -331,7 +331,12 @@ def sync(store,file_id):
                     if imported.has_title_row!=file['has_title_row'] or [r['NIC'] for r in imported.records]!=[r['NIC'] for r in records]:
                         raise OneDriveError('NIC rows changed in OneDrive. Restore the original NIC layout before syncing.')
                     # Preserve manually populated remote cells when the app has no value.
-                    merged=[{c:record.get(c) or original.get(c,'') for c in COLUMNS} for record,original in zip(records,imported.records)]
+                    merged = []
+                    for record, original in zip(records, imported.records):
+                        row = {key: record.get(key) or value for key, value in original.items()}
+                        if record.get('_invalid'):
+                            row['_invalid'] = True
+                        merged.append(row)
                     if merged!=imported.records:
                         updated=update_workbook(content,merged,has_title_row=file['has_title_row'])
                         if updated!=content:

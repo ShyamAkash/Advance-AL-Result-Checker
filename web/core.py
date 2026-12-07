@@ -12,6 +12,21 @@ from openpyxl.utils.cell import range_boundaries, get_column_letter
 
 SUBJECT = 'INFORMATION & COMMUNICATION TECHNOLOGY'
 COLUMNS = ['NIC', 'Student Name', 'District Rank', 'Island Rank', 'Z-Score', 'Subject Stream', 'ICT Grade']
+TEMPLATE_RESULTS = ('Index Number', 'District Rank', 'Island Rank', 'Z-Score', 'ICT Grade', 'Subject Stream')
+INVALID_ID = 'Invalid ID'
+
+
+def template_layout(first):
+    labels = [text(value).casefold() for value in first]
+    if labels[5] == 'nic' or labels[:2] == ['first name', 'last name']:
+        return True, True
+    # A headerless roster has names and a phone in A:C, and the NIC in F.
+    roster = bool(labels[0] and labels[1] and not valid_nic(normalize_nic(first[0]))
+                  and (valid_nic(normalize_nic(first[5])) or
+                       re.fullmatch(r'[+()0-9 .-]{7,}', labels[2])))
+    return roster, not roster and not valid_nic(normalize_nic(first[0]))
+
+
 MAX_ROWS = 10000
 MAX_UPLOAD_BYTES = 3 * 1024 * 1024
 
@@ -67,26 +82,30 @@ def import_workbook(content: bytes) -> WorkbookImport:
     try:
         records = []
         sheet = book.worksheets[0]
-        header = next(sheet.iter_rows(min_row=1, max_row=1, min_col=1, max_col=7, values_only=True))
-        # Detect once at upload. Subsequent writes use the stored file flag.
-        has_title_row = not valid_nic(normalize_nic(header[0]))
+        first = next(sheet.iter_rows(min_row=1, max_row=1, max_col=13, values_only=True))
+        roster, has_title_row = template_layout(first)
         start_row = 2 if has_title_row else 1
-        # B:G always use the fixed output order, including custom/blank titles.
-        for index, row in enumerate(sheet.iter_rows(min_row=start_row, min_col=1, max_col=7, values_only=True), start_row):
-            nic = normalize_nic(row[0])
-            if not nic:
+        for index, row in enumerate(sheet.iter_rows(min_row=start_row, max_col=13, values_only=True), start_row):
+            nic = normalize_nic(row[5 if roster else 0])
+            if not nic and not (roster and any(text(v) for v in row[:5])):
                 continue
-            if any(left <= 7 and right >= 2 and top <= index <= bottom
+            first_output, last_output = (7, 13) if roster else (2, 7)
+            if any(left <= last_output and right >= first_output and top <= index <= bottom
                    for left, top, right, bottom in merges):
-                raise ValueError('Unmerge result cells in columns B:G in NIC rows.')
-            record = {column: '' for column in COLUMNS}
-            record['NIC'] = nic
-            record.update({column: text(row[index]) for index, column in enumerate(COLUMNS[1:], 1)})
+                raise ValueError(f'Unmerge result cells in columns {get_column_letter(first_output)}:{get_column_letter(last_output)} in NIC rows.')
+            record = {'NIC': nic}
+            if roster:
+                record['Student Name'] = ' '.join(text(v) for v in row[:2] if text(v))
+                record.update(zip(TEMPLATE_RESULTS, map(text, row[6:12])))
+                if text(row[12]).casefold() == INVALID_ID.casefold():
+                    record['_invalid'] = True
+            else:
+                record.update(zip(COLUMNS[1:], map(text, row[1:7])))
             records.append(record)
             if len(records) > MAX_ROWS:
                 raise ValueError(f'Import up to {MAX_ROWS:,} NICs at a time.')
         if not records:
-            raise ValueError('No NICs in column A.')
+            raise ValueError('No student rows in the workbook.' if roster else 'No NICs in column A.')
         return WorkbookImport(records=records, has_title_row=has_title_row)
     finally:
         book.close()
@@ -137,6 +156,9 @@ def normalize_result(data: dict, nic: str, exam_year: str) -> dict:
     }
     if not any(values[column] for column in COLUMNS[1:]):
         raise ValueError('No readable student result was returned. Complete a fresh CAPTCHA and retry.')
+    index_number = field('indexNo', 'Index Number') or text(data.get('indexNumber')) or text(data.get('index'))
+    if index_number:
+        values['Index Number'] = index_number
     missing = [column for column in COLUMNS[1:] if not values[column]]
     return {'values': values, 'status': 'partial' if missing else 'complete',
             'note': 'Unavailable: ' + ', '.join(missing) if missing else ''}
@@ -184,9 +206,14 @@ def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=
     start_row = 2 if has_title_row else 1
     book = load_workbook(BytesIO(content), read_only=True, data_only=True)
     try:
-        positions = [(index, normalize_nic(row[0])) for index, row in enumerate(
-            book.worksheets[0].iter_rows(min_row=start_row, min_col=1, max_col=1, values_only=True), start_row)
-            if normalize_nic(row[0]) in values]
+        worksheet = book.worksheets[0]
+        first = next(worksheet.iter_rows(min_row=1, max_row=1, max_col=13, values_only=True))
+        roster, _ = template_layout(first)
+        positions = []
+        for index, row in enumerate(worksheet.iter_rows(min_row=start_row, max_col=13, values_only=True), start_row):
+            nic = normalize_nic(row[5 if roster else 0])
+            if nic in values and (nic or (roster and any(text(v) for v in row[:5]))):
+                positions.append((index, nic, row))
     finally:
         book.close()
     ns = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
@@ -200,7 +227,7 @@ def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=
         def merged(column, row):
             return any(a <= column <= c and b <= row <= d for a, b, c, d in merges)
 
-        def write(row_number, column, value):
+        def write(row_number, column, value, numeric=False):
             row = rows.get(row_number)
             if row is None:
                 row = etree.Element(tag('row'), r=str(row_number))
@@ -223,7 +250,9 @@ def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=
             for child in list(cell):
                 if child.tag in {tag('f'), tag('v'), tag('is')}: cell.remove(child)
             cell.attrib.pop('t', None)
-            if value:
+            if numeric:
+                etree.SubElement(cell, tag('v')).text = text(value)
+            elif value:
                 cell.set('t', 'inlineStr')
                 inline = etree.Element(tag('is'))
                 node = etree.SubElement(inline, tag('t'))
@@ -233,7 +262,7 @@ def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=
 
         # A headerless file keeps its first student in row 1. Never insert a
         # header or redetect the layout when writing saved results.
-        if has_title_row:
+        if has_title_row and not roster:
             # Retain existing title/header labels, including merged titles.
             first = rows.get(1)
             for column, label in enumerate(COLUMNS, 1):
@@ -242,7 +271,26 @@ def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=
                 if not merged(column, 1) and (cell is None or not any(
                         c.tag in {tag('v'), tag('is'), tag('f')} for c in cell)):
                     write(1, column, label)
-        for index, nic in positions:
+        for index, nic, original in positions:
+            record = values[nic]
+            invalid = record.get('_invalid') or not valid_nic(nic)
+            if invalid and text(original[12]) != INVALID_ID:
+                if merged(13, index):
+                    raise ValueError('Unmerge the invalid ID note cell in column M.')
+                write(index, 13, INVALID_ID)
+            if roster:
+                if not invalid:
+                    for column, label in enumerate(TEMPLATE_RESULTS, 7):
+                        if record.get(label) and not text(original[column-1]):
+                            if merged(column, index):
+                                raise ValueError('Unmerge result cells in columns G:L.')
+                            cell = rows[index].find(f"s:c[@r='{get_column_letter(column)}{index}']/s:f", ns)
+                            if cell is None:
+                                value = text(record[label])
+                                numeric = ((column in (8, 9) and re.fullmatch(r'[0-9]{1,10}', value)) or
+                                           (column == 10 and re.fullmatch(r'-?[0-9]{1,3}(?:\.[0-9]{1,10})?', value)))
+                                write(index, column, value, numeric=bool(numeric))
+                continue
             for column, label in enumerate(COLUMNS[1:], 2):
                 if merged(column, index):
                     raise ValueError('Unmerge result cells in columns B:G in NIC rows.')
@@ -250,7 +298,9 @@ def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=
         dimension = sheet.find('s:dimension', ns)
         if dimension is not None:
             left, top, right, bottom = range_boundaries(dimension.get('ref'))
-            dimension.set('ref', f'{get_column_letter(min(left, 1))}{min(top, 1)}:{get_column_letter(max(right, 7))}{max(bottom, 1)}')
+            wrote_note = any(record.get('_invalid') or not valid_nic(nic) for nic, record in values.items())
+            last_column = max(right, 13 if roster or wrote_note else 7)
+            dimension.set('ref', f'{get_column_letter(min(left, 1))}{min(top, 1)}:{get_column_letter(last_column)}{max(bottom, 1)}')
         output = BytesIO()
         with ZipFile(output, 'w') as result:
             result.comment = archive.comment
