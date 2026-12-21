@@ -25,11 +25,15 @@ The required Neon and Blob credentials were not available in the implementation 
 ## Roles
 
 - **User password:** opens `/`. Users can continue incomplete/partial files, manually verify CAPTCHA, view saved and completed results, and download Excel files at any stage. They cannot upload files or change admin settings.
-- **Admin password:** opens `/admin`. Admins can upload Excel files, view all files and results, download updated workbooks, delete files after confirmation, retry an Excel sync, and enable or disable the official-page section for everyone. Admin actions are enforced by the API, not only by hidden buttons.
+- **Admin password:** opens `/admin`. Admins can upload CSV or Excel files, view all files and results, download updated workbooks, delete files after confirmation, retry an Excel sync, and enable or disable the official-page section for everyone. Admin actions are enforced by the API, not only by hidden buttons.
 - **Superadmin password:** opens `/superadmin`, manages Microsoft connections and workbook links, views live monitoring, and inherits admin file controls.
 - The passwords must differ. Every login has its own signed session; every open tab also has its own worker ID. Older browser-only workspaces are no longer the source of shared progress.
 
 ## Input and migration
+
+For an ID list, upload a UTF-8 CSV with one NIC per line in column A. An ID or NIC heading is optional. Keep leading zeros and avoid scientific notation. The importer ignores other columns, blank IDs and repeated NICs. The limits are 3 MB and 10,000 student rows.
+
+CSV uploads produce only an .xlsx workbook using the 2026 template. Results are grouped by stream in CSV order on Maths (including NON), Commerce, Arts, ET and BST. TOP RANK and SETTINGS are preserved. Pending, invalid and unrecognized IDs stay in Data under All NICs until a supported stream is available. The database retains the list. Blob stores the generated workbook. No schema change is required.
 
 For the 2026 template, enter NICs in column C from row 2 on Maths, Commerce, Arts, ET or BST. Row 1 contains the titles. The app fills empty name, index, ICT, subject, grade, rank, district and Z-score cells. It preserves the Count and subject formulas, TOP RANK and SETTINGS. Invalid IDs are marked in N because M holds the Z-score. Empty formula rows are skipped.
 

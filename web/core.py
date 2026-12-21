@@ -297,6 +297,11 @@ def _sheet_writer(sheet):
     return rows, merged, write
 
 
+def _stream_numeric(col, value):
+    return bool(col in (10, 11) and re.fullmatch(r'[0-9]{1,10}', text(value)) or
+                col == 13 and re.fullmatch(r'-?[0-9]{1,3}(?:\.[0-9]{1,10})?', text(value)))
+
+
 def _update_streams(content, sheets, values, defaults):
     patches = {}
     with ZipFile(BytesIO(content)) as archive:
@@ -332,9 +337,7 @@ def _update_streams(content, sheets, values, defaults):
                         raise ValueError(f'Unmerge {sheet.title} cell {address}.')
                     if col not in replace_defaults and rows[number].find(f"{{*}}c[@r='{address}']/{{*}}f") is not None:
                         continue
-                    numeric = (col in (10, 11) and re.fullmatch(r'[0-9]{1,10}', text(value)) or
-                               col == 13 and re.fullmatch(r'-?[0-9]{1,3}(?:\.[0-9]{1,10})?', text(value)))
-                    write(number, col, value, numeric=bool(numeric))
+                    write(number, col, value, numeric=_stream_numeric(col, value))
                     changed = True
                     dimension = xml.find('{*}dimension')
                     if dimension is not None:

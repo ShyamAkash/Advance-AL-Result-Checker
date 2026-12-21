@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
+from web import csv_results
 from web.blobs import VercelBlobs, XLSX_TYPE, XLSM_TYPE
 from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_workbook
 from web.official import OfficialError, OfficialTimeout, fetch_official
@@ -238,7 +239,10 @@ def publish_snapshot(store, blobs, file_id):
         if file['excel_revision'] >= file['revision'] and file['excel_path'] == file['source_path']:
             pass
         else:
-            content = update_workbook(blobs.get(file['source_url']), records, has_title_row=file['has_title_row'])
+            if csv_results.is_generated(file):
+                content = csv_results.render(records)
+            else:
+                content = update_workbook(blobs.get(file['source_url']), records, has_title_row=file['has_title_row'])
             blob = blobs.put(file['source_path'], content, workbook_type(file['name']), overwrite=True)
             store.mark_workbook(conn, file_id, file['revision'], blob)
     return True
@@ -263,15 +267,22 @@ async def upload_file(file: UploadFile=File(...), year: str | None = Form(None),
                       session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
     name=(file.filename or 'input.xlsx').replace('\\','/').split('/')[-1][:200]
     extension=Path(name).suffix.lower()
-    if extension not in {'.xlsx','.xlsm'}:
-        raise HTTPException(400, 'Upload an Excel file.')
+    if extension not in {'.csv','.xlsx','.xlsm'}:
+        raise HTTPException(400, 'Upload a CSV or Excel file.')
     if year is None:
         year = default_exam_year()
     if len(year)!=4 or not year.isascii() or not year.isdigit():
         raise HTTPException(400, 'Invalid year.')
     content=await file.read(MAX_UPLOAD_BYTES+1)
     try:
-        imported=await run_in_threadpool(import_workbook,content)
+        if extension == '.csv':
+            imported = await run_in_threadpool(csv_results.read_ids, content)
+            name = name[:-4] + '.xlsx'
+            source_name = csv_results.BLOB_NAME
+            content = await run_in_threadpool(csv_results.template)
+        else:
+            imported = await run_in_threadpool(import_workbook, content)
+            source_name = f'original{extension}'
     except Exception as exc:
         raise HTTPException(400,str(exc) if isinstance(exc,ValueError) else 'Invalid Excel file.') from None
     blobs.ready()
@@ -279,7 +290,7 @@ async def upload_file(file: UploadFile=File(...), year: str | None = Form(None),
     await run_in_threadpool(store.initialize)
     file_id=uuid4()
     try:
-        source=await run_in_threadpool(blobs.put,f'uploads/{file_id}/original{extension}',content,workbook_type(name))
+        source=await run_in_threadpool(blobs.put,f'uploads/{file_id}/{source_name}',content,workbook_type(name))
     except Exception:
         raise HTTPException(503,'Could not save upload to Blob.') from None
     try:
@@ -389,17 +400,17 @@ def download_excel(file_id: UUID,session=Depends(authenticated),store=Depends(ge
     file=store.metadata(file_id)
     synced=try_snapshot(store,blobs,file_id)
     try:
-        content=blobs.get(file['source_url'])
+        if not synced and csv_results.is_generated(file):
+            _, records = store.snapshot(file_id)
+            content = csv_results.render(records)
+        else:
+            content = blobs.get(file['source_url'])
+            if not synced:
+                # Keep the formatting of an uploaded Excel workbook.
+                _, records = store.snapshot(file_id)
+                content = update_workbook(content, records, has_title_row=file['has_title_row'])
     except Exception:
         raise HTTPException(503,'Workbook unavailable.') from None
-    if not synced:
-        # A failed Blob write must not block downloading saved partial results.
-        # Patch the uploaded workbook in memory, preserving the same formatting.
-        _,records=store.snapshot(file_id)
-        try:
-            content=update_workbook(content,records,has_title_row=file['has_title_row'])
-        except Exception:
-            raise HTTPException(503,'Workbook update unavailable.') from None
     return StreamingResponse(io.BytesIO(content),media_type=workbook_type(file['name']),
         headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(file['name'],safe=''),
                  'X-Excel-Synced':str(synced).lower()})

@@ -5,7 +5,7 @@
     "app.py": {
       "maxDuration": 60,
       "excludeFiles": "{Legacy/**,**/__pycache__/**,test_*.py,checker.py,requirements-desktop.txt,Template.xlsx,test_frontend.cjs}",
-      "includeFiles": "{vendor/rclone,tools/rclone-LICENSE.txt}"
+      "includeFiles": "{vendor/rclone,tools/rclone-LICENSE.txt,web/al_results_2026.xlsx}"
     }
   },
   "buildCommand": "python tools/install_rclone.py"

@@ -63,6 +63,15 @@ def subject_key(name):
     return re.sub(r'[^A-Z0-9]+', ' ', name.upper().replace('&', ' AND ')).strip()
 
 
+def stream_name(value):
+    key = subject_key(value or '').removesuffix(' STREAM')
+    if key in {'NON', 'MATH', 'MATHS', 'MATHEMATICS', 'PHYSICAL SCIENCE', 'PHYSICAL SCIENCES'}:
+        return 'Maths'
+    if key == 'ART':
+        return 'Arts'
+    return STREAMS.get(ALIASES.get(key, key).casefold())
+
+
 def subject_label(name):
     return ALIASES.get(subject_key(name), name.strip())
 
@@ -104,6 +113,15 @@ def no_ict(data):
 
 def fill_results(data, result):
     """Reserve matching slots before allocating previously unseen subjects."""
+    # CSV rows start without a worksheet. Excel rows keep their assigned stream.
+    if result.get('Subject Stream') and not stream_name(data.get('Subject Stream')):
+        raw = result['Subject Stream'].strip()
+        data['Subject Stream'] = stream_name(raw) or raw[:32000]
+        if not data.get('Subject 1') and not data.get('Subject 2'):
+            for slot, label in enumerate(DEFAULT_SUBJECTS.get(data['Subject Stream'], ()), 1):
+                data[f'Subject {slot}'] = label
+                data['_defaults'] = data.get('_defaults', '') + str(slot)
+
     for field in ('Student Name', 'Index Number', 'ICT Grade', 'Island Rank', 'District Rank', 'District', 'Z-Score'):
         if not data.get(field) and result.get(field):
             data[field] = str(result[field]).strip()[:32000]

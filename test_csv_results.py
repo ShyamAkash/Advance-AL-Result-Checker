@@ -1,0 +1,131 @@
+import unittest
+from io import BytesIO
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from openpyxl import load_workbook
+
+import app as server
+import test_web
+from web import core, csv_results, store, streams
+
+
+def saved(nic, title, subjects=('PHYSICS', 'COMBINED MATHEMATICS')):
+    data = store.clean_data(nic, csv_results.read_ids(nic.encode()).records[0])
+    raw = dict(year='2026', stream=title, name='Student', indexNo='0012345',
+               district='COLOMBO', islandRank='21', districtRank='7', zScore='-0.1234',
+               subjectResults=[dict(subjectName=name, subjectResult=grade)
+                               for name, grade in zip((*subjects, core.SUBJECT), 'BCA')])
+    streams.fill_results(data, core.normalize_result(raw, nic, '2026')['values'])
+    return store.clean_data(nic, data)
+
+
+class CSVResultsTests(unittest.TestCase):
+    def test_column_a_only_header_bom_blanks_and_duplicates(self):
+        text = '\ufeff\nNIC No.,ignored\r\n"012345678v",Arts\r\n,123456789012\n012345678V\n1234-5678-9012'
+        rows = csv_results.read_ids(text.encode()).records
+        self.assertEqual([r['NIC'] for r in rows], ['012345678V', '123456789012'])
+        self.assertTrue(all(store.data_status(r) == 'pending' for r in rows))
+        self.assertEqual(csv_results.render(rows), csv_results.template())
+        rows = csv_results.read_ids('bad;ignore\n012345678X;ignore'.encode('utf-16')).records
+        self.assertEqual([r['NIC'] for r in rows], ['BAD', '012345678X'])
+
+    def test_empty_malformed_and_limits(self):
+        for value in (b'', b'IDs\n\n', b'ID\n"broken', b'\x00', b'\x80',
+                      b'1' * (core.MAX_UPLOAD_BYTES + 1), b'1\n' * (core.MAX_ROWS + 1)):
+            with self.subTest(size=len(value)), self.assertRaises(ValueError):
+                csv_results.read_ids(value)
+
+    def test_stream_tables_and_template_features(self):
+        cases = [('ARTS', 'Arts', ('GEOGRAPHY', 'DRAMA AND THEATRE')),
+                 ('NON', 'Maths', ('PHYSICS', 'COMBINED MATHEMATICS')),
+                 ('BIO SYSTEMS TECHNOLOGY', 'BST', ('SCIENCE FOR TECHNOLOGY', 'BST')),
+                 ('COMMERCE', 'Commerce', ('ECONOMICS', 'ACCOUNTING')),
+                 ('Engineering Technology', 'ET', ('SCIENCE FOR TECHNOLOGY', 'ET'))]
+        rows = [saved(str(100000000000 + i), title, subjects)
+                for i, (title, _, subjects) in enumerate(cases)]
+        output = csv_results.render(rows)
+        book = load_workbook(BytesIO(output))
+        self.assertEqual(book.sheetnames, ['Maths', 'Commerce', 'Arts', 'ET', 'BST', 'TOP RANK', 'SETTINGS'])
+        for record, (_, title, _) in zip(rows, cases):
+            sheet = book[title]
+            self.assertEqual(store.data_status(record), 'complete')
+            self.assertEqual(tuple(c.value for c in sheet[1]), streams.HEADERS)
+            self.assertEqual(sheet['A2'].data_type, 'f')
+            self.assertEqual([sheet[k+'2'].value for k in 'BCDEJKLM'],
+                             ['Student', record['NIC'], '0012345', 'A', 21, 7, 'Colombo', -0.1234])
+            if title in streams.DEFAULT_SUBJECTS:
+                self.assertEqual([sheet[k+'2'].data_type for k in 'FH'], ['f', 'f'])
+                self.assertEqual([sheet[k+'2'].value for k in 'GI'], ['C', 'B'])
+        self.assertEqual(book['Arts']['H2'].value, 'DRAMA AND THEATRE')
+        with ZipFile(BytesIO(output)) as actual, ZipFile(BytesIO(csv_results.template())) as original:
+            for key in original.namelist():
+                if key not in {f'xl/worksheets/sheet{i}.xml' for i in range(1, 6)}:
+                    self.assertEqual(actual.read(key), original.read(key), key)
+
+    def test_only_routed_valid_rows_export_in_csv_order(self):
+        pending = saved('100000000001', '')
+        self.assertEqual(store.data_status(pending), 'partial')
+        rows = [pending, saved('100000000002', 'NON STREAM'),
+                dict(saved('100000000003', 'ET'), _invalid=True),
+                saved('100000000004', 'Unknown'), saved('BAD', 'Arts')]
+        self.assertEqual([r['NIC'] for r in core.import_records(csv_results.render(rows))], ['100000000002'])
+        streams.fill_results(pending, {'Subject Stream': 'Physical Science'})
+        self.assertEqual([r['NIC'] for r in core.import_records(csv_results.render(rows))],
+                         ['100000000001', '100000000002'])
+
+    def test_unknown_stream_can_be_resolved_later(self):
+        record = saved('100000000005', 'UNKNOWN')
+        self.assertEqual(csv_results.render([record]), csv_results.template())
+        streams.fill_results(record, {'Subject Stream': 'NON'})
+        self.assertEqual(record['Subject Stream'], 'Maths')
+
+    def test_no_ict_and_literal_text(self):
+        record = saved('100000000005', 'NON', ('CHEMISTRY', 'PHYSICS', 'COMBINED MATHEMATICS'))
+        record['Student Name'] = '=1+1'
+        sheet = load_workbook(BytesIO(csv_results.render([record])))['Maths']
+        self.assertEqual(sheet['B2'].data_type, 's')
+        self.assertIsNone(sheet['E2'].value)
+        self.assertEqual(sheet['N2'].value, 'No ICT | CHEMISTRY (B)')
+
+    def test_table_expands_beyond_500(self):
+        record = saved('100000000000', 'NON')
+        output = csv_results.render([dict(record, NIC=str(100000000000+i)) for i in range(501)])
+        sheet = load_workbook(BytesIO(output))['Maths']
+        self.assertEqual(sheet.tables['tblMaths'].ref, 'A1:M502')
+        self.assertEqual(sheet.tables['tblMaths'].autoFilter.ref, 'A1:M502')
+        self.assertEqual(sheet['C502'].value, '100000000500')
+        self.assertEqual(sheet['A502'].value, sheet['A2'].value)
+        self.assertIn('C2:C502', [str(v.sqref) for v in sheet.data_validations.dataValidation])
+
+
+class CSVApiTests(unittest.TestCase):
+    setUp = test_web.AuthAndApiTests.setUp
+    signin = test_web.AuthAndApiTests.signin
+
+    def test_upload_and_publish(self):
+        self.signin(True)
+        response = self.client.post('/api/admin/files', files={'file': ('Class.CSV', b'012345678901\n')})
+        self.assertEqual(response.status_code, 200, response.text)
+        path, content, mime = self.blobs.put.call_args.args
+        self.assertEqual((content, mime), (csv_results.template(), server.XLSX_TYPE))
+        self.assertEqual(self.store.create_file.call_args.args[1], 'Class.xlsx')
+        self.assertEqual(self.store.create_file.call_args.args[-1][0]['NIC'], '012345678901')
+        file = dict(source_path=path, name='Class.xlsx', revision=1, excel_revision=0)
+        self.store.workbook_update.return_value.__enter__.return_value = (
+            file, [saved('012345678901', 'NON')], None)
+        server.publish_snapshot(self.store, self.blobs, self.file_id)
+        self.blobs.get.assert_not_called()
+        self.assertTrue(self.blobs.put.call_args.kwargs['overwrite'])
+        output = self.blobs.put.call_args.args[1]
+        self.assertEqual(load_workbook(BytesIO(output))['Maths']['C2'].value, '012345678901')
+
+    def test_partial_download_without_blob(self):
+        self.signin()
+        self.store.metadata.return_value = dict(source_path='uploads/id/csv-results.xlsx', name='Class.xlsx')
+        self.store.snapshot.return_value = ({}, [saved('012345678901', 'Arts'), {'NIC': '012345678902'}])
+        with patch.object(server, 'try_snapshot', return_value=False):
+            response = self.client.get(f'/api/files/{self.file_id}/excel')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('Class.xlsx', response.headers['content-disposition'])
+        self.assertEqual([r['NIC'] for r in core.import_records(response.content)], ['012345678901'])

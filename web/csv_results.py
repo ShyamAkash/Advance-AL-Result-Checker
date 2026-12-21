@@ -1,0 +1,153 @@
+"""Import a simple NIC list and build a fresh stream workbook from saved results."""
+import csv
+import re
+from copy import deepcopy
+from functools import lru_cache
+from io import BytesIO, StringIO
+from pathlib import Path
+from zipfile import ZipFile
+
+from lxml import etree
+
+from web import core, streams
+
+BLOB_NAME = 'csv-results.xlsx'
+HEADINGS = {'ID', 'IDS', 'IDNO', 'IDNUMBER', 'IDNUMBERS', 'NIC', 'NICS', 'NICNO',
+            'NICNUMBER', 'NICNUMBERS', 'NATIONALIDENTITYCARD', 'NATIONALIDENTITYCARDNUMBER'}
+
+
+def is_generated(file):
+    # Only the server selects the blob name. Uploaded Excel files use original.xlsx or .xlsm.
+    return file.get('source_path', '').endswith('/' + BLOB_NAME)
+
+
+@lru_cache(maxsize=1)
+def template():
+    return Path(__file__).with_name('al_results_2026.xlsx').read_bytes()
+
+
+def read_ids(content):
+    if len(content) > core.MAX_UPLOAD_BYTES:
+        raise ValueError('The CSV must be at most 3 MB.')
+    encoding = 'utf-16' if content.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
+    try:
+        text = content.decode(encoding)
+    except UnicodeDecodeError:
+        raise ValueError('Save the CSV as UTF-8 and upload it again.') from None
+    if '\x00' in text:
+        raise ValueError('Upload a CSV containing IDs in column A.')
+    first = next((line for line in StringIO(text, newline='') if line.strip()), '')
+    separator = re.search(r'[,;\t]', first)
+    delimiter = separator.group() if separator else ','
+    ids = {}
+    header_allowed = True
+    count = 0
+    try:
+        for row in csv.reader(StringIO(text, newline=''), delimiter=delimiter, strict=True):
+            if not row or not row[0].strip():
+                continue
+            if header_allowed:
+                header_allowed = False
+                if re.sub(r'[\s._-]', '', row[0]).upper() in HEADINGS:
+                    continue
+            nic = core.normalize_nic(row[0])
+            if not nic:
+                continue
+            if len(nic) > 128:
+                raise ValueError('Check column A. An ID is longer than 128 characters.')
+            count += 1
+            if count > core.MAX_ROWS:
+                raise ValueError(f'Import up to {core.MAX_ROWS:,} NICs at a time.')
+            ids[nic] = None
+    except csv.Error:
+        raise ValueError('Check the CSV formatting and quotation marks.') from None
+    if not ids:
+        raise ValueError('Enter NICs in column A of the CSV.')
+    records = [{**dict.fromkeys(streams.FIELDS, ''), 'NIC': nic, 'Subject Stream': '',
+                'Result Note': '', '_defaults': ''} for nic in ids]
+    return core.WorkbookImport(records, True)
+
+
+def _extend(archive, patches, title, xml, rows, last):
+    original = max(rows)
+    if last <= original:
+        return
+    sheet_data = xml.find('{*}sheetData')
+    # Structured references in the last blank row work unchanged in the new rows.
+    for number in range(original + 1, last + 1):
+        row = deepcopy(rows[original])
+        row.set('r', str(number))
+        for cell in row.findall('{*}c'):
+            cell.set('r', re.sub(r'\d+$', str(number), cell.get('r')))
+        sheet_data.append(row)
+        rows[number] = row
+    for node in xml.iterfind('.//*[@sqref]'):
+        node.set('sqref', re.sub(fr'(?<=[A-Z]){original}\b', str(last), node.get('sqref')))
+    for path in archive.namelist():
+        if not path.startswith('xl/tables/table') or not path.endswith('.xml'):
+            continue
+        table = etree.fromstring(archive.read(path))
+        if table.get('name') == 'tbl' + title:
+            for node in (table, table.find('{*}autoFilter')):
+                node.set('ref', f'A1:M{last}')
+            patches[path] = etree.tostring(table, encoding='utf-8')
+            return
+    raise ValueError(f'Missing Excel table for {title}.')
+
+
+def _extend_rank_filter(archive, patches, count):
+    # The template's dynamic array already uses structured references, but its
+    # filter and the corresponding hidden name end at row 5001.
+    if count <= 5000:
+        return
+    path, xml = core._worksheet_xml(archive, 'TOP RANK')
+    xml.find('{*}autoFilter').set('ref', f'A1:J{count + 1}')
+    xml.find('{*}ignoredErrors/{*}ignoredError').set('sqref', f'A2:J{count + 1}')
+    patches[path] = etree.tostring(xml, encoding='utf-8')
+    book = etree.fromstring(archive.read('xl/workbook.xml'))
+    for name in book.findall('{*}definedNames/{*}definedName'):
+        if name.get('name') == '_xlnm._FilterDatabase' and name.text.startswith("'TOP RANK'!"):
+            name.text = f"'TOP RANK'!$A$1:$J${count + 1}"
+    patches['xl/workbook.xml'] = etree.tostring(book, encoding='utf-8')
+
+
+def render(records):
+    """Rebuild on each revision so late results land in CSV order without stale rows."""
+    grouped = {name: [] for name in streams.STREAMS.values()}
+    for record in records:
+        title = streams.stream_name(record.get('Subject Stream'))
+        if title and not record.get('_invalid') and core.valid_nic(record['NIC']):
+            grouped[title].append(record)
+    patches = {}
+    with ZipFile(BytesIO(template())) as archive:
+        for title, group in grouped.items():
+            if not group:
+                continue
+            path, xml = core._worksheet_xml(archive, title)
+            rows, _, write = core._sheet_writer(xml)
+            _extend(archive, patches, title, xml, rows, len(group) + 1)
+            defaults = streams.DEFAULT_SUBJECTS.get(title, ())
+            last_column = 'M'
+            for number, record in enumerate(group, 2):
+                # Match by subject even when an earlier partial response lacked a stream.
+                data = core._stream_record([''] * 14, title, streams.DEFAULT_SUBJECTS, ())
+                data['NIC'] = record['NIC']
+                streams.fill_results(data, record)
+                for col, field in enumerate(streams.FIELDS, 2):
+                    value = data[field]
+                    if not value or (defaults and col in (6, 8) and value == defaults[(col-6)//2]):
+                        continue
+                    write(number, col, value, numeric=core._stream_numeric(col, value))
+                if data['Result Note']:
+                    last_column = 'N'
+                    write(number, 14, data['Result Note'])
+            xml.find('{*}dimension').set('ref', f'A1:{last_column}{max(rows)}')
+            patches[path] = etree.tostring(xml, encoding='utf-8')
+        if not patches:
+            return template()
+        _extend_rank_filter(archive, patches, sum(map(len, grouped.values())))
+        output = BytesIO()
+        with ZipFile(output, 'w') as result:
+            for entry in archive.infolist():
+                result.writestr(entry, patches[entry.filename] if entry.filename in patches else archive.read(entry))
+        return output.getvalue()

@@ -35,7 +35,7 @@
 <section id="files-view">
 <header class="section-head"><h1 id="page-title">Files</h1><label id="admin-settings" class="setting" hidden><input id="official-page-enabled" type="checkbox">Official page</label></header>
 <div class="file-tabs"><button id="active-files" class="plain active" aria-pressed="true">In progress</button><button id="completed-files" class="plain" aria-pressed="false">Completed</button></div>
-<form id="upload-form" class="upload" hidden><input id="file" type="file" accept=".xlsx,.xlsm" required aria-label="Excel file"><input id="year" type="number" min="1900" max="2099" aria-label="Exam year" required><button id="upload" type="submit">Upload</button></form>
+<form id="upload-form" class="upload" hidden><input id="file" type="file" accept=".csv,.xlsx,.xlsm" required aria-label="CSV or Excel file"><input id="year" type="number" min="1900" max="2099" aria-label="Exam year" required><button id="upload" type="submit">Upload</button></form>
 <div class="table-wrap"><table class="file-table"><thead><tr><th>File</th><th>Progress</th><th>Status</th><th></th></tr></thead><tbody id="files-body"></tbody></table><p id="empty" hidden>No files.</p></div>
 </section>
 <section id="work-view" hidden>

@@ -53,13 +53,13 @@ def clean_data(nic: str, data: dict | None = None):
 
 def required_fields(data):
     if 'Subject 1' in data:
-        return (*streams.RESULT_FIELDS, 'Student Name', 'Subject 1', 'Subject 2')
+        return (*streams.RESULT_FIELDS, 'Student Name', 'Subject 1', 'Subject 2', 'Subject Stream')
     return TEMPLATE_RESULTS if 'Index Number' in data else COLUMNS[1:]
 
 
 def data_status(data):
     fields = required_fields(data)
-    if streams.no_ict(data) or all(data.get(column) for column in fields):
+    if (streams.no_ict(data) and data.get('Subject Stream')) or all(data.get(column) for column in fields):
         return 'complete'
     progress = streams.RESULT_FIELDS if 'Subject 1' in data else fields
     return 'partial' if any(data.get(column) for column in progress) else 'pending'
