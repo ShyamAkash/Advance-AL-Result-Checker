@@ -70,16 +70,26 @@ class WorkbookImport:
     has_title_row: bool
 
 
-def _stream_record(row, stream, defaults):
+def _stream_record(row, stream, defaults, formula_slots):
     record = dict(zip(streams.FIELDS, map(text, row[1:13])))
     record['NIC'] = normalize_nic(row[2])
     record['Subject Stream'] = stream
     for slot, default in enumerate(defaults.get(stream, ()), 1):
         label = f'Subject {slot}'
-        record[label] = record[label] or default
-    if text(row[13]).casefold() == INVALID_ID.casefold():
+        if not record[label] or str(slot) in formula_slots:
+            record[label] = default
+            record['_defaults'] = record.get('_defaults', '') + str(slot)
+    record.setdefault('_defaults', '')
+    record['Result Note'] = text(row[13])
+    if INVALID_ID.casefold() in record['Result Note'].casefold().split(' | '):
         record['_invalid'] = True
     return record
+
+
+def _formula_slots(row):
+    # Only the two subject defaults may be replaced by a different official subject.
+    return ''.join(str(slot) for slot, letter in enumerate(('F', 'H'), 1)
+                   if row.find(f"{{*}}c[@r='{letter}{row.get('r')}']/{{*}}f") is not None)
 
 
 def _import_streams(book, sheets, content):
@@ -91,10 +101,11 @@ def _import_streams(book, sheets, content):
             stream = streams.STREAMS[sheet.title.casefold()]
             _, xml = _worksheet_xml(archive, sheet.title)
             merges = _merged_ranges(xml)
+            rows = {int(row.get('r')): row for row in xml.find('{*}sheetData')}
             for number, row in streams.student_rows(sheet):
                 if any(a <= 14 and c >= 2 and b <= number <= d for a, b, c, d in merges):
                     raise ValueError(f'Unmerge result cells in {sheet.title} row {number}.')
-                record = _stream_record(row, stream, defaults)
+                record = _stream_record(row, stream, defaults, _formula_slots(rows[number]))
                 nic = record['NIC']
                 if valid_nic(nic) and seen.setdefault(nic, stream) != stream:
                     raise ValueError(f'{stream} row {number} repeats a NIC from {seen[nic]}. Check the stream.')
@@ -184,11 +195,7 @@ def normalize_result(data: dict, nic: str, exam_year: str) -> dict:
               for item in data.get('studentInfo') or [] if isinstance(item, dict)}
     def field(key, label):
         return text(data.get(key)) or extras.get(label.lower(), '')
-    grade = ''
-    for item in data.get('subjectResults') or []:
-        if isinstance(item, dict) and subject_key(text(item.get('subjectName'))) in {subject_key(SUBJECT), 'ICT'}:
-            grade = text(item.get('subjectResult'))
-            break
+    grade, subjects, no_ict = streams.read_subjects(data.get('subjectResults') or [])
     values = {
         'NIC': nic, 'Student Name': field('name', 'Name'),
         'District Rank': field('districtRank', 'District Rank'),
@@ -196,7 +203,7 @@ def normalize_result(data: dict, nic: str, exam_year: str) -> dict:
         'Z-Score': field('zScore', 'Z-Score'),
         'Subject Stream': field('stream', 'Subject Stream'), 'ICT Grade': grade,
     }
-    if not any(values[column] for column in COLUMNS[1:]):
+    if not any(values[column] for column in COLUMNS[1:]) and not any(mark for _, mark in subjects):
         raise ValueError('No readable student result was returned. Complete a fresh CAPTCHA and retry.')
     index_number = field('indexNo', 'Index Number') or text(data.get('indexNumber')) or text(data.get('index'))
     if index_number:
@@ -204,7 +211,9 @@ def normalize_result(data: dict, nic: str, exam_year: str) -> dict:
     district = field('district', 'District') or field('districtName', 'District Name') or extras.get('exam district', '')
     if district:
         values['District'] = district.title() if district.isupper() else district
-    for slot, (name, mark) in enumerate(streams.other_subjects(data.get('subjectResults') or [])[:2], 1):
+    if no_ict:
+        values['Result Note'] = streams.NO_ICT
+    for slot, (name, mark) in enumerate(subjects[:3], 1):
         values[f'Subject {slot}'] = name
         values[f'Mark {slot}'] = mark
     missing = [column for column in COLUMNS[1:] if not values[column]]
@@ -300,21 +309,28 @@ def _update_streams(content, sheets, values, defaults):
                 record = values.get(nic)
                 if record is None:
                     continue
+                replace_defaults = set()
                 if record.get('_invalid') or not valid_nic(nic):
-                    changes = [(14, INVALID_ID)]
+                    changes = [(14, streams.append_note(text(row[13]), INVALID_ID))]
                 else:
                     # Keep user-entered subject order, including manually reordered subjects.
                     stream = streams.STREAMS[sheet.title.casefold()]
-                    original = _stream_record(row, stream, defaults)
-                    filled = streams.fill_results(original, record)
+                    original = _stream_record(row, stream, defaults, _formula_slots(rows[number]))
+                    filled = streams.fill_results(original.copy(), record)
+                    for slot, col in ((1, 6), (2, 8)):
+                        field = f'Subject {slot}'
+                        if str(slot) in original.get('_defaults', '') and filled[field] != original[field]:
+                            replace_defaults.add(col)
                     changes = [(col, filled[key]) for col, key in enumerate(streams.FIELDS, 2) if col != 3]
+                    changes.append((14, filled['Result Note']))
                 for col, value in changes:
-                    if not value or text(row[col-1]):
+                    previous = text(row[col-1])
+                    if not value or previous == value or (previous and col != 14 and col not in replace_defaults):
                         continue
                     address = get_column_letter(col) + str(number)
                     if merged(col, number):
                         raise ValueError(f'Unmerge {sheet.title} cell {address}.')
-                    if rows[number].find(f"{{*}}c[@r='{address}']/{{*}}f") is not None:
+                    if col not in replace_defaults and rows[number].find(f"{{*}}c[@r='{address}']/{{*}}f") is not None:
                         continue
                     numeric = (col in (10, 11) and re.fullmatch(r'[0-9]{1,10}', text(value)) or
                                col == 13 and re.fullmatch(r'-?[0-9]{1,3}(?:\.[0-9]{1,10})?', text(value)))

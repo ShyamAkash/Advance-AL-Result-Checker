@@ -41,7 +41,13 @@ def clean_data(nic: str, data: dict | None = None):
     data = data or {}
     columns = [*COLUMNS, 'Index Number'] if 'Index Number' in data else COLUMNS
     if 'Subject 1' in data:
-        columns = (*streams.FIELDS, 'Subject Stream')
+        columns = (*streams.FIELDS, 'Subject Stream', 'Result Note', '_defaults')
+        if '_defaults' not in data:
+            # Rows imported before subject overrides had no source metadata.
+            defaults = streams.DEFAULT_SUBJECTS.get(data.get('Subject Stream'), ())
+            slots = ''.join(str(i) for i, label in enumerate(defaults, 1)
+                            if data.get(f'Subject {i}') == label and not data.get(f'Mark {i}'))
+            data = {**data, '_defaults': slots}
     return {column: nic if column == 'NIC' else str(data.get(column) or '').strip()[:32000] for column in columns}
 
 
@@ -53,7 +59,7 @@ def required_fields(data):
 
 def data_status(data):
     fields = required_fields(data)
-    if all(data.get(column) for column in fields):
+    if streams.no_ict(data) or all(data.get(column) for column in fields):
         return 'complete'
     progress = streams.RESULT_FIELDS if 'Subject 1' in data else fields
     return 'partial' if any(data.get(column) for column in progress) else 'pending'
@@ -162,7 +168,7 @@ class PostgresStore(MonitoringStore):
                     VALUES (%s,%s,%s,%s,%s,%s,%s)''',
                     [(item['id'], file_id, nic, item['position'], Jsonb(item['data']),
                       'invalid' if nic in invalid_ids else data_status(item['data']),
-                      'Invalid NIC.' if nic in invalid_ids else '') for nic, item in items.items()])
+                      'Invalid NIC.' if nic in invalid_ids else item['data'].get('Result Note', '')) for nic, item in items.items()])
                 cur.executemany('INSERT INTO result_file_rows(file_id,ordinal,nic) VALUES (%s,%s,%s)',
                                 [(file_id, i, key) for i, key in enumerate(row_keys)])
         return self.get_file(file_id)
@@ -205,7 +211,7 @@ class PostgresStore(MonitoringStore):
                 'saved': """ AND EXISTS (
                     SELECT 1 FROM jsonb_each_text(
                         CASE WHEN data ? 'Subject 1'
-                             THEN data - 'NIC' - 'Student Name' - 'Subject Stream' - 'Subject 1' - 'Subject 2'
+                             THEN data - 'NIC' - 'Student Name' - 'Subject Stream' - 'Subject 1' - 'Subject 2' - '_defaults'
                              WHEN data ? 'Index Number' THEN data - 'NIC' - 'Student Name'
                              ELSE data - 'NIC' END
                     ) AS field WHERE field.value<>''
@@ -342,6 +348,8 @@ class PostgresStore(MonitoringStore):
             status = 'invalid' if invalid else 'error' if error else data_status(data)
             fields = required_fields(data)
             note = 'Invalid NIC.' if invalid else error or ('Missing: ' + ', '.join(c for c in fields if not data[c]) if status=='partial' else '')
+            if status == 'complete':
+                note = data.get('Result Note', '')
             updated = conn.execute('''UPDATE result_items SET data=%s,status=%s,note=%s,attempts=attempts+1,
                 lease_owner=NULL,lease_token=NULL,lease_until=NULL,
                 next_attempt_at=clock_timestamp()+(%s * interval '1 second'),updated_at=clock_timestamp()

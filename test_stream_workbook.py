@@ -102,3 +102,50 @@ class StreamWorkbookTests(unittest.TestCase):
         book['Maths']['C2'] = book['ET']['C3'] = '912345678V'
         with self.assertRaisesRegex(ValueError, 'ET row 3'):
             core.import_workbook(save(book))
+
+    def test_unlisted_subject_replaces_only_the_unmatched_default(self):
+        book = template()
+        book['Maths']['C2'] = '912345678V'
+        raw = save(book)
+        record = core.import_records(raw)[0]
+        result = core.normalize_result({'year': 2026, 'subjectResults': [
+            {'subjectName': 'Applied Subject (Theory)', 'subjectResult': 'C'},
+            {'subjectName': 'COMBINED MATHEMATICS', 'subjectResult': 'S'},
+            {'subjectName': core.SUBJECT, 'subjectResult': 'B'},
+        ]}, record['NIC'], '2026')['values']
+        streams.fill_results(record, result)
+        sheet = load_workbook(BytesIO(core.update_workbook(raw, [record])))['Maths']
+        self.assertEqual([sheet.cell(2, i).value for i in range(5, 10)],
+                         ['B', '=SETTINGS!J2', 'S', 'Applied Subject (Theory)', 'C'])
+        self.assertIsNone(sheet['N2'].value)
+
+    def test_non_ict_third_subject_survives_save_download_and_reimport(self):
+        book = template()
+        book['Arts']['C2'] = '912345678V'
+        book['Arts']['N2'] = 'Existing note'
+        raw = save(book)
+        data = clean_data('912345678V', core.import_records(raw)[0])
+        subjects = [('GENERAL ENGLISH', 'A'), ('ECONOMICS', 'B'), ('HISTORY', 'A'),
+                    ('COMMON GENERAL TEST', '68'), ('French (Advanced)', 'C')]
+        result = core.normalize_result({'year': 2026, 'subjectResults': [
+            {'subjectName': name, 'subjectResult': grade} for name, grade in subjects
+        ]}, data['NIC'], '2026')['values']
+        streams.fill_results(data, result)
+        saved = clean_data(data['NIC'], data)
+        self.assertEqual(data_status(saved), 'complete')
+        output = core.update_workbook(raw, [saved])
+        sheet = load_workbook(BytesIO(output))['Arts']
+        self.assertEqual([sheet.cell(2, i).value for i in range(5, 10)],
+                         [None, 'Economics', 'B', 'HISTORY', 'A'])
+        self.assertEqual(sheet['N2'].value, 'Existing note | No ICT | French (Advanced) (C)')
+        self.assertEqual(data_status(core.import_records(output)[0]), 'complete')
+        self.assertEqual(core.update_workbook(output, [saved]), output)
+
+    def test_unconfirmed_ict_absence_does_not_mark_row_complete(self):
+        subjects = [('ECONOMICS', 'B'), ('PHYSICS', 'A'), ('GENERAL ENGLISH', 'C')]
+        for entries in (subjects, subjects + [('ECONOMICS', 'B')],
+                        subjects + [('CHEMISTRY', 'S'), (core.SUBJECT, '')]):
+            values = core.normalize_result({'year': 2026, 'subjectResults': [
+                {'subjectName': name, 'subjectResult': grade} for name, grade in entries
+            ]}, '912345678V', '2026')['values']
+            self.assertNotIn('Result Note', values)
