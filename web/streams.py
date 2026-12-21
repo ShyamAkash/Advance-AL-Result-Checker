@@ -125,6 +125,8 @@ def fill_results(data, result):
     for field in ('Student Name', 'Index Number', 'ICT Grade', 'Island Rank', 'District Rank', 'District', 'Z-Score'):
         if not data.get(field) and result.get(field):
             data[field] = str(result[field]).strip()[:32000]
+            if field == 'Student Name' and '_csv_district' in data:
+                data[field] = data[field].title()
 
     note = append_note(data.get('Result Note', ''), result.get('Result Note', ''))
     subjects = {}

@@ -21,6 +21,58 @@ def saved(nic, title, subjects=('PHYSICS', 'COMBINED MATHEMATICS')):
 
 
 class CSVResultsTests(unittest.TestCase):
+    def test_roster_imports_only_nic_and_district(self):
+        raw = (b'source_code,id,first_name,last_name,id_number,phone_number,whatsapp_number,telegram_number,district,school\n'
+               b'123,12345,Ignored,Names,012345678901,111,222,333, Galle ,Unused\n'
+               b'123,12346,Ignored,Names,,444,555,666,Kandy,Unused\n'
+               b',12347,Ignored,Names,123456789V,777,888,999,Matara,Unused\n')
+        rows = csv_results.read_ids(raw).records
+        self.assertEqual([r['NIC'] for r in rows], ['012345678901', '123456789V'])
+        self.assertEqual([r['District'] for r in rows], ['Galle', 'Matara'])
+        for row in rows:
+            self.assertEqual({v for v in row.values() if v}, {row['NIC'], row['District']})
+            self.assertEqual(store.data_status(store.clean_data(row['NIC'], row)), 'pending')
+        record = store.clean_data(rows[0]['NIC'], rows[0])
+        result = saved(record['NIC'], 'NON')
+        result['Student Name'] = 'A. B. kAMAL DE SILVA'
+        streams.fill_results(record, result)
+        self.assertEqual(record['Student Name'], 'A. B. Kamal De Silva')
+        self.assertEqual(store.data_status(record), 'complete')
+        record = store.clean_data(record['NIC'], record)
+        output = csv_results.render([record, dict(rows[1], _invalid=True)])
+        sheet = load_workbook(BytesIO(output))['Maths']
+        self.assertEqual([sheet[k].value for k in ('B2', 'C2', 'L2')],
+                         ['A. B. Kamal De Silva', '012345678901', 'Galle'])
+        self.assertEqual([sheet[k].value for k in ('C3', 'L3', 'N3')],
+                         ['123456789V', 'Matara', 'Invalid ID'])
+        self.assertEqual(sheet['L3'].fill.fgColor.rgb, 'FFFFC7CE')
+
+    def test_reordered_roster_and_district_fallback(self):
+        raw = ('\ufeffDistrict;id;ID_NUMBER;first_name\n'
+               ';10000;012345678901;Ignored\n'
+               'Kandy;10001;012345678901;Ignored\n'
+               'Galle;10002;012345678901;Ignored\n'
+               ';10003;123456789V;Ignored\n')
+        a, b = csv_results.read_ids(raw.encode()).records
+        self.assertEqual(a['District'], 'Kandy')
+        streams.fill_results(b, {'Subject Stream': 'Commerce', 'District': 'Colombo',
+                                 'Student Name': 'EXAMPLE NAME'})
+        sheet = load_workbook(BytesIO(csv_results.render([b])))['Commerce']
+        self.assertEqual(sheet['L2'].value, 'Colombo')
+        self.assertEqual(sheet['B2'].value, 'Example Name')
+
+    def test_roster_does_not_fall_back_to_internal_id(self):
+        for header in (b'source_code,id,district', b'id,id_number,id_number,district',
+                       b'id_number,district,district'):
+            with self.subTest(header=header), self.assertRaises(ValueError):
+                csv_results.read_ids(header + b'\n123,123456789012,Kandy\n')
+
+    def test_simple_two_column_csv(self):
+        for header in (b'', b'NIC,District\n'):
+            row, = csv_results.read_ids(header + b'012345678901,Galle\n').records
+            self.assertEqual(row['District'], 'Galle')
+            self.assertEqual(store.data_status(row), 'pending')
+
     def test_column_a_only_header_bom_blanks_and_duplicates(self):
         text = '\ufeff\nNIC No.,ignored\r\n"012345678v",Arts\r\n,123456789012\n012345678V\n1234-5678-9012'
         rows = csv_results.read_ids(text.encode()).records

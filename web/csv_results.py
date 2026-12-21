@@ -1,4 +1,4 @@
-"""Import a simple NIC list and build a fresh stream workbook from saved results."""
+"""Import roster or NIC list CSVs and build a stream workbook from saved results."""
 import csv
 import re
 from copy import deepcopy
@@ -28,6 +28,23 @@ def template():
     return Path(__file__).with_name('al_results_2026.xlsx').read_bytes()
 
 
+def _columns(row):
+    """Prefer the roster's id_number over the unrelated internal id."""
+    labels = [re.sub(r'[\s._-]', '', cell).upper() for cell in row]
+    district = labels.index('DISTRICT') if 'DISTRICT' in labels else None
+    if labels.count('DISTRICT') > 1 or labels.count('IDNUMBER') > 1:
+        raise ValueError('Use a single id_number column and a single district column.')
+    if 'IDNUMBER' in labels:
+        return labels.index('IDNUMBER'), district, True
+    if {'SOURCECODE', 'FIRSTNAME', 'LASTNAME', 'PHONENUMBER'} & set(labels):
+        raise ValueError('The roster is missing id_number. The internal id cannot be used as a NIC.')
+    if labels[0] in HEADINGS:
+        return 0, district, True
+    if district is not None:
+        raise ValueError('Include an id_number or NIC heading for the ID column.')
+    return 0, 1 if len(row) == 2 else None, False
+
+
 def read_ids(content):
     if len(content) > core.MAX_UPLOAD_BYTES:
         raise ValueError('The CSV must be at most 3 MB.')
@@ -42,31 +59,38 @@ def read_ids(content):
     separator = re.search(r'[,;\t]', first)
     delimiter = separator.group() if separator else ','
     ids = {}
-    header_allowed = True
+    id_col = district_col = None
     count = 0
     try:
         for row in csv.reader(StringIO(text, newline=''), delimiter=delimiter, strict=True):
-            if not row or not row[0].strip():
+            if not row or not any(cell.strip() for cell in row):
                 continue
-            if header_allowed:
-                header_allowed = False
-                if re.sub(r'[\s._-]', '', row[0]).upper() in HEADINGS:
+            if id_col is None:
+                id_col, district_col, header = _columns(row)
+                if header:
                     continue
-            nic = core.normalize_nic(row[0])
+            if id_col >= len(row):
+                continue
+            nic = core.normalize_nic(row[id_col])
             if not nic:
                 continue
             if len(nic) > 128:
-                raise ValueError('Check column A. An ID is longer than 128 characters.')
+                raise ValueError('Check the ID column. An ID is longer than 128 characters.')
+            district = row[district_col].strip() if district_col is not None and district_col < len(row) else ''
+            if len(district) > 128:
+                raise ValueError('Check the district column. A district is longer than 128 characters.')
             count += 1
             if count > core.MAX_ROWS:
                 raise ValueError(f'Import up to {core.MAX_ROWS:,} NICs at a time.')
-            ids[nic] = None
+            # Keep the first nonblank district without moving duplicate IDs.
+            ids[nic] = ids.get(nic) or district
     except csv.Error:
         raise ValueError('Check the CSV formatting and quotation marks.') from None
     if not ids:
-        raise ValueError('Enter NICs in column A of the CSV.')
+        raise ValueError('Enter NICs in the id_number column or upload a NIC list.')
     records = [{**dict.fromkeys(streams.FIELDS, ''), 'NIC': nic, 'Subject Stream': '',
-                'Result Note': '', '_defaults': ''} for nic in ids]
+                'District': district, '_csv_district': district, 'Result Note': '', '_defaults': ''}
+               for nic, district in ids.items()]
     return core.WorkbookImport(records, True)
 
 
@@ -133,9 +157,9 @@ def _invalid_style(archive, patches):
     return str(len(formats) - 1)
 
 
-def _write_invalid(rows, write, number, nic, style):
+def _write_invalid(rows, write, number, record, style):
     # Keep the Count and subject formulas. They display blanks without a name.
-    values = {3: nic, 14: core.INVALID_ID}
+    values = {3: record['NIC'], 12: record.get('_csv_district', ''), 14: core.INVALID_ID}
     for col in range(2, 15):
         if col not in (6, 8):
             write(number, col, values.get(col, ''))
@@ -149,7 +173,7 @@ def render(records):
     invalid = []
     for record in records:
         if record.get('_invalid') or not core.valid_nic(record['NIC']):
-            invalid.append(record['NIC'])
+            invalid.append(record)
             continue
         title = streams.stream_name(record.get('Subject Stream'))
         if title:
@@ -170,6 +194,7 @@ def render(records):
                 data = core._stream_record([''] * 14, title, streams.DEFAULT_SUBJECTS, ())
                 data['NIC'] = record['NIC']
                 streams.fill_results(data, record)
+                data['Student Name'] = data['Student Name'].title()
                 for col, field in enumerate(streams.FIELDS, 2):
                     value = data[field]
                     if not value or (defaults and col in (6, 8) and value == defaults[(col-6)//2]):
@@ -181,8 +206,8 @@ def render(records):
             if extra:
                 last_column = 'N'
                 style = _invalid_style(archive, patches)
-                for number, nic in enumerate(extra, len(group) + 2):
-                    _write_invalid(rows, write, number, nic, style)
+                for number, record in enumerate(extra, len(group) + 2):
+                    _write_invalid(rows, write, number, record, style)
             xml.find('{*}dimension').set('ref', f'A1:{last_column}{max(rows)}')
             patches[path] = etree.tostring(xml, encoding='utf-8')
         if not patches:

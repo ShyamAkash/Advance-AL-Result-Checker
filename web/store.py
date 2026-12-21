@@ -42,6 +42,8 @@ def clean_data(nic: str, data: dict | None = None):
     columns = [*COLUMNS, 'Index Number'] if 'Index Number' in data else COLUMNS
     if 'Subject 1' in data:
         columns = (*streams.FIELDS, 'Subject Stream', 'Result Note', '_defaults')
+        if '_csv_district' in data:
+            columns = (*columns, '_csv_district')
         if '_defaults' not in data:
             # Rows imported before subject overrides had no source metadata.
             defaults = streams.DEFAULT_SUBJECTS.get(data.get('Subject Stream'), ())
@@ -62,7 +64,9 @@ def data_status(data):
     if (streams.no_ict(data) and data.get('Subject Stream')) or all(data.get(column) for column in fields):
         return 'complete'
     progress = streams.RESULT_FIELDS if 'Subject 1' in data else fields
-    return 'partial' if any(data.get(column) for column in progress) else 'pending'
+    # A supplied district is roster data, not a saved exam result.
+    return 'partial' if any(data.get(column) for column in progress
+                            if column != 'District' or not data.get('_csv_district')) else 'pending'
 
 
 FILE_SUMMARY = '''
@@ -211,10 +215,11 @@ class PostgresStore(MonitoringStore):
                 'saved': """ AND EXISTS (
                     SELECT 1 FROM jsonb_each_text(
                         CASE WHEN data ? 'Subject 1'
-                             THEN data - 'NIC' - 'Student Name' - 'Subject Stream' - 'Subject 1' - 'Subject 2' - '_defaults'
+                             THEN data - 'NIC' - 'Student Name' - 'Subject Stream' - 'Subject 1' - 'Subject 2' - '_defaults' - '_csv_district'
                              WHEN data ? 'Index Number' THEN data - 'NIC' - 'Student Name'
                              ELSE data - 'NIC' END
                     ) AS field WHERE field.value<>''
+                        AND (field.key <> 'District' OR COALESCE(data->>'_csv_district', '') = '')
                 )""",
             }
             condition = filters[view]

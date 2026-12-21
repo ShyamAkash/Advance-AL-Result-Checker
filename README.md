@@ -31,7 +31,9 @@ The required Neon and Blob credentials were not available in the implementation 
 
 ## Input and migration
 
-For an ID list, upload a UTF-8 CSV with one NIC per line in column A. An ID or NIC heading is optional. Keep leading zeros and avoid scientific notation. The importer ignores other columns, blank IDs and repeated NICs. The limits are 3 MB and 10,000 student rows.
+For a roster CSV, keep the header row. The importer reads only `id_number` and `district`, even if the columns move. It ignores the internal `id`, names, contact details and all other fields. Student names come from exam results and appear in title case in column B. The supplied district goes in column L, including on invalid ID rows. If the district is blank, the result can supply it.
+
+Simple UTF-8 CSV lists also work with a NIC in column A and an optional district in column B. An ID or NIC heading is optional. Keep leading zeros and avoid scientific notation. Blank IDs are skipped. Repeated NICs use the first nonblank district. The limits are 3 MB and 10,000 student rows.
 
 CSV uploads produce only an .xlsx workbook using the 2026 template. Results are grouped by stream in CSV order on Maths (including NON), Commerce, Arts, ET and BST. TOP RANK and SETTINGS are preserved. Invalid IDs appear below the Maths results in light red rows with the ID in column C and `Invalid ID` in column N. Pending IDs and results with unrecognized streams stay in Data under All NICs until a supported stream is available. The database retains the list. Blob stores the generated workbook. No schema change is required.
 
