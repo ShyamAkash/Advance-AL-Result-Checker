@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 
+from web import streams
 from lxml import etree
 from openpyxl import Workbook, load_workbook
 from openpyxl.utils.cell import range_boundaries, get_column_letter
@@ -44,11 +45,13 @@ def valid_nic(value: str) -> bool:
     return bool(re.fullmatch(r'(?:[0-9]{12}|[0-9]{9}[VX])', value))
 
 
-def _worksheet_xml(archive):
+def _worksheet_xml(archive, title=None):
     parser = etree.XMLParser(resolve_entities=False, no_network=True)
     ns = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
     workbook = etree.fromstring(archive.read('xl/workbook.xml'), parser)
-    sheet_id = workbook.find('s:sheets/s:sheet', ns).get(
+    sheets = workbook.findall('s:sheets/s:sheet', ns)
+    selected = sheets[0] if title is None else next(sheet for sheet in sheets if sheet.get('name') == title)
+    sheet_id = selected.get(
         '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id')
     relationships = etree.fromstring(archive.read('xl/_rels/workbook.xml.rels'), parser)
     target = next(item.get('Target') for item in relationships if item.get('Id') == sheet_id)
@@ -67,6 +70,42 @@ class WorkbookImport:
     has_title_row: bool
 
 
+def _stream_record(row, stream, defaults):
+    record = dict(zip(streams.FIELDS, map(text, row[1:13])))
+    record['NIC'] = normalize_nic(row[2])
+    record['Subject Stream'] = stream
+    for slot, default in enumerate(defaults.get(stream, ()), 1):
+        label = f'Subject {slot}'
+        record[label] = record[label] or default
+    if text(row[13]).casefold() == INVALID_ID.casefold():
+        record['_invalid'] = True
+    return record
+
+
+def _import_streams(book, sheets, content):
+    defaults = streams.defaults(book)
+    seen = {}
+    records = []
+    with ZipFile(BytesIO(content)) as archive:
+        for sheet in sheets:
+            stream = streams.STREAMS[sheet.title.casefold()]
+            _, xml = _worksheet_xml(archive, sheet.title)
+            merges = _merged_ranges(xml)
+            for number, row in streams.student_rows(sheet):
+                if any(a <= 14 and c >= 2 and b <= number <= d for a, b, c, d in merges):
+                    raise ValueError(f'Unmerge result cells in {sheet.title} row {number}.')
+                record = _stream_record(row, stream, defaults)
+                nic = record['NIC']
+                if valid_nic(nic) and seen.setdefault(nic, stream) != stream:
+                    raise ValueError(f'{stream} row {number} repeats a NIC from {seen[nic]}. Check the stream.')
+                records.append(record)
+                if len(records) > MAX_ROWS:
+                    raise ValueError(f'Import up to {MAX_ROWS:,} students at a time.')
+    if not records:
+        raise ValueError('Enter student NICs in column C, starting in row 2 of a stream sheet.')
+    return WorkbookImport(records, True)
+
+
 def import_workbook(content: bytes) -> WorkbookImport:
     if len(content) > MAX_UPLOAD_BYTES:
         raise ValueError('The workbook must be smaller than 3 MB.')
@@ -80,6 +119,9 @@ def import_workbook(content: bytes) -> WorkbookImport:
     except (BadZipFile, KeyError, OSError) as exc:
         raise ValueError('Upload an .xlsx or .xlsm workbook.') from exc
     try:
+        stream_sheets = streams.sheets(book)
+        if stream_sheets:
+            return _import_streams(book, stream_sheets, content)
         records = []
         sheet = book.worksheets[0]
         first = next(sheet.iter_rows(min_row=1, max_row=1, max_col=13, values_only=True))
@@ -124,7 +166,7 @@ def text(value) -> str:
 
 
 def subject_key(value: str) -> str:
-    return re.sub(r'[^A-Z0-9]+', ' ', value.upper().replace('&', ' AND ')).strip()
+    return streams.subject_key(value)
 
 
 def normalize_result(data: dict, nic: str, exam_year: str) -> dict:
@@ -144,7 +186,7 @@ def normalize_result(data: dict, nic: str, exam_year: str) -> dict:
         return text(data.get(key)) or extras.get(label.lower(), '')
     grade = ''
     for item in data.get('subjectResults') or []:
-        if isinstance(item, dict) and subject_key(text(item.get('subjectName'))) == subject_key(SUBJECT):
+        if isinstance(item, dict) and subject_key(text(item.get('subjectName'))) in {subject_key(SUBJECT), 'ICT'}:
             grade = text(item.get('subjectResult'))
             break
     values = {
@@ -159,6 +201,12 @@ def normalize_result(data: dict, nic: str, exam_year: str) -> dict:
     index_number = field('indexNo', 'Index Number') or text(data.get('indexNumber')) or text(data.get('index'))
     if index_number:
         values['Index Number'] = index_number
+    district = field('district', 'District') or field('districtName', 'District Name') or extras.get('exam district', '')
+    if district:
+        values['District'] = district.title() if district.isupper() else district
+    for slot, (name, mark) in enumerate(streams.other_subjects(data.get('subjectResults') or [])[:2], 1):
+        values[f'Subject {slot}'] = name
+        values[f'Mark {slot}'] = mark
     missing = [column for column in COLUMNS[1:] if not values[column]]
     return {'values': values, 'status': 'partial' if missing else 'complete',
             'note': 'Unavailable: ' + ', '.join(missing) if missing else ''}
@@ -194,8 +242,103 @@ def export_workbook(rows: list[dict]) -> bytes:
     return output.getvalue()
 
 
+def _sheet_writer(sheet):
+    ns = {'s': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+    tag = lambda name: '{'+ns['s']+'}'+name
+    data = sheet.find('s:sheetData', ns)
+    rows = {int(row.get('r')): row for row in data}
+    merges = _merged_ranges(sheet)
+
+    def merged(column, row):
+        return any(a <= column <= c and b <= row <= d for a, b, c, d in merges)
+
+    def write(row_number, column, value, numeric=False):
+        row = rows.get(row_number)
+        if row is None:
+            row = etree.Element(tag('row'), r=str(row_number))
+            following = next((r for r in data if int(r.get('r')) > row_number), None)
+            if following is None: data.append(row)
+            else: data.insert(data.index(following), row)
+            rows[row_number] = row
+        address = get_column_letter(column)+str(row_number)
+        cell = next((c for c in row if c.tag == tag('c') and c.get('r') == address), None)
+        if cell is None:
+            cell = etree.Element(tag('c'), r=address)
+            following = next((c for c in row if c.tag == tag('c') and
+                range_boundaries(c.get('r'))[0] > column), None)
+            if following is None:
+                following = next((c for c in row if c.tag != tag('c')), None)
+            if following is None: row.append(cell)
+            else: row.insert(row.index(following), cell)
+            row.attrib.pop('spans', None)
+        # Keep style indices and cell metadata; replace only the value.
+        for child in list(cell):
+            if child.tag in {tag('f'), tag('v'), tag('is')}: cell.remove(child)
+        cell.attrib.pop('t', None)
+        if numeric:
+            etree.SubElement(cell, tag('v')).text = text(value)
+        elif value:
+            cell.set('t', 'inlineStr')
+            inline = etree.Element(tag('is'))
+            node = etree.SubElement(inline, tag('t'))
+            node.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
+            node.text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]', '', text(value))[:32000]
+            cell.insert(0, inline)
+
+    return rows, merged, write
+
+
+def _update_streams(content, sheets, values, defaults):
+    patches = {}
+    with ZipFile(BytesIO(content)) as archive:
+        for sheet in sheets:
+            path, xml = _worksheet_xml(archive, sheet.title)
+            rows, merged, write = _sheet_writer(xml)
+            changed = False
+            for number, row in streams.student_rows(sheet):
+                nic = normalize_nic(row[2])
+                record = values.get(nic)
+                if record is None:
+                    continue
+                if record.get('_invalid') or not valid_nic(nic):
+                    changes = [(14, INVALID_ID)]
+                else:
+                    # Keep user-entered subject order, including manually reordered subjects.
+                    stream = streams.STREAMS[sheet.title.casefold()]
+                    original = _stream_record(row, stream, defaults)
+                    filled = streams.fill_results(original, record)
+                    changes = [(col, filled[key]) for col, key in enumerate(streams.FIELDS, 2) if col != 3]
+                for col, value in changes:
+                    if not value or text(row[col-1]):
+                        continue
+                    address = get_column_letter(col) + str(number)
+                    if merged(col, number):
+                        raise ValueError(f'Unmerge {sheet.title} cell {address}.')
+                    if rows[number].find(f"{{*}}c[@r='{address}']/{{*}}f") is not None:
+                        continue
+                    numeric = (col in (10, 11) and re.fullmatch(r'[0-9]{1,10}', text(value)) or
+                               col == 13 and re.fullmatch(r'-?[0-9]{1,3}(?:\.[0-9]{1,10})?', text(value)))
+                    write(number, col, value, numeric=bool(numeric))
+                    changed = True
+                    dimension = xml.find('{*}dimension')
+                    if dimension is not None:
+                        left, top, right, bottom = range_boundaries(dimension.get('ref'))
+                        if col > right or number > bottom:
+                            dimension.set('ref', f'{get_column_letter(left)}{top}:{get_column_letter(max(right, col))}{max(bottom, number)}')
+            if changed:
+                patches[path] = etree.tostring(xml, encoding='utf-8')
+        if not patches:
+            return content
+        output = BytesIO()
+        with ZipFile(output, 'w') as result:
+            result.comment = archive.comment
+            for entry in archive.infolist():
+                result.writestr(entry, patches[entry.filename] if entry.filename in patches else archive.read(entry))
+        return output.getvalue()
+
+
 def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=True) -> bytes:
-    """Patch values in the first worksheet; preserve all other OOXML parts.
+    """Patch result cells and preserve other OOXML parts.
 
     Editing the ZIP's worksheet XML avoids reserializing styles, drawings,
     macros, charts and unsupported Excel extensions through openpyxl.
@@ -206,6 +349,9 @@ def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=
     start_row = 2 if has_title_row else 1
     book = load_workbook(BytesIO(content), read_only=True, data_only=True)
     try:
+        stream_sheets = streams.sheets(book)
+        if stream_sheets:
+            return _update_streams(content, stream_sheets, values, streams.defaults(book))
         worksheet = book.worksheets[0]
         first = next(worksheet.iter_rows(min_row=1, max_row=1, max_col=13, values_only=True))
         roster, _ = template_layout(first)
@@ -220,46 +366,7 @@ def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=
     tag = lambda name: '{'+ns['s']+'}'+name
     with ZipFile(BytesIO(content)) as archive:
         path, sheet = _worksheet_xml(archive)
-        data = sheet.find('s:sheetData', ns)
-        rows = {int(row.get('r')): row for row in data}
-        merges = _merged_ranges(sheet)
-
-        def merged(column, row):
-            return any(a <= column <= c and b <= row <= d for a, b, c, d in merges)
-
-        def write(row_number, column, value, numeric=False):
-            row = rows.get(row_number)
-            if row is None:
-                row = etree.Element(tag('row'), r=str(row_number))
-                following = next((r for r in data if int(r.get('r')) > row_number), None)
-                if following is None: data.append(row)
-                else: data.insert(data.index(following), row)
-                rows[row_number] = row
-            address = get_column_letter(column)+str(row_number)
-            cell = next((c for c in row if c.tag == tag('c') and c.get('r') == address), None)
-            if cell is None:
-                cell = etree.Element(tag('c'), r=address)
-                following = next((c for c in row if c.tag == tag('c') and
-                    range_boundaries(c.get('r'))[0] > column), None)
-                if following is None:
-                    following = next((c for c in row if c.tag != tag('c')), None)
-                if following is None: row.append(cell)
-                else: row.insert(row.index(following), cell)
-                row.attrib.pop('spans', None)
-            # Keep style indices and cell metadata; replace only the value.
-            for child in list(cell):
-                if child.tag in {tag('f'), tag('v'), tag('is')}: cell.remove(child)
-            cell.attrib.pop('t', None)
-            if numeric:
-                etree.SubElement(cell, tag('v')).text = text(value)
-            elif value:
-                cell.set('t', 'inlineStr')
-                inline = etree.Element(tag('is'))
-                node = etree.SubElement(inline, tag('t'))
-                node.set('{http://www.w3.org/XML/1998/namespace}space', 'preserve')
-                node.text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]', '', text(value))[:32000]
-                cell.insert(0, inline)
-
+        rows, merged, write = _sheet_writer(sheet)
         # A headerless file keeps its first student in row 1. Never insert a
         # header or redetect the layout when writing saved results.
         if has_title_row and not roster:

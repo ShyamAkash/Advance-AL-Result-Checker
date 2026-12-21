@@ -11,6 +11,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from web import streams
 from web.core import COLUMNS, TEMPLATE_RESULTS, valid_nic
 from web.monitoring import MonitoringStore
 
@@ -39,14 +40,23 @@ class LeaseLost(Exception):
 def clean_data(nic: str, data: dict | None = None):
     data = data or {}
     columns = [*COLUMNS, 'Index Number'] if 'Index Number' in data else COLUMNS
+    if 'Subject 1' in data:
+        columns = (*streams.FIELDS, 'Subject Stream')
     return {column: nic if column == 'NIC' else str(data.get(column) or '').strip()[:32000] for column in columns}
 
 
+def required_fields(data):
+    if 'Subject 1' in data:
+        return (*streams.RESULT_FIELDS, 'Student Name', 'Subject 1', 'Subject 2')
+    return TEMPLATE_RESULTS if 'Index Number' in data else COLUMNS[1:]
+
+
 def data_status(data):
-    fields = TEMPLATE_RESULTS if 'Index Number' in data else COLUMNS[1:]
+    fields = required_fields(data)
     if all(data.get(column) for column in fields):
         return 'complete'
-    return 'partial' if any(data.get(column) for column in fields) else 'pending'
+    progress = streams.RESULT_FIELDS if 'Subject 1' in data else fields
+    return 'partial' if any(data.get(column) for column in progress) else 'pending'
 
 
 FILE_SUMMARY = '''
@@ -138,7 +148,10 @@ class PostgresStore(MonitoringStore):
             data = clean_data(record['NIC'], record)
             if nic in items:
                 existing = items[nic]['data']
-                existing.update({k: v for k, v in data.items() if v})
+                if 'Subject 1' in data:
+                    streams.fill_results(existing, data)
+                else:
+                    existing.update({k: v for k, v in data.items() if v})
             else:
                 items[nic] = {'id': uuid4(), 'position': position, 'data': data}
         with self.transaction() as conn:
@@ -189,7 +202,14 @@ class PostgresStore(MonitoringStore):
             filters = {
                 'all': '',
                 'complete': " AND status='complete'",
-                'saved': " AND EXISTS (SELECT 1 FROM jsonb_each_text(CASE WHEN data ? 'Index Number' THEN data - 'NIC' - 'Student Name' ELSE data - 'NIC' END) AS field WHERE field.value<>'')",
+                'saved': """ AND EXISTS (
+                    SELECT 1 FROM jsonb_each_text(
+                        CASE WHEN data ? 'Subject 1'
+                             THEN data - 'NIC' - 'Student Name' - 'Subject Stream' - 'Subject 1' - 'Subject 2'
+                             WHEN data ? 'Index Number' THEN data - 'NIC' - 'Student Name'
+                             ELSE data - 'NIC' END
+                    ) AS field WHERE field.value<>''
+                )""",
             }
             condition = filters[view]
             rows = conn.execute('SELECT id,nic,data,status,note FROM result_items WHERE file_id=%s' +
@@ -314,11 +334,13 @@ class PostgresStore(MonitoringStore):
             if not row:
                 raise LeaseLost
             data = clean_data(row['nic'], row['data'])
-            if result:
+            if result and 'Subject 1' in data:
+                streams.fill_results(data, result)
+            elif result:
                 data.update({key: str(value).strip()[:32000] for key, value in result.items()
                              if key in data and key != 'NIC' and value is not None and str(value).strip()})
             status = 'invalid' if invalid else 'error' if error else data_status(data)
-            fields = TEMPLATE_RESULTS if 'Index Number' in data else COLUMNS[1:]
+            fields = required_fields(data)
             note = 'Invalid NIC.' if invalid else error or ('Missing: ' + ', '.join(c for c in fields if not data[c]) if status=='partial' else '')
             updated = conn.execute('''UPDATE result_items SET data=%s,status=%s,note=%s,attempts=attempts+1,
                 lease_owner=NULL,lease_token=NULL,lease_until=NULL,

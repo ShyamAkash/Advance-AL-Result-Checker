@@ -31,7 +31,9 @@ The required Neon and Blob credentials were not available in the implementation 
 
 ## Input and migration
 
-Upload the student roster as an .xlsx or .xlsm workbook with the first six columns filled. On the first worksheet, A through F hold first name, last name, phone number, school, district and NIC. G through L hold index number, district rank, island rank, Z-Score, ICT grade and stream. The app keeps existing results and fills missing cells. A student with a missing, malformed or rejected NIC receives `Invalid ID` in M. Empty spacer rows stay blank. Store NICs with leading zeros as Excel text. The limits are 3 MB and 10,000 student rows.
+For the 2026 template, enter NICs in column C from row 2 on Maths, Commerce, Arts, ET or BST. Row 1 contains the titles. The app fills empty name, index, ICT, subject, grade, rank, district and Z-score cells. It preserves the Count and subject formulas, TOP RANK and SETTINGS. Invalid IDs are marked in N because M holds the Z-score. Empty formula rows are skipped.
+
+For the previous six-column input layout, upload the student roster as an .xlsx or .xlsm workbook with the first six columns filled. On the first worksheet, A through F hold first name, last name, phone number, school, district and NIC. G through L hold index number, district rank, island rank, Z-Score, ICT grade and stream. The app keeps existing results and fills missing cells. A student with a missing, malformed or rejected NIC receives `Invalid ID` in M. Empty spacer rows stay blank. Store NICs with leading zeros as Excel text. The limits are 3 MB and 10,000 student rows.
 
 Existing files already in the database are automatically marked `has_title_row = true` when the new column is added on the first database request after redeployment. The migration is idempotent: later restarts keep the saved flags on new headerless uploads. **No manual SQL queries are required.**
 
