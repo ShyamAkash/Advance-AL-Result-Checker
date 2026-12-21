@@ -12,6 +12,8 @@ from lxml import etree
 from web import core, streams
 
 BLOB_NAME = 'csv-results.xlsx'
+# The ZIP comment distinguishes cached workbooks made before invalid rows were exported.
+INVALID_ROWS_VERSION = b'csv-results-invalid-rows-v1'
 HEADINGS = {'ID', 'IDS', 'IDNO', 'IDNUMBER', 'IDNUMBERS', 'NIC', 'NICS', 'NICNO',
             'NICNUMBER', 'NICNUMBERS', 'NATIONALIDENTITYCARD', 'NATIONALIDENTITYCARDNUMBER'}
 
@@ -111,21 +113,56 @@ def _extend_rank_filter(archive, patches, count):
     patches['xl/workbook.xml'] = etree.tostring(book, encoding='utf-8')
 
 
+def _invalid_style(archive, patches):
+    """Add one shared red fill without changing the template's existing style IDs."""
+    path = 'xl/styles.xml'
+    styles = etree.fromstring(archive.read(path))
+    ns = '{' + etree.QName(styles).namespace + '}'
+    fills = styles.find('{*}fills')
+    fill = etree.SubElement(fills, ns + 'fill')
+    pattern = etree.SubElement(fill, ns + 'patternFill', patternType='solid')
+    etree.SubElement(pattern, ns + 'fgColor', rgb='FFFFC7CE')
+    fills.set('count', str(len(fills)))
+    formats = styles.find('{*}cellXfs')
+    style = deepcopy(formats[0])
+    style.set('fillId', str(len(fills) - 1))
+    style.set('applyFill', '1')
+    formats.append(style)
+    formats.set('count', str(len(formats)))
+    patches[path] = etree.tostring(styles, encoding='utf-8')
+    return str(len(formats) - 1)
+
+
+def _write_invalid(rows, write, number, nic, style):
+    # Keep the Count and subject formulas. They display blanks without a name.
+    values = {3: nic, 14: core.INVALID_ID}
+    for col in range(2, 15):
+        if col not in (6, 8):
+            write(number, col, values.get(col, ''))
+    for cell in rows[number].findall('{*}c'):
+        cell.set('s', style)
+
+
 def render(records):
     """Rebuild on each revision so late results land in CSV order without stale rows."""
     grouped = {name: [] for name in streams.STREAMS.values()}
+    invalid = []
     for record in records:
+        if record.get('_invalid') or not core.valid_nic(record['NIC']):
+            invalid.append(record['NIC'])
+            continue
         title = streams.stream_name(record.get('Subject Stream'))
-        if title and not record.get('_invalid') and core.valid_nic(record['NIC']):
+        if title:
             grouped[title].append(record)
     patches = {}
     with ZipFile(BytesIO(template())) as archive:
         for title, group in grouped.items():
-            if not group:
+            extra = invalid if title == 'Maths' else []
+            if not group and not extra:
                 continue
             path, xml = core._worksheet_xml(archive, title)
             rows, _, write = core._sheet_writer(xml)
-            _extend(archive, patches, title, xml, rows, len(group) + 1)
+            _extend(archive, patches, title, xml, rows, len(group) + len(extra) + 1)
             defaults = streams.DEFAULT_SUBJECTS.get(title, ())
             last_column = 'M'
             for number, record in enumerate(group, 2):
@@ -141,6 +178,11 @@ def render(records):
                 if data['Result Note']:
                     last_column = 'N'
                     write(number, 14, data['Result Note'])
+            if extra:
+                last_column = 'N'
+                style = _invalid_style(archive, patches)
+                for number, nic in enumerate(extra, len(group) + 2):
+                    _write_invalid(rows, write, number, nic, style)
             xml.find('{*}dimension').set('ref', f'A1:{last_column}{max(rows)}')
             patches[path] = etree.tostring(xml, encoding='utf-8')
         if not patches:
@@ -148,6 +190,8 @@ def render(records):
         _extend_rank_filter(archive, patches, sum(map(len, grouped.values())))
         output = BytesIO()
         with ZipFile(output, 'w') as result:
+            if invalid:
+                result.comment = INVALID_ROWS_VERSION
             for entry in archive.infolist():
                 result.writestr(entry, patches[entry.filename] if entry.filename in patches else archive.read(entry))
         return output.getvalue()

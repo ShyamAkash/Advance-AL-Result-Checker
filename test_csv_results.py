@@ -63,16 +63,42 @@ class CSVResultsTests(unittest.TestCase):
                 if key not in {f'xl/worksheets/sheet{i}.xml' for i in range(1, 6)}:
                     self.assertEqual(actual.read(key), original.read(key), key)
 
-    def test_only_routed_valid_rows_export_in_csv_order(self):
+    def test_routed_results_keep_csv_order_before_invalid_ids(self):
         pending = saved('100000000001', '')
         self.assertEqual(store.data_status(pending), 'partial')
         rows = [pending, saved('100000000002', 'NON STREAM'),
                 dict(saved('100000000003', 'ET'), _invalid=True),
                 saved('100000000004', 'Unknown'), saved('BAD', 'Arts')]
-        self.assertEqual([r['NIC'] for r in core.import_records(csv_results.render(rows))], ['100000000002'])
+        output = csv_results.render(rows)
+        self.assertEqual([r['NIC'] for r in core.import_records(output)], ['100000000002', '100000000003', 'BAD'])
+        sheet = load_workbook(BytesIO(output))['Maths']
+        self.assertIsNone(sheet['C2'].fill.patternType)
+        for number, nic in [(3, '100000000003'), (4, 'BAD')]:
+            self.assertEqual(sheet[f'C{number}'].value, nic)
+            self.assertEqual(sheet[f'N{number}'].value, 'Invalid ID')
+            self.assertTrue(all(sheet[f'{col}{number}'].value is None for col in 'BDEGIJKLM'))
+            self.assertTrue(all(sheet[f'{col}{number}'].data_type == 'f' for col in 'AFH'))
+            for cell in sheet[number][:14]:
+                self.assertEqual(cell.fill.patternType, 'solid')
+                self.assertEqual(cell.fill.fgColor.rgb, 'FFFFC7CE')
         streams.fill_results(pending, {'Subject Stream': 'Physical Science'})
         self.assertEqual([r['NIC'] for r in core.import_records(csv_results.render(rows))],
-                         ['100000000001', '100000000002'])
+                         ['100000000001', '100000000002', '100000000003', 'BAD'])
+
+    def test_invalid_only_and_expansion(self):
+        rows = csv_results.read_ids(b'NIC\n=1+1\nBAD\nBAD\n').records
+        rows.extend({'NIC': str(i)} for i in range(499))
+        output = csv_results.render(rows)
+        sheet = load_workbook(BytesIO(output))['Maths']
+        self.assertEqual(sheet['C2'].data_type, 's')
+        self.assertEqual(sheet['C2'].value, '=1+1')
+        self.assertEqual(sheet['C502'].value, '498')
+        self.assertEqual(sheet['N502'].value, 'Invalid ID')
+        self.assertEqual(sheet['N502'].fill.fgColor.rgb, 'FFFFC7CE')
+        self.assertEqual(sheet.tables['tblMaths'].ref, 'A1:M502')
+        records = core.import_records(output)
+        self.assertEqual(len(records), 501)
+        self.assertTrue(all(r.get('_invalid') for r in records))
 
     def test_unknown_stream_can_be_resolved_later(self):
         record = saved('100000000005', 'UNKNOWN')
@@ -102,6 +128,22 @@ class CSVResultsTests(unittest.TestCase):
 class CSVApiTests(unittest.TestCase):
     setUp = test_web.AuthAndApiTests.setUp
     signin = test_web.AuthAndApiTests.signin
+
+    def test_previously_synced_csv_with_invalid_rows_refreshes_once(self):
+        path = 'uploads/id/csv-results.xlsx'
+        file = dict(source_path=path, source_url='private', excel_path=path, name='Class.xlsx',
+                    revision=2, excel_revision=2)
+        self.store.workbook_update.return_value.__enter__.return_value = (
+            file, [{'NIC': '012345678901', '_invalid': True}], None)
+        self.blobs.get.return_value = csv_results.template()
+        server.publish_snapshot(self.store, self.blobs, self.file_id)
+        content = self.blobs.put.call_args.args[1]
+        sheet = load_workbook(BytesIO(content))['Maths']
+        self.assertEqual(sheet['C2'].value, '012345678901')
+        self.assertEqual(sheet['N2'].value, 'Invalid ID')
+        self.blobs.get.return_value = content
+        server.publish_snapshot(self.store, self.blobs, self.file_id)
+        self.blobs.put.assert_called_once()
 
     def test_upload_and_publish(self):
         self.signin(True)

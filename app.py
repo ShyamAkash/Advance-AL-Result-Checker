@@ -236,15 +236,19 @@ def workbook_type(name):
 def publish_snapshot(store, blobs, file_id):
     with store.workbook_update(file_id) as (file, records, conn):
         # Existing deployments may still point at a generated result snapshot.
-        if file['excel_revision'] >= file['revision'] and file['excel_path'] == file['source_path']:
-            pass
+        current = file['excel_revision'] >= file['revision'] and file['excel_path'] == file['source_path']
+        generated = csv_results.is_generated(file)
+        if current and generated and any(row.get('_invalid') for row in records):
+            # Refresh previously synced CSV exports once, even if no new results arrive.
+            current = blobs.get(file['source_url']).endswith(csv_results.INVALID_ROWS_VERSION)
+        if current:
+            return True
+        if generated:
+            content = csv_results.render(records)
         else:
-            if csv_results.is_generated(file):
-                content = csv_results.render(records)
-            else:
-                content = update_workbook(blobs.get(file['source_url']), records, has_title_row=file['has_title_row'])
-            blob = blobs.put(file['source_path'], content, workbook_type(file['name']), overwrite=True)
-            store.mark_workbook(conn, file_id, file['revision'], blob)
+            content = update_workbook(blobs.get(file['source_url']), records, has_title_row=file['has_title_row'])
+        blob = blobs.put(file['source_path'], content, workbook_type(file['name']), overwrite=True)
+        store.mark_workbook(conn, file_id, file['revision'], blob)
     return True
 
 
