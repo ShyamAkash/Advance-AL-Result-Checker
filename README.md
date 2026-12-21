@@ -15,7 +15,7 @@ Import this repository with the **FastAPI** framework and `app.py` entrypoint. S
 | `SUPERADMIN_PASSWORD` | A third, different password for `/superadmin`. Required for monitoring and OneDrive management. |
 | `ONEDRIVE_TOKEN_KEY` | Required only for OneDrive. A Fernet key encrypting connection credentials in Neon. |
 | `SESSION_SECRET` | Optional independent, long random session-signing secret. |
-| `EXAM_YEAR` | Optional; defaults to `2025`, the official service's year during testing. |
+| `EXAM_YEAR` | Defaults to `2026` for new files. Each file keeps its selected year. Lookups accept only results matching that year. |
 | `HCAPTCHA_SITEKEY` | Optional override only if the official results page changes its public key. An unrelated hCaptcha key will not authorise the official API. |
 
 The app creates its tables from `web/schema.sql` on the first database request. The database role needs permission to create those tables and indexes. No credentials are included in Git.
@@ -146,7 +146,7 @@ Changing this key requires reconnecting accounts. The `MS_CLIENT_ID`, `MS_CLIENT
 1. Install [rclone](https://rclone.org/downloads/) on your computer (1.76.0 recommended) and make it available in CMD. No Python virtual environment is needed.
 2. Open **Superadmin → OneDrive → Connect OneDrive**, download **setup**, and run `py connect_onedrive.py` in CMD. Complete Microsoft's normal sign-in/consent and choose your OneDrive when prompted.
 3. Upload the resulting `onedrive-connection.json` in that same dialog. Only superadmin can connect/disconnect accounts or add workbook links. The uploaded file contains credentials: do not share or commit it, and delete the local export after connecting. Credentials are stored encrypted in Neon and never returned by the dashboard.
-4. Select the connection, enter a relative workbook path such as `Classes/2025.xlsx` (or an accessible Microsoft sharing link), select the exam year, and add it. `.xlsx` and `.xlsm`, the existing 3 MB limit, first-sheet rule, stored title-row flag and partial/completed import recognition all apply.
+4. Select the connection, enter a relative workbook path such as `Classes/2026.xlsx` (or an accessible Microsoft sharing link), select the exam year, and add it. `.xlsx` and `.xlsm`, the existing 3 MB limit, first-sheet rule, stored title-row flag and partial/completed import recognition all apply.
 5. Your computer may then be turned off. File transfers and credential refresh run inside Vercel requests.
 
 Use a dedicated results account. rclone's Microsoft consent grants broader file access than the workbooks selected in this interface. The server exposes no generic rclone commands, local-file remote, RC server, arbitrary provider or alternate token URL. Connection imports are restricted to a single whitelisted OneDrive configuration. Child processes receive no database, app-password or other provider secrets.

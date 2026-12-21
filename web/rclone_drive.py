@@ -280,7 +280,7 @@ def resolve(store,connection_id,value):
         else:
             path=PurePosixPath(value.replace('\\','/'))
             if not value.strip() or path.is_absolute() or any(p in {'.','..'} for p in value.replace('\\','/').split('/')) or ':' in value or len(value)>2048:
-                raise OneDriveError('Enter a relative workbook path, such as Classes/2025.xlsx.')
+                raise OneDriveError('Enter a relative workbook path, such as Classes/2026.xlsx.')
             root=remote.config.get('root_folder_id')
             prefix=('/items/'+quote(root.split('#')[-1],safe='')) if root else '/root'
             item=remote.graph.request('GET','/drives/'+quote(remote.config['drive_id'],safe='')+prefix+':/'+quote(str(path),safe='/'))

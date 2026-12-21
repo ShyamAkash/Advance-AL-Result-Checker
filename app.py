@@ -151,6 +151,11 @@ def index():
     return FileResponse(ROOT/'web'/'static'/'index.html')
 
 
+def default_exam_year():
+    year = os.environ.get('EXAM_YEAR', '').strip()
+    return year if len(year) == 4 and year.isascii() and year.isdigit() else '2026'
+
+
 @app.get('/api/config')
 def config(request: Request):
     try:
@@ -159,7 +164,7 @@ def config(request: Request):
         role = None
     return {'role':role, 'auth_configured':auth_configured(),
             'storage_configured':bool(os.environ.get('DATABASE_URL') and os.environ.get('BLOB_READ_WRITE_TOKEN')),
-            'year':os.environ.get('EXAM_YEAR','2025'), 'columns':COLUMNS,
+            'year':default_exam_year(), 'columns':COLUMNS,
             'subject':SUBJECT, 'sitekey':os.environ.get('HCAPTCHA_SITEKEY',PUBLIC_SITE_KEY)}
 
 
@@ -254,12 +259,14 @@ def schedule_onedrive_sync(tasks, store, file_id, file):
 
 
 @app.post('/api/admin/files')
-async def upload_file(file: UploadFile=File(...), year: str=Form('2025'),
+async def upload_file(file: UploadFile=File(...), year: str | None = Form(None),
                       session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
     name=(file.filename or 'input.xlsx').replace('\\','/').split('/')[-1][:200]
     extension=Path(name).suffix.lower()
     if extension not in {'.xlsx','.xlsm'}:
         raise HTTPException(400, 'Upload an Excel file.')
+    if year is None:
+        year = default_exam_year()
     if len(year)!=4 or not year.isascii() or not year.isdigit():
         raise HTTPException(400, 'Invalid year.')
     content=await file.read(MAX_UPLOAD_BYTES+1)

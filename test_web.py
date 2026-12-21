@@ -87,6 +87,14 @@ class CoreTests(unittest.TestCase):
     def test_wrong_nic_rejected(self):
         with self.assertRaises(ValueError):core.normalize_result({**RESULT,'nic':'912345678V'},NIC,'2025')
 
+    def test_2026_result_must_match_workbook_year(self):
+        data = {**RESULT, 'year': '2026'}
+        self.assertEqual(core.normalize_result(data, NIC, '2026')['status'], 'complete')
+        with self.assertRaises(ValueError):
+            core.normalize_result(RESULT, NIC, '2026')
+        with self.assertRaises(ValueError):
+            core.normalize_result(data, NIC, '2025')
+
     def test_wrong_year_rejected(self):
         with self.assertRaises(ValueError):core.normalize_result(RESULT,NIC,'2024')
 
@@ -296,6 +304,20 @@ class AuthAndApiTests(unittest.TestCase):
     def test_user_list_excludes_completed_by_store_role(self):
         self.signin();self.client.get('/api/files');self.store.list_files.assert_called_with(admin=False,completed=False)
         self.signin(True);self.client.get('/api/files');self.store.list_files.assert_called_with(admin=True,completed=False)
+
+    def test_new_uploads_use_the_configured_year_and_allow_older_files(self):
+        self.signin(True)
+        with patch.dict(os.environ):
+            os.environ.pop('EXAM_YEAR', None)
+            for setting, selected, expected in [(None, None, '2026'), (None, '2025', '2025'),
+                                                ('2025', None, '2025'), ('2025', '2026', '2026')]:
+                if setting:
+                    os.environ['EXAM_YEAR'] = setting
+                self.assertEqual(self.client.get('/api/config').json()['year'], setting or '2026')
+                response = self.client.post('/api/admin/files', files={'file': ('class.xlsx', workbook([[NIC]]))},
+                                            data={'year': selected} if selected else {})
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(self.store.create_file.call_args.args[2], expected)
 
     def test_admin_upload_saved_to_blob_and_database(self):
         self.signin(True);data=workbook([['NIC'],[NIC]])
