@@ -15,6 +15,14 @@ CREATE TABLE IF NOT EXISTS result_files (
 -- Adding the column backfills TRUE once; reruns preserve headerless uploads.
 ALTER TABLE result_files ADD COLUMN IF NOT EXISTS has_title_row BOOLEAN NOT NULL DEFAULT TRUE;
 
+-- A single expiring reservation covers the gaps between row assignments.
+CREATE TABLE IF NOT EXISTS result_active_run (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    file_id UUID NOT NULL REFERENCES result_files(id) ON DELETE CASCADE,
+    worker TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS result_items (
     id UUID PRIMARY KEY,
     file_id UUID NOT NULL REFERENCES result_files(id) ON DELETE CASCADE,

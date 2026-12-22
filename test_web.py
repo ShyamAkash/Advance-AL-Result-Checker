@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 import app as server
 from web import core, official
-from web.store import PostgresStore, LeaseLost, MissingFile, StorageNotConfigured
+from web.store import PostgresStore, LeaseLost, MissingFile, RunBusy, StorageNotConfigured
 
 NIC='200012345678'
 RESULT={'year':'2025','name':'Example Student','nic':NIC,'districtRank':'15','islandRank':'120',
@@ -450,6 +450,19 @@ class AuthAndApiTests(unittest.TestCase):
         self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker)});first=self.store.claim.call_args.args[1]
         self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker)});second=self.store.claim.call_args.args[1]
         self.assertNotEqual(first,second)
+
+    def test_busy_file_returns_conflict_and_stop_is_session_scoped(self):
+        self.signin()
+        self.store.claim.side_effect=RunBusy()
+        url=f'/api/files/{self.file_id}'
+        payload={'worker_id':str(self.worker)}
+        response=self.client.post(url+'/claim',json=payload)
+        self.assertEqual(response.status_code,409)
+        self.assertEqual(response.json()['error_kind'],'run_busy')
+        self.assertIn('already running',response.json()['detail'])
+        self.store.stop_run.return_value=False
+        self.assertEqual(self.client.post(url+'/stop',json=payload).json(),{'stopped':False})
+        self.assertEqual(self.store.stop_run.call_args.args,self.store.claim.call_args.args)
 
     def test_lease_failure_does_not_consume_captcha(self):
         self.signin();self.store.lease.side_effect=LeaseLost()

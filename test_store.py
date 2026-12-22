@@ -13,7 +13,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from openpyxl import Workbook, load_workbook
-from web.store import PostgresStore, LeaseLost, MissingFile
+from web.store import PostgresStore, LeaseLost, MissingFile, RunBusy
 from web.core import COLUMNS
 
 
@@ -48,13 +48,51 @@ class PostgresQueueTests(unittest.TestCase):
         self.store.create_file(file_id,'test.xlsx','2025',{'url':'https://test/original','pathname':'original'},records or [record(n) for n in nics])
         return file_id
 
-    def test_concurrent_workers_never_get_the_same_nic(self):
-        file=self.file(['200012345678','912345678V','200112345678','200212345678'])
-        barrier=threading.Barrier(12)
-        def claim(index):barrier.wait();return self.store.claim(file,'worker-'+str(index))
-        with ThreadPoolExecutor(max_workers=12) as pool:results=list(pool.map(claim,range(12)))
-        assigned=[item['nic'] for item in results if item]
-        self.assertEqual(len(assigned),4);self.assertEqual(len(set(assigned)),4)
+    def test_only_one_worker_can_start_across_files_and_tabs(self):
+        for same_file in (True, False):
+            with self.subTest(same_file=same_file):
+                files=[self.file(['200012345678','912345678V']) for _ in range(2)]
+                barrier=threading.Barrier(12)
+                def start(i):
+                    file=files[0 if same_file else i % 2]
+                    worker=f'session-{i}:tab'
+                    barrier.wait()
+                    try:
+                        item=self.store.claim(file,worker)
+                        return file,worker,item
+                    except RunBusy:
+                        return None
+                with ThreadPoolExecutor(max_workers=12) as pool:
+                    winners=[result for result in pool.map(start,range(12)) if result]
+                self.assertEqual(len(winners),1)
+                file,worker,item=winners[0]
+                self.assertTrue(item)
+                self.assertEqual(sum(self.store.get_file(f)['active'] for f in files),1)
+                self.assertTrue(self.store.stop_run(file,worker))
+
+    def test_run_survives_the_gap_between_rows_and_ends_on_completion(self):
+        file=self.file(['200012345678','912345678V'])
+        other=self.file(['200112345678'])
+        first=self.store.claim(file,'a')
+        self.store.finish(file,first['id'],'a',first['lease_token'],complete(first['nic']))
+        self.assertFalse(self.store.stop_run(file,'b'))
+        self.assertFalse(self.store.stop_run(other,'a'))
+        with self.assertRaises(RunBusy):self.store.claim(file,'b')
+        with self.assertRaises(RunBusy):self.store.claim_batch(other,'b')
+        self.assertEqual(len(self.store.rows(file)),2)
+        second=self.store.claim(file,'a')
+        self.store.finish(file,second['id'],'a',second['lease_token'],complete(second['nic']))
+        self.assertIsNotNone(self.store.claim(other,'b'))
+
+    def test_stop_fences_old_worker_and_allows_immediate_handoff(self):
+        file=self.file(['200012345678'])
+        old=self.store.claim(file,'a')
+        self.assertTrue(self.store.stop_run(file,'a'))
+        new=self.store.claim(file,'b')
+        self.assertNotEqual(old['lease_token'],new['lease_token'])
+        self.assertFalse(self.store.stop_run(file,'a'))
+        with self.assertRaises(LeaseLost):self.store.lease(file,old['id'],'a',old['lease_token'])
+        self.store.lease(file,new['id'],'b',new['lease_token'])
 
     def test_claim_batch_claims_five_distinct_nics_and_preserves_current_item(self):
         nics=['200012345678','912345678V','200112345678','200212345678','200312345678','200412345678']
@@ -64,16 +102,48 @@ class PostgresQueueTests(unittest.TestCase):
         self.assertEqual(len(batch),5)
         self.assertEqual(batch[0]['nic'],first['nic'])
         self.assertEqual(len({item['nic'] for item in batch}),5)
-        other=self.store.claim(file,'session-b:worker-2')
-        self.assertEqual(other['nic'],'200412345678')
+        with self.assertRaises(RunBusy):self.store.claim(file,'session-b:worker-2')
+        with self.assertRaises(RunBusy):self.store.claim_batch(file,'session-b:worker-2')
+        with self.assertRaises(RunBusy):self.store.claim_batch(file,'session-a:worker-1')
         for item in batch:
             self.store.finish(file,item['id'],item['lease_owner'],item['lease_token'],complete(item['nic']))
         self.assertEqual(self.store.get_file(file)['complete'],5)
 
+    def test_skip_keeps_run_until_next_claim_and_no_work_releases_it(self):
+        file=self.file(['200012345678'])
+        other=self.file(['912345678V'])
+        item=self.store.claim(file,'a')
+        self.store.release(file,item['id'],'a',item['lease_token'],defer=True)
+        with self.assertRaises(RunBusy):self.store.claim(other,'b')
+        self.assertIsNone(self.store.claim(file,'a'))
+        self.assertIsNotNone(self.store.claim(other,'b'))
+
+    def test_existing_assignment_blocks_other_files_after_schema_upgrade(self):
+        file=self.file(['200012345678'])
+        other=self.file(['912345678V'])
+        self.store.claim(file,'a')
+        with self.store.transaction() as conn:conn.execute('DELETE FROM result_active_run')
+        with self.assertRaises(RunBusy):self.store.claim(other,'b')
+        self.assertIsNotNone(self.store.claim(file,'a'))
+
+    def test_competing_batch_cannot_interrupt_or_stop_another_worker(self):
+        file=self.file(['200012345678','912345678V'])
+        other=self.file(['200112345678'])
+        self.store.claim_batch(file,'s1:tab',2)
+        with self.assertRaises(RunBusy):self.store.claim_batch(other,'s2:tab')
+        self.assertFalse(self.store.stop_run(file,'s2:tab'))
+        self.assertEqual(self.store.get_file(file)['active'],2)
+        self.assertTrue(self.store.stop_run(file,'s1:tab'))
+        self.assertEqual(self.store.get_file(file)['active'],0)
+        self.assertIsNotNone(self.store.claim(other,'s2:tab'))
+
     def test_duplicate_input_rows_share_one_assignment_and_keep_export_order(self):
         file=self.file(['200012345678','200012345678','912345678V'])
-        first=self.store.claim(file,'a');second=self.store.claim(file,'b')
-        self.assertNotEqual(first['nic'],second['nic']);self.assertIsNone(self.store.claim(file,'c'))
+        first=self.store.claim(file,'a')
+        self.store.finish(file,first['id'],'a',first['lease_token'],complete(first['nic']))
+        second=self.store.claim(file,'a')
+        self.assertNotEqual(first['nic'],second['nic'])
+        with self.assertRaises(RunBusy):self.store.claim(file,'c')
         self.assertEqual(self.store.get_file(file)['total'],2)
         _,rows=self.store.snapshot(file);self.assertEqual([r['NIC'] for r in rows],['200012345678','200012345678','912345678V'])
 
@@ -83,13 +153,16 @@ class PostgresQueueTests(unittest.TestCase):
         self.assertEqual(len({item['id'] for item in items}),1)
         self.assertEqual(len({item['lease_token'] for item in items}),1)
 
-    def test_different_tabs_with_same_login_get_different_nics(self):
+    def test_different_tabs_with_same_login_conflict(self):
         file=self.file(['200012345678','912345678V'])
-        self.assertNotEqual(self.store.claim(file,'same-session:tab-a')['nic'],self.store.claim(file,'same-session:tab-b')['nic'])
+        self.store.claim(file,'same-session:tab-a')
+        with self.assertRaises(RunBusy):self.store.claim(file,'same-session:tab-b')
 
     def test_expired_lease_reassigned_and_old_writer_fenced_out(self):
         file=self.file(['200012345678']);old=self.store.claim(file,'a')
-        with self.store.transaction() as conn:conn.execute("UPDATE result_items SET lease_until=now()-interval '1 second'")
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE result_items SET lease_until=now()-interval '1 second'")
+            conn.execute("UPDATE result_active_run SET expires_at=now()-interval '1 second'")
         new=self.store.claim(file,'b');self.assertNotEqual(new['lease_token'],old['lease_token'])
         with self.assertRaises(LeaseLost):self.store.finish(file,old['id'],'a',old['lease_token'],complete(old['nic']))
         with self.assertRaises(LeaseLost):self.store.lease(file,old['id'],'a',old['lease_token'])
@@ -99,7 +172,7 @@ class PostgresQueueTests(unittest.TestCase):
     def test_live_heartbeat_prevents_reassignment(self):
         file=self.file(['200012345678']);item=self.store.claim(file,'a')
         self.store.lease(file,item['id'],'a',item['lease_token'])
-        self.assertIsNone(self.store.claim(file,'b'))
+        with self.assertRaises(RunBusy):self.store.claim(file,'b')
 
     def test_only_one_completion_can_commit_for_a_lease(self):
         file=self.file(['200012345678']);item=self.store.claim(file,'a');barrier=threading.Barrier(2)
@@ -112,10 +185,11 @@ class PostgresQueueTests(unittest.TestCase):
 
     def test_logout_releases_all_tabs_for_only_that_session(self):
         file=self.file(['200012345678','912345678V','200112345678'])
-        self.store.claim(file,'session-a:tab1');self.store.claim(file,'session-a:tab2');other=self.store.claim(file,'session-b:tab1')
+        self.store.claim(file,'session-a:tab1')
+        self.store.release_session('session-b')
+        with self.assertRaises(RunBusy):self.store.claim(file,'session-c:tab1')
         self.store.release_session('session-a')
         self.assertIsNotNone(self.store.claim(file,'session-c:tab1'))
-        self.store.lease(file,other['id'],'session-b:tab1',other['lease_token'])
 
     def test_partial_retry_merges_fields_without_erasing_saved_data(self):
         file=self.file(records=[record('200012345678',**{'Student Name':'Existing Student','ICT Grade':'A'})]);item=self.store.claim(file,'a')
@@ -142,14 +216,16 @@ class PostgresQueueTests(unittest.TestCase):
     def test_failure_cooldown_then_retry(self):
         file=self.file(['200012345678']);item=self.store.claim(file,'a')
         self.store.finish(file,item['id'],'a',item['lease_token'],error='Service unavailable.')
-        self.assertIsNone(self.store.claim(file,'b'))
+        self.assertIsNone(self.store.claim(file,'a'))
         with self.store.transaction() as conn:conn.execute("UPDATE result_items SET next_attempt_at=now()-interval '1 second'")
         self.assertEqual(self.store.claim(file,'b')['nic'],item['nic'])
 
-    def test_switching_file_releases_previous_claim(self):
+    def test_switching_file_requires_stopping_first(self):
         first=self.file(['200012345678']);second=self.file(['912345678V'])
-        self.store.claim(first,'a');self.store.claim(second,'a')
-        self.assertIsNotNone(self.store.claim(first,'b'))
+        self.store.claim(first,'a')
+        with self.assertRaises(RunBusy):self.store.claim(second,'a')
+        self.store.stop_run(first,'a')
+        self.assertIsNotNone(self.store.claim(second,'a'))
 
     def test_completed_files_available_separately_without_joining_active_queue(self):
         active=self.file(['200012345678']);done=self.file(records=[complete('912345678V')])
@@ -221,6 +297,7 @@ class PostgresQueueTests(unittest.TestCase):
             self.assertEqual(conn.execute('SELECT count(*) AS n FROM result_items WHERE file_id=%s',(target,)).fetchone()['n'],0)
             self.assertEqual(conn.execute('SELECT count(*) AS n FROM result_file_rows WHERE file_id=%s',(target,)).fetchone()['n'],0)
         self.assertEqual(self.store.get_file(other)['remaining'],1)
+        self.assertIsNotNone(self.store.claim(other,'new-worker'))
         with self.assertRaises(MissingFile):self.store.metadata(target)
         with self.assertRaises(MissingFile):self.store.finish(target,item['id'],'worker',item['lease_token'],complete(item['nic']))
         with self.assertRaises(MissingFile):self.store.claim(target,'another-worker')
@@ -275,8 +352,9 @@ class PostgresQueueTests(unittest.TestCase):
     def test_concurrent_overwrites_are_serialized_and_include_newest_results(self):
         import app
         file=self.file(['200012345678','912345678V']);blobs=self.blob(['200012345678','912345678V'])
-        first=self.store.claim(file,'a');second=self.store.claim(file,'b')
+        first=self.store.claim(file,'a')
         self.store.finish(file,first['id'],'a',first['lease_token'],complete(first['nic']))
+        second=self.store.claim(file,'a')
         entered=threading.Event();release=threading.Event();finishing=threading.Event()
         original_put=blobs.put.side_effect
         def slow_put(*args,**kwargs):
@@ -287,7 +365,7 @@ class PostgresQueueTests(unittest.TestCase):
         blobs.put.side_effect=slow_put
         def finish_second():
             finishing.set()
-            self.store.finish(file,second['id'],'b',second['lease_token'],complete(second['nic']))
+            self.store.finish(file,second['id'],'a',second['lease_token'],complete(second['nic']))
             return app.publish_snapshot(self.store,blobs,file)
         with ThreadPoolExecutor(max_workers=3) as pool:
             old=pool.submit(app.publish_snapshot,self.store,blobs,file)

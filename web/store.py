@@ -33,6 +33,10 @@ class MissingFile(Exception):
     pass
 
 
+class RunBusy(Exception):
+    pass
+
+
 class LeaseLost(Exception):
     pass
 
@@ -238,16 +242,52 @@ class PostgresStore(MonitoringStore):
                                (official_page_enabled,)).fetchone()
         return dict(row)
 
+    @staticmethod
+    def _reserve_run(conn, file_id, worker):
+        # PostgreSQL arbitrates simultaneous starts across all application instances.
+        # Only the winning session, tab and file can continue an unexpired run.
+        if not conn.execute('SELECT 1 FROM result_files WHERE id=%s', (file_id,)).fetchone():
+            raise MissingFile
+        won = conn.execute('''INSERT INTO result_active_run AS active (id,file_id,worker,expires_at)
+            VALUES (1,%s,%s,clock_timestamp()+(%s * interval '1 second'))
+            ON CONFLICT (id) DO UPDATE SET file_id=excluded.file_id,worker=excluded.worker,
+                expires_at=excluded.expires_at
+            WHERE active.expires_at<=clock_timestamp()
+               OR (active.file_id=excluded.file_id AND active.worker=excluded.worker)
+            RETURNING id''', (file_id, worker, LEASE_SECONDS)).fetchone()
+        if not won:
+            raise RunBusy
+        # Respect outstanding assignments from before the migration. Also reject
+        # a second start while this tab has a batch in flight.
+        if conn.execute('''SELECT 1 FROM result_items WHERE lease_owner IS NOT NULL
+                AND lease_until>clock_timestamp() AND (file_id<>%s OR lease_owner<>%s)
+                LIMIT 1''', (file_id, worker)).fetchone():
+            raise RunBusy
+        conn.execute('''UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL
+                        WHERE lease_owner IS NOT NULL AND lease_until<=clock_timestamp()''')
+
+    @staticmethod
+    def _renew_run(conn, file_id, owner):
+        worker = owner.partition(':batch:')[0]
+        if not conn.execute('''UPDATE result_active_run
+                SET expires_at=clock_timestamp()+(%s * interval '1 second')
+                WHERE file_id=%s AND worker=%s AND expires_at>clock_timestamp()
+                RETURNING id''', (LEASE_SECONDS, file_id, worker)).fetchone():
+            raise LeaseLost
+
+    def stop_run(self, file_id, worker):
+        with self.transaction() as conn:
+            stopped = conn.execute('''DELETE FROM result_active_run
+                WHERE file_id=%s AND worker=%s RETURNING id''', (file_id, worker)).fetchone()
+            if stopped:
+                conn.execute('''UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL
+                    WHERE file_id=%s AND (lease_owner=%s OR starts_with(lease_owner,%s))''',
+                    (file_id, worker, worker + ':batch:'))
+            return bool(stopped)
+
     def claim(self, file_id, owner):
         with self.transaction() as conn:
-            if not conn.execute('SELECT 1 FROM result_files WHERE id=%s', (file_id,)).fetchone():
-                raise MissingFile
-            # Serialise duplicate requests from one tab without locking other
-            # workers. Transaction locks are compatible with Neon pooling.
-            conn.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))', (owner,))
-            conn.execute('''UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL
-                WHERE (lease_owner=%s OR lease_owner LIKE %s) AND (file_id<>%s OR lease_until<=clock_timestamp())''',
-                (owner, owner + ':batch:%', file_id))
+            self._reserve_run(conn, file_id, owner)
             current = conn.execute('''SELECT * FROM result_items WHERE file_id=%s AND lease_owner=%s
                 AND lease_until>clock_timestamp() FOR UPDATE''', (file_id, owner)).fetchone()
             if current:
@@ -263,27 +303,24 @@ class PostgresStore(MonitoringStore):
                 lease_until=clock_timestamp()+(%s * interval '1 second')
               FROM next_item n WHERE i.id=n.id RETURNING i.*''',
               (file_id, owner, token, LEASE_SECONDS)).fetchone()
+            if not row:
+                conn.execute('DELETE FROM result_active_run WHERE file_id=%s AND worker=%s', (file_id, owner))
             return public_item(row)
 
     def claim_batch(self, file_id, owner_prefix, count=5, *, item_id=None, lease_token=None):
         """Claim up to ``count`` available NICs for concurrent processing."""
         count = max(1, min(int(count), 5))
         with self.transaction() as conn:
-            if not conn.execute('SELECT 1 FROM result_files WHERE id=%s', (file_id,)).fetchone():
-                raise MissingFile
-            conn.execute('SELECT pg_advisory_xact_lock(hashtextextended(%s,0))', (owner_prefix,))
-            conn.execute('''UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL
-                WHERE (lease_owner=%s OR lease_owner LIKE %s)
-                  AND (file_id<>%s OR lease_until<=clock_timestamp())''',
-                (owner_prefix, owner_prefix + ':batch:%', file_id))
+            self._reserve_run(conn, file_id, owner_prefix)
             claimed = []
             if item_id is not None and lease_token is not None:
                 current = conn.execute('''UPDATE result_items SET lease_until=clock_timestamp()+(%s * interval '1 second')
                     WHERE id=%s AND file_id=%s AND lease_owner=%s AND lease_token=%s
                       AND lease_until>clock_timestamp() RETURNING *''',
                     (LEASE_SECONDS, item_id, file_id, owner_prefix, lease_token)).fetchone()
-                if current:
-                    claimed.append({**public_item(current), 'lease_owner': current['lease_owner']})
+                if not current:
+                    raise LeaseLost
+                claimed.append({**public_item(current), 'lease_owner': current['lease_owner']})
             elif item_id is None:
                 current = conn.execute('''UPDATE result_items SET lease_until=clock_timestamp()+(%s * interval '1 second')
                     WHERE file_id=%s AND lease_owner=%s AND lease_until>clock_timestamp() RETURNING *''',
@@ -308,10 +345,13 @@ class PostgresStore(MonitoringStore):
                         (slot_owner, slot_token, LEASE_SECONDS, candidate['id'])).fetchone()
                     if row:
                         claimed.append({**public_item(row), 'lease_owner': row['lease_owner']})
+            if not claimed:
+                conn.execute('DELETE FROM result_active_run WHERE file_id=%s AND worker=%s', (file_id, owner_prefix))
             return claimed
 
     def lease(self, file_id, item_id, owner, token):
         with self.transaction() as conn:
+            self._renew_run(conn, file_id, owner)
             row = conn.execute('''UPDATE result_items SET lease_until=clock_timestamp()+(%s * interval '1 second')
                 WHERE id=%s AND file_id=%s AND lease_owner=%s AND lease_token=%s
                     AND lease_until>clock_timestamp() RETURNING *''',
@@ -330,8 +370,9 @@ class PostgresStore(MonitoringStore):
 
     def release_session(self, session_id):
         with self.transaction() as conn:
-            conn.execute('UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL WHERE lease_owner LIKE %s',
-                         (session_id+':%',))
+            conn.execute('DELETE FROM result_active_run WHERE starts_with(worker,%s)', (session_id+':',))
+            conn.execute('UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL WHERE starts_with(lease_owner,%s)',
+                         (session_id+':',))
 
     def finish(self, file_id, item_id, owner, token, result=None, error=None, invalid=False):
         with self.transaction() as conn:
@@ -339,6 +380,7 @@ class PostgresStore(MonitoringStore):
             # with cascading deletes while a result is being saved.
             if not conn.execute('SELECT id FROM result_files WHERE id=%s FOR UPDATE', (file_id,)).fetchone():
                 raise MissingFile
+            self._renew_run(conn, file_id, owner)
             row = conn.execute('''SELECT * FROM result_items WHERE id=%s AND file_id=%s AND lease_owner=%s
                 AND lease_token=%s AND lease_until>clock_timestamp() FOR UPDATE''',
                 (item_id, file_id, owner, token)).fetchone()
@@ -361,6 +403,9 @@ class PostgresStore(MonitoringStore):
                 WHERE id=%s RETURNING *''',
                 (Jsonb(data), status, note, 120 if status in ('partial','error') else 0, item_id)).fetchone()
             conn.execute('UPDATE result_files SET revision=revision+1 WHERE id=%s', (file_id,))
+            conn.execute('''DELETE FROM result_active_run WHERE file_id=%s AND NOT EXISTS (
+                SELECT 1 FROM result_items WHERE file_id=%s AND status IN ('pending','partial','error')
+            )''', (file_id, file_id))
             return public_item(updated)
 
     def get_nonecap_settings(self):

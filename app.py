@@ -28,7 +28,7 @@ from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbo
 from web.official import OfficialError, OfficialTimeout, fetch_official
 from web.nonecap import solve_nonecap, NonecapError
 from web import rclone_drive as onedrive
-from web.store import LeaseLost, MissingFile, PostgresStore, StorageNotConfigured
+from web.store import LeaseLost, MissingFile, PostgresStore, RunBusy, StorageNotConfigured
 
 ROOT = Path(__file__).parent
 MANUAL_LOOKUP_TIMEOUT_SECONDS = 25
@@ -125,6 +125,14 @@ async def onedrive_error(request,exc):
 @app.exception_handler(MissingFile)
 async def missing_file(request, exc):
     return JSONResponse(status_code=404, content={'detail':'File not found.'})
+
+
+@app.exception_handler(RunBusy)
+async def run_busy(request, exc):
+    return JSONResponse(status_code=409, content={
+        'error_kind': 'run_busy',
+        'detail': 'A file is already running. Wait for it to finish or stop before starting another run.',
+    })
 
 
 @app.exception_handler(LeaseLost)
@@ -343,6 +351,11 @@ class Verification(Assignment):
 @app.post('/api/files/{file_id}/claim')
 def claim(file_id: UUID, body: Worker, session=Depends(authenticated),store=Depends(get_store)):
     return {'item':store.claim(file_id,owner(session,body.worker_id))}
+
+
+@app.post('/api/files/{file_id}/stop')
+def stop_run(file_id: UUID, body: Worker, session=Depends(authenticated), store=Depends(get_store)):
+    return {'stopped': store.stop_run(file_id, owner(session, body.worker_id))}
 
 
 @app.post('/api/files/{file_id}/heartbeat')

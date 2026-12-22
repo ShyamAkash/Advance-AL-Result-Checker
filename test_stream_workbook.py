@@ -64,7 +64,8 @@ class StreamWorkbookTests(unittest.TestCase):
             conn.execute.return_value.fetchone.return_value = row
             with patch('web.store.public_item'):
                 store.finish(uuid4(), uuid4(), 'owner', uuid4(), result['values'])
-            saved = conn.execute.call_args_list[2].args[1]
+            saved = next(call.args[1] for call in conn.execute.call_args_list
+                         if 'UPDATE result_items SET data=' in call.args[0])
             self.assertEqual(saved[1], 'complete')
             records[0] = saved[0].obj
         output = core.update_workbook(raw, records)

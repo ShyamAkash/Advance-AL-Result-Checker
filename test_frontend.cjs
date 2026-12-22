@@ -128,7 +128,7 @@ test('users cannot invoke deletion even if they change the page controls',async(
 });
 test('deleted active files return workers to the file list',async()=>{
  const c=context();c.api=async()=>{throw Object.assign(new Error('File not found.'),{status:404});};let loads=0;c.loadFiles=async()=>{loads++;};c.history={replaceState(){}};
- vm.runInContext(extract('function leaveDeletedFile()','async function release()'),c);await c.refresh();
+ vm.runInContext(extract('function leaveWorkView()','async function release()'),c);await c.refresh();
  assert.equal(c.fileId,null);assert.equal(c.current,null);assert.equal(c.$('work-view').hidden,true);assert.equal(c.$('files-view').hidden,false);assert.equal(loads,1);
 });
 
@@ -340,8 +340,27 @@ test('auto-solve-all loops 5 at a time until done and stops immediately on key e
 test('auto-solve-all stops cleanly after current batch when user clicks Stop',async()=>{
  const c=context();c.autoSolving=false;c.autoSolveAll=false;c.nonecapConfig={enabled:true,common_key_allowed:true,has_own_key:false};
  vm.runInContext(extract('function autoSolveMessage(','async function startApp()'),c);
- let calls=0,claimed=0;c.claim=async()=>{claimed++;};
- c.api=async()=>{calls++;c.autoSolveAll=false;return {json:async()=>({claimed:5,solved:5,partial:0,invalid:0,errors:0,file:{remaining:5,done:5,total:10}})};};
+ let calls=0,claimed=0,stops=0;c.claim=async()=>{claimed++;};c.release=async()=>{stops++;};
+ c.api=async()=>{calls++;vm.runInContext("stopRequested=true",c);c.autoSolveAll=false;return {json:async()=>({claimed:5,solved:5,partial:0,invalid:0,errors:0,file:{remaining:5,done:5,total:10}})};};
  await c.doAutoSolveBatch(true);
- assert.equal(calls,1);assert.equal(claimed,1);assert.match(c.$('auto-solve-message').textContent,/Stopped\. 5 saved/);
+ assert.equal(calls,1);assert.equal(claimed,0);assert.equal(stops,1);assert.match(c.$('auto-solve-message').textContent,/Stopped\. 5 saved/);
+});
+
+test('busy run returns the second tab to the file list with an error',async()=>{
+ const c=context();c.current=null;c.history={replaceState(){}};c.loadFiles=async()=>{};
+ c.api=async()=>{throw Object.assign(new Error('A file is already running.'),{kind:'run_busy',status:409});};
+ c.notify=(message,error)=>{c.notice=message;c.isError=error;};
+ vm.runInContext(extract('function leaveWorkView()','async function refresh()'),c);
+ vm.runInContext(extract('async function claim()','async function renew()'),c);
+ await c.claim();
+ assert.equal(c.fileId,null);assert.equal(c.busy,false);assert.equal(c.isError,true);
+ assert.match(c.notice,/already running/);assert.equal(c.$('files-view').hidden,false);
+});
+
+test('leaving work releases the reservation even between rows, reading data does not',async()=>{
+ const c=context();c.current=null;
+ const posted=[];c.api=async(path,options)=>posted.push([path,JSON.parse(options.body)]);
+ vm.runInContext(extract('async function release()','async function openFile('),c);
+ await c.release();c.dataOnly=true;await c.release();
+ assert.deepEqual(posted,[['/api/files/file/stop',{worker_id:'worker'}]]);
 });
