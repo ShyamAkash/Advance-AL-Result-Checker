@@ -364,3 +364,35 @@ test('leaving work releases the reservation even between rows, reading data does
  await c.release();c.dataOnly=true;await c.release();
  assert.deepEqual(posted,[['/api/files/file/stop',{worker_id:'worker'}]]);
 });
+
+test('key_busy during auto-solve-batch keeps the file open and restores current NIC',async()=>{
+ const c=context();c.autoSolving=false;c.autoSolveAll=false;c.nonecapConfig={enabled:true,user_keys_allowed:true,common_key_allowed:true,has_own_key:false};
+ let claimed=0;c.claim=async()=>{claimed++;};
+ c.api=async()=>{throw Object.assign(new Error('This API key is already running another file.'),{kind:'key_busy',status:409});};
+ vm.runInContext(extract('function autoSolveMessage(','async function startApp()'),c);
+ await c.doAutoSolveBatch(false);
+ assert.equal(c.fileId,'file');assert.equal(c.current.id,'item');assert.equal(claimed,0);
+ assert.equal(c.$('auto-solve-message').className,'error');
+ assert.match(c.$('auto-solve-message').textContent,/API key is already running/);
+});
+
+test('key_busy during claim returns user to file list with error',async()=>{
+ const c=context();c.current=null;c.history={replaceState(){}};c.loadFiles=async()=>{};
+ c.api=async()=>{throw Object.assign(new Error('This API key is already running another file.'),{kind:'key_busy',status:409});};
+ c.notify=(message,error)=>{c.notice=message;c.isError=error;};
+ vm.runInContext(extract('function leaveWorkView()','async function refresh()'),c);
+ vm.runInContext(extract('async function claim()','async function renew()'),c);
+ await c.claim();
+ assert.equal(c.fileId,null);assert.equal(c.isError,true);assert.match(c.notice,/API key is already running/);
+});
+
+test('nav API key button tracks user_keys_allowed setting',()=>{
+ const c=context();c.autoSolving=false;c.autoSolveAll=false;c.current=null;
+ c.nonecapConfig={enabled:true,user_keys_allowed:true,common_key_allowed:false,has_own_key:false};
+ vm.runInContext(extract('function renderNonecap()','function renderControls()'),c);
+ c.renderNonecap();
+ assert.equal(c.$('nav-nonecap-key-btn').hidden,false);
+ c.nonecapConfig={enabled:true,user_keys_allowed:false,common_key_allowed:true,has_own_key:false};
+ c.renderNonecap();
+ assert.equal(c.$('nav-nonecap-key-btn').hidden,true);
+});

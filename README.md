@@ -53,8 +53,8 @@ Uploads immediately show counts of complete and partial records. Complete record
 ## Shared assignments and progress
 
 - Files and results are stored in PostgreSQL. Progress refreshes from the server every two seconds while the page is visible.
-- Only one file can run across the site. The first tab to reserve a file keeps it between rows and batches. Competing starts, even on the same file or from a second tab of the same login, receive HTTP 409 with `run_busy`. Data and Excel downloads stay available.
-- PostgreSQL creates the single-row `result_active_run` table during initialization. Back, logout, file deletion and completion release the reservation. Stop releases it after the current batch finishes. If the browser disconnects without releasing the reservation, it expires after five minutes without renewal.
+- Multiple files can run at the same time when each file uses a different API key (one file per API key). A single file can have only one active worker/tab at a time, and starting a second file with an API key that is already running (including the common key, even if entered as a personal key) returns HTTP 409 with `key_busy`. Competing starts on an already-active file receive HTTP 409 with `run_busy`. Data and Excel downloads stay available.
+- PostgreSQL creates the `result_active_run` table during initialization (keyed by `file_id`, with unique indexes on `worker` and non-null `key_hash`). Existing single-row tables migrate automatically. Back, logout, file deletion and completion release the reservation. Stop releases it after the current batch finishes. If the browser disconnects without releasing the reservation, it expires after five minutes without renewal.
 - Within that run a transaction claims each NIC with `FOR UPDATE SKIP LOCKED`.
 - Duplicate NIC rows share one work item. Workbook updates preserve the original row positions and duplicate rows; file progress counts distinct NICs.
 - Claims last five minutes and renew every thirty seconds while the client is available. Disconnects eventually free the claim. Expired or replaced lease tokens cannot save results, even if the old client submits late.

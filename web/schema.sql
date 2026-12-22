@@ -15,13 +15,31 @@ CREATE TABLE IF NOT EXISTS result_files (
 -- Adding the column backfills TRUE once; reruns preserve headerless uploads.
 ALTER TABLE result_files ADD COLUMN IF NOT EXISTS has_title_row BOOLEAN NOT NULL DEFAULT TRUE;
 
--- A single expiring reservation covers the gaps between row assignments.
+-- Each file can have one active run, and each API key can run only one file at a time.
 CREATE TABLE IF NOT EXISTS result_active_run (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    file_id UUID NOT NULL REFERENCES result_files(id) ON DELETE CASCADE,
+    file_id UUID PRIMARY KEY REFERENCES result_files(id) ON DELETE CASCADE,
     worker TEXT NOT NULL,
+    key_hash TEXT,
     expires_at TIMESTAMPTZ NOT NULL
 );
+-- Migrate deployments created with the old single-row (id = 1) reservation table.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'result_active_run'
+          AND column_name = 'id'
+    ) THEN
+        ALTER TABLE result_active_run DROP CONSTRAINT result_active_run_pkey;
+        ALTER TABLE result_active_run DROP COLUMN id;
+        ALTER TABLE result_active_run ADD PRIMARY KEY (file_id);
+    END IF;
+END $$;
+ALTER TABLE result_active_run ADD COLUMN IF NOT EXISTS key_hash TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS result_active_run_worker ON result_active_run(worker);
+CREATE UNIQUE INDEX IF NOT EXISTS result_active_run_key_hash
+    ON result_active_run(key_hash) WHERE key_hash IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS result_items (
     id UUID PRIMARY KEY,

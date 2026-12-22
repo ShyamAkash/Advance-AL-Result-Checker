@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import os
 import threading
 from contextlib import contextmanager
@@ -20,9 +23,19 @@ SCHEMA = Path(__file__).with_name('schema.sql').read_text()
 
 
 def _fernet():
-    import hashlib, base64
     raw = '\0'.join(os.environ.get(k, '') for k in ('SESSION_SECRET', 'APP_PASSWORD', 'ADMIN_PASSWORD', 'SUPERADMIN_PASSWORD'))
     return Fernet(base64.urlsafe_b64encode(hashlib.sha256(('nonecap-key-v1\0' + raw).encode()).digest()))
+
+
+def api_key_fingerprint(api_key: str | None) -> str | None:
+    if not isinstance(api_key, str):
+        return None
+    key = api_key.strip()
+    if not key:
+        return None
+    raw = '\0'.join(os.environ.get(k, '') for k in ('SESSION_SECRET', 'APP_PASSWORD', 'ADMIN_PASSWORD', 'SUPERADMIN_PASSWORD'))
+    secret = hashlib.sha256(('nonecap-key-id-v1\0' + raw).encode()).digest()
+    return hmac.new(secret, key.encode(), hashlib.sha256).hexdigest()
 
 
 class StorageNotConfigured(Exception):
@@ -34,7 +47,11 @@ class MissingFile(Exception):
 
 
 class RunBusy(Exception):
-    pass
+    def __init__(self, message: str = 'This file is already running. Wait for it to finish or stop before starting another run.',
+                 *, reason: str = 'file_busy'):
+        self.message = message
+        self.reason = reason
+        super().__init__(message)
 
 
 class LeaseLost(Exception):
@@ -243,51 +260,90 @@ class PostgresStore(MonitoringStore):
         return dict(row)
 
     @staticmethod
-    def _reserve_run(conn, file_id, worker):
-        # PostgreSQL arbitrates simultaneous starts across all application instances.
-        # Only the winning session, tab and file can continue an unexpired run.
+    def _reserve_run(conn, file_id, worker, key_hash=None):
+        # Serialize run reservations briefly so multi-file and per-key checks
+        # never race or deadlock across application instances.
+        conn.execute('SELECT pg_advisory_xact_lock(7639041202672)')
         if not conn.execute('SELECT 1 FROM result_files WHERE id=%s', (file_id,)).fetchone():
             raise MissingFile
-        won = conn.execute('''INSERT INTO result_active_run AS active (id,file_id,worker,expires_at)
-            VALUES (1,%s,%s,clock_timestamp()+(%s * interval '1 second'))
-            ON CONFLICT (id) DO UPDATE SET file_id=excluded.file_id,worker=excluded.worker,
-                expires_at=excluded.expires_at
-            WHERE active.expires_at<=clock_timestamp()
-               OR (active.file_id=excluded.file_id AND active.worker=excluded.worker)
-            RETURNING id''', (file_id, worker, LEASE_SECONDS)).fetchone()
-        if not won:
-            raise RunBusy
-        # Respect outstanding assignments from before the migration. Also reject
-        # a second start while this tab has a batch in flight.
-        if conn.execute('''SELECT 1 FROM result_items WHERE lease_owner IS NOT NULL
-                AND lease_until>clock_timestamp() AND (file_id<>%s OR lease_owner<>%s)
-                LIMIT 1''', (file_id, worker)).fetchone():
-            raise RunBusy
+        conn.execute('DELETE FROM result_active_run WHERE expires_at<=clock_timestamp()')
         conn.execute('''UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL
                         WHERE lease_owner IS NOT NULL AND lease_until<=clock_timestamp()''')
+        if conn.execute('SELECT 1 FROM result_active_run WHERE file_id=%s AND worker<>%s',
+                        (file_id, worker)).fetchone():
+            raise RunBusy('This file is already running in another session or tab.', reason='file_busy')
+        if conn.execute('SELECT 1 FROM result_active_run WHERE worker=%s AND file_id<>%s',
+                        (worker, file_id)).fetchone():
+            raise RunBusy('This tab is already running another file. Stop it first.', reason='worker_busy')
+        if key_hash is not None and conn.execute(
+            'SELECT 1 FROM result_active_run WHERE key_hash=%s AND (file_id<>%s OR worker<>%s)',
+            (key_hash, file_id, worker),
+        ).fetchone():
+            raise RunBusy(
+                'This API key is already running another file. Use a different API key or wait for the other run to finish.',
+                reason='key_busy',
+            )
+        # Respect outstanding assignments from before the migration. Also reject
+        # a second start while this tab has a batch in flight.
+        batch_prefix = worker + ':batch:'
+        if conn.execute('''SELECT 1 FROM result_items WHERE file_id=%s AND lease_owner IS NOT NULL
+                AND lease_until>clock_timestamp() AND lease_owner<>%s LIMIT 1''',
+                (file_id, worker)).fetchone():
+            if conn.execute('''SELECT 1 FROM result_items WHERE file_id=%s AND lease_owner IS NOT NULL
+                    AND lease_until>clock_timestamp() AND starts_with(lease_owner,%s) LIMIT 1''',
+                    (file_id, batch_prefix)).fetchone():
+                raise RunBusy('A batch is already running on this file.', reason='batch_busy')
+            raise RunBusy('This file is already running in another session or tab.', reason='file_busy')
+        if conn.execute('''SELECT 1 FROM result_items WHERE file_id<>%s AND lease_owner IS NOT NULL
+                AND lease_until>clock_timestamp() AND (lease_owner=%s OR starts_with(lease_owner,%s)) LIMIT 1''',
+                (file_id, worker, batch_prefix)).fetchone():
+            raise RunBusy('This tab is already running another file. Stop it first.', reason='worker_busy')
+        conn.execute('''INSERT INTO result_active_run (file_id,worker,key_hash,expires_at)
+            VALUES (%s,%s,%s,clock_timestamp()+(%s * interval '1 second'))
+            ON CONFLICT (file_id) DO UPDATE SET worker=excluded.worker,
+                key_hash=COALESCE(excluded.key_hash,result_active_run.key_hash),
+                expires_at=excluded.expires_at''',
+            (file_id, worker, key_hash, LEASE_SECONDS))
 
     @staticmethod
-    def _renew_run(conn, file_id, owner):
+    def _renew_run(conn, file_id, owner, key_hash=None):
         worker = owner.partition(':batch:')[0]
+        if key_hash is not None:
+            conn.execute('SELECT pg_advisory_xact_lock(7639041202672)')
+            conn.execute('DELETE FROM result_active_run WHERE expires_at<=clock_timestamp()')
+            if conn.execute(
+                'SELECT 1 FROM result_active_run WHERE key_hash=%s AND (file_id<>%s OR worker<>%s)',
+                (key_hash, file_id, worker),
+            ).fetchone():
+                raise RunBusy(
+                    'This API key is already running another file. Use a different API key or wait for the other run to finish.',
+                    reason='key_busy',
+                )
+            if not conn.execute('''UPDATE result_active_run
+                    SET key_hash=%s,expires_at=clock_timestamp()+(%s * interval '1 second')
+                    WHERE file_id=%s AND worker=%s AND expires_at>clock_timestamp()
+                    RETURNING file_id''', (key_hash, LEASE_SECONDS, file_id, worker)).fetchone():
+                raise LeaseLost
+            return
         if not conn.execute('''UPDATE result_active_run
                 SET expires_at=clock_timestamp()+(%s * interval '1 second')
                 WHERE file_id=%s AND worker=%s AND expires_at>clock_timestamp()
-                RETURNING id''', (LEASE_SECONDS, file_id, worker)).fetchone():
+                RETURNING file_id''', (LEASE_SECONDS, file_id, worker)).fetchone():
             raise LeaseLost
 
     def stop_run(self, file_id, worker):
         with self.transaction() as conn:
             stopped = conn.execute('''DELETE FROM result_active_run
-                WHERE file_id=%s AND worker=%s RETURNING id''', (file_id, worker)).fetchone()
+                WHERE file_id=%s AND worker=%s RETURNING file_id''', (file_id, worker)).fetchone()
             if stopped:
                 conn.execute('''UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL
                     WHERE file_id=%s AND (lease_owner=%s OR starts_with(lease_owner,%s))''',
                     (file_id, worker, worker + ':batch:'))
             return bool(stopped)
 
-    def claim(self, file_id, owner):
+    def claim(self, file_id, owner, *, key_hash=None):
         with self.transaction() as conn:
-            self._reserve_run(conn, file_id, owner)
+            self._reserve_run(conn, file_id, owner, key_hash=key_hash)
             current = conn.execute('''SELECT * FROM result_items WHERE file_id=%s AND lease_owner=%s
                 AND lease_until>clock_timestamp() FOR UPDATE''', (file_id, owner)).fetchone()
             if current:
@@ -307,11 +363,11 @@ class PostgresStore(MonitoringStore):
                 conn.execute('DELETE FROM result_active_run WHERE file_id=%s AND worker=%s', (file_id, owner))
             return public_item(row)
 
-    def claim_batch(self, file_id, owner_prefix, count=5, *, item_id=None, lease_token=None):
+    def claim_batch(self, file_id, owner_prefix, count=5, *, item_id=None, lease_token=None, key_hash=None):
         """Claim up to ``count`` available NICs for concurrent processing."""
         count = max(1, min(int(count), 5))
         with self.transaction() as conn:
-            self._reserve_run(conn, file_id, owner_prefix)
+            self._reserve_run(conn, file_id, owner_prefix, key_hash=key_hash)
             claimed = []
             if item_id is not None and lease_token is not None:
                 current = conn.execute('''UPDATE result_items SET lease_until=clock_timestamp()+(%s * interval '1 second')
@@ -349,9 +405,9 @@ class PostgresStore(MonitoringStore):
                 conn.execute('DELETE FROM result_active_run WHERE file_id=%s AND worker=%s', (file_id, owner_prefix))
             return claimed
 
-    def lease(self, file_id, item_id, owner, token):
+    def lease(self, file_id, item_id, owner, token, *, key_hash=None):
         with self.transaction() as conn:
-            self._renew_run(conn, file_id, owner)
+            self._renew_run(conn, file_id, owner, key_hash=key_hash)
             row = conn.execute('''UPDATE result_items SET lease_until=clock_timestamp()+(%s * interval '1 second')
                 WHERE id=%s AND file_id=%s AND lease_owner=%s AND lease_token=%s
                     AND lease_until>clock_timestamp() RETURNING *''',

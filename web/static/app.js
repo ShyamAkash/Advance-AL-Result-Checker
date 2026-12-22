@@ -50,6 +50,9 @@ async function saveAccessSettings(){
  finally{accessSettingsVersion++;accessSettingsSaving=false;$('nonecap-enabled').disabled=false;$('nonecap-common-key').disabled=false;$('nonecap-user-keys').disabled=false;renderNonecap();}
 }
 function renderNonecap(){
+ const canUseOwnKey=!!(nonecapConfig.enabled&&nonecapConfig.user_keys_allowed);
+ $('nav-nonecap-key-btn').hidden=!canUseOwnKey;
+ $('nav-nonecap-key-btn').disabled=autoSolving||autoSolveAll;
  const show=nonecapConfig.enabled&&!dataOnly&&(!!current||autoSolving||autoSolveAll);
  $('nonecap-panel').hidden=!show;
  if(show){
@@ -165,7 +168,7 @@ async function openFile(id,readOnly=false){
  catch(error){notify(error.message,true);}finally{busy=false;renderControls();sendPresence(true);}
 }
 async function claim(){if(busy||!fileId||current||dataOnly)return;busy=true;renderControls();try{const data=await(await api('/api/files/'+fileId+'/claim',post({worker_id:workerId}))).json();current=data.item;healthy=true;nextRenewAt=Date.now()+30000;resetCaptcha();if(!current){fileInfo=await(await api('/api/files/'+fileId)).json();workMessage(fileInfo.remaining?'No available NICs.':'Complete.');renderProgress();}else{workMessage('');if(mode==='inline')ensureCaptcha();}}catch(error){
- if(error.kind==='run_busy'){
+ if(error.kind==='run_busy'||error.kind==='key_busy'){
   leaveWorkView();notify(error.message,true);await loadFiles().catch(()=>{});sendPresence(true);
  }else workMessage(error.message,true);
 }finally{busy=false;renderControls();}}
@@ -223,7 +226,7 @@ async function doAutoSolve(){
   autoSolving=false;busy=false;
   if(fileInfo.remaining&&fileId===id)await claim();
  }catch(error){
-  if(error.status===409||error.status===502){
+  if(error.kind!=='key_busy'&&(error.status===409||error.status===502)){
    current=null;healthy=true;resetCaptcha();
    if(error.status===502&&fileId===id){fileInfo=await(await api('/api/files/'+id)).json().catch(()=>fileInfo);renderProgress();await loadRows().catch(()=>{});}
   }
@@ -240,14 +243,16 @@ async function doAutoSolveBatch(loop=false){
   return;
  }
  const id=fileId;stopRequested=false;autoSolving=true;busy=true;autoSolveAll=!!loop;renderControls();
- let totalSaved=0,totalInvalid=0,totalErrors=0,emptyBatches=0;
+ let totalSaved=0,totalInvalid=0,totalErrors=0,emptyBatches=0,previous=null,keyBusy=false;
  try{
   do{
    const tally=(totalSaved||totalInvalid)?' ('+totalSaved+' saved'+(totalInvalid?', '+totalInvalid+' invalid':'')+')':'';
    autoSolveMessage('Solving up to 5 NICs concurrently...'+tally);
    const payload={worker_id:workerId,count:5,...(current?{item_id:current.id,lease_token:current.lease_token}:{})};
+   previous=current;
    current=null;resetCaptcha();
    const data=await(await api('/api/files/'+id+'/auto-solve-batch',post(payload))).json();
+   previous=null;
    if(fileId!==id){autoSolveAll=false;break;}
    const batchSaved=(data.solved||0)+(data.partial||0);
    totalSaved+=batchSaved;totalInvalid+=data.invalid||0;totalErrors+=data.errors||0;
@@ -314,13 +319,17 @@ async function doAutoSolveBatch(loop=false){
   }while(autoSolveAll&&fileId===id);
  }catch(error){
   autoSolveAll=false;
-  if(error.kind==='run_busy'){
+  if(error.kind==='key_busy'){
+   keyBusy=true;
+   if(previous)current=previous;
+   autoSolveMessage(error.message,true);
+  }else if(error.kind==='run_busy'){
    leaveWorkView();notify(error.message,true);await loadFiles().catch(()=>{});sendPresence(true);
   }else autoSolveMessage(error.message,true);
  }finally{
   if(stopRequested&&fileId===id)await release();
   autoSolving=false;autoSolveAll=false;busy=false;renderControls();
-  if(!stopRequested&&fileId===id&&!current&&!dataOnly&&fileInfo&&fileInfo.remaining>0)await claim();
+  if(!stopRequested&&!keyBusy&&fileId===id&&!current&&!dataOnly&&fileInfo&&fileInfo.remaining>0)await claim();
  }
 }
 async function startApp(){
@@ -347,7 +356,8 @@ $('next').addEventListener('click',()=>claim());$('skip').addEventListener('clic
 $('prepare').addEventListener('click',async()=>{if(!current||busy||!officialEnabled())return;busy=true;renderControls();try{await bridge('prepare',{nic:current.nic,year:fileInfo.exam_year});if(officialEnabled())workMessage('Complete CAPTCHA, then return and fetch.');}catch(error){workMessage(error.message,true);if(officialEnabled())$('helper-dialog').showModal();}finally{busy=false;renderControls();}});
 $('fetch-helper').addEventListener('click',async()=>{if(!current||busy||!officialEnabled())return;const nic=current.nic;busy=true;renderControls();try{const data=await bridge('read',{nic});if(!officialEnabled())return;if(data.nic!==nic)throw new Error('Different NIC. Open the official page again.');busy=false;await fetchResult(data.token);}catch(error){workMessage(error.message,true);}finally{busy=false;renderControls();}});
 $('helper-guide').addEventListener('click',()=>{if(officialEnabled())$('helper-dialog').showModal();});$('close-helper').addEventListener('click',()=>$('helper-dialog').close());$('origin').value=location.origin;
-$('auto-solve').addEventListener('click',()=>{autoSolveAll=false;doAutoSolve();});$('auto-solve-5').addEventListener('click',()=>{autoSolveAll=false;doAutoSolveBatch(false);});$('auto-solve-all').addEventListener('click',()=>{if(autoSolveAll){stopRequested=true;autoSolveAll=false;autoSolveMessage('Stopping after current batch finishes...');renderControls();return;}if(!window.confirm('Auto-solve all remaining NICs (5 at a time)? This will use API credits.'))return;doAutoSolveBatch(true);});$('nonecap-key-btn').addEventListener('click',()=>{for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}$('nonecap-key-hint').textContent=nonecapConfig.common_key_allowed?'Enter your API key for auto-solving, or remove it to use the common key.':'Enter your own NoneCap API key for auto-solving (common key is disabled).';$('remove-nonecap-key').hidden=!nonecapConfig.has_own_key;$('nonecap-key-dialog').showModal();});
+function openNonecapKeyDialog(){for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}$('nonecap-key-hint').textContent=nonecapConfig.common_key_allowed?'Enter your API key for auto-solving, or remove it to use the common key.':'Enter your own NoneCap API key for auto-solving (common key is disabled).';$('remove-nonecap-key').hidden=!nonecapConfig.has_own_key;$('nonecap-key-dialog').showModal();}
+$('auto-solve').addEventListener('click',()=>{autoSolveAll=false;doAutoSolve();});$('auto-solve-5').addEventListener('click',()=>{autoSolveAll=false;doAutoSolveBatch(false);});$('auto-solve-all').addEventListener('click',()=>{if(autoSolveAll){stopRequested=true;autoSolveAll=false;autoSolveMessage('Stopping after current batch finishes...');renderControls();return;}if(!window.confirm('Auto-solve all remaining NICs (5 at a time)? This will use API credits.'))return;doAutoSolveBatch(true);});$('nonecap-key-btn').addEventListener('click',openNonecapKeyDialog);$('nav-nonecap-key-btn').addEventListener('click',openNonecapKeyDialog);
 $('download-results').addEventListener('click',()=>download('/api/files/'+fileId+'/excel',fileInfo.name));
 $('rows-view').addEventListener('change',()=>{rowView=$('rows-view').value;offset=0;loadRows().catch(error=>notify(error.message,true));});
 $('previous-page').addEventListener('click',()=>{offset=Math.max(0,offset-50);loadRows().catch(error=>notify(error.message,true));});$('next-page').addEventListener('click',()=>{offset+=50;loadRows().catch(error=>notify(error.message,true));});

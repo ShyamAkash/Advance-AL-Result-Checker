@@ -48,41 +48,74 @@ class PostgresQueueTests(unittest.TestCase):
         self.store.create_file(file_id,'test.xlsx','2025',{'url':'https://test/original','pathname':'original'},records or [record(n) for n in nics])
         return file_id
 
-    def test_only_one_worker_can_start_across_files_and_tabs(self):
-        for same_file in (True, False):
-            with self.subTest(same_file=same_file):
-                files=[self.file(['200012345678','912345678V']) for _ in range(2)]
-                barrier=threading.Barrier(12)
-                def start(i):
-                    file=files[0 if same_file else i % 2]
-                    worker=f'session-{i}:tab'
-                    barrier.wait()
-                    try:
-                        item=self.store.claim(file,worker)
-                        return file,worker,item
-                    except RunBusy:
-                        return None
-                with ThreadPoolExecutor(max_workers=12) as pool:
-                    winners=[result for result in pool.map(start,range(12)) if result]
-                self.assertEqual(len(winners),1)
-                file,worker,item=winners[0]
-                self.assertTrue(item)
-                self.assertEqual(sum(self.store.get_file(f)['active'] for f in files),1)
-                self.assertTrue(self.store.stop_run(file,worker))
+    def test_only_one_worker_per_file_and_one_file_per_key(self):
+        # Same file: only one worker wins.
+        file=self.file(['200012345678','912345678V'])
+        barrier=threading.Barrier(12)
+        def start_same(i):
+            worker=f'session-{i}:tab'
+            barrier.wait()
+            try:
+                item=self.store.claim(file,worker,key_hash=f'key-{i}')
+                return worker,item
+            except RunBusy:
+                return None
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            winners=[result for result in pool.map(start_same,range(12)) if result]
+        self.assertEqual(len(winners),1)
+        worker,item=winners[0]
+        self.assertTrue(item)
+        self.assertEqual(self.store.get_file(file)['active'],1)
+        self.assertTrue(self.store.stop_run(file,worker))
+
+        # Different files with the same API key: only one file wins.
+        files=[self.file(['200012345678']) for _ in range(4)]
+        barrier2=threading.Barrier(4)
+        def start_same_key(i):
+            barrier2.wait()
+            try:
+                return files[i],f'session-{i}:tab',self.store.claim(files[i],f'session-{i}:tab',key_hash='shared-key')
+            except RunBusy as exc:
+                self.assertEqual(exc.reason,'key_busy')
+                return None
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            key_winners=[result for result in pool.map(start_same_key,range(4)) if result]
+        self.assertEqual(len(key_winners),1)
+        self.assertTrue(self.store.stop_run(key_winners[0][0],key_winners[0][1]))
+
+    def test_multiple_files_can_run_concurrently_with_distinct_keys(self):
+        files=[self.file(['200012345678','912345678V']) for _ in range(3)]
+        workers=[(files[i],f'session-{i}:tab',f'key-{i}') for i in range(3)]
+        claimed=[self.store.claim(f,w,key_hash=k) for f,w,k in workers]
+        self.assertTrue(all(claimed))
+        for f in files:
+            self.assertEqual(self.store.get_file(f)['active'],1)
+        # Reusing any active key on a fourth file is rejected.
+        extra=self.file(['200112345678'])
+        with self.assertRaises(RunBusy) as ctx:
+            self.store.claim(extra,'session-9:tab',key_hash='key-1')
+        self.assertEqual(ctx.exception.reason,'key_busy')
+        # A fourth distinct key can run concurrently right away.
+        self.assertIsNotNone(self.store.claim(extra,'session-9:tab',key_hash='key-9'))
+        # Stopping the owner of key-1 frees only key-1 and its file.
+        self.assertTrue(self.store.stop_run(files[1],'session-1:tab'))
+        self.assertIsNotNone(self.store.claim(files[1],'session-10:tab',key_hash='key-1'))
+        with self.assertRaises(RunBusy):
+            self.store.claim(files[0],'session-11:tab',key_hash='key-11')
 
     def test_run_survives_the_gap_between_rows_and_ends_on_completion(self):
         file=self.file(['200012345678','912345678V'])
         other=self.file(['200112345678'])
-        first=self.store.claim(file,'a')
+        first=self.store.claim(file,'a',key_hash='key-a')
         self.store.finish(file,first['id'],'a',first['lease_token'],complete(first['nic']))
         self.assertFalse(self.store.stop_run(file,'b'))
         self.assertFalse(self.store.stop_run(other,'a'))
-        with self.assertRaises(RunBusy):self.store.claim(file,'b')
-        with self.assertRaises(RunBusy):self.store.claim_batch(other,'b')
+        with self.assertRaises(RunBusy):self.store.claim(file,'b',key_hash='key-b')
+        with self.assertRaises(RunBusy):self.store.claim_batch(other,'b',key_hash='key-a')
         self.assertEqual(len(self.store.rows(file)),2)
         second=self.store.claim(file,'a')
         self.store.finish(file,second['id'],'a',second['lease_token'],complete(second['nic']))
-        self.assertIsNotNone(self.store.claim(other,'b'))
+        self.assertIsNotNone(self.store.claim(other,'b',key_hash='key-a'))
 
     def test_stop_fences_old_worker_and_allows_immediate_handoff(self):
         file=self.file(['200012345678'])
@@ -97,45 +130,86 @@ class PostgresQueueTests(unittest.TestCase):
     def test_claim_batch_claims_five_distinct_nics_and_preserves_current_item(self):
         nics=['200012345678','912345678V','200112345678','200212345678','200312345678','200412345678']
         file=self.file(nics)
-        first=self.store.claim(file,'session-a:worker-1')
-        batch=self.store.claim_batch(file,'session-a:worker-1',5,item_id=first['id'],lease_token=first['lease_token'])
+        first=self.store.claim(file,'session-a:worker-1',key_hash='key-a')
+        batch=self.store.claim_batch(file,'session-a:worker-1',5,item_id=first['id'],lease_token=first['lease_token'],key_hash='key-a')
         self.assertEqual(len(batch),5)
         self.assertEqual(batch[0]['nic'],first['nic'])
         self.assertEqual(len({item['nic'] for item in batch}),5)
-        with self.assertRaises(RunBusy):self.store.claim(file,'session-b:worker-2')
-        with self.assertRaises(RunBusy):self.store.claim_batch(file,'session-b:worker-2')
-        with self.assertRaises(RunBusy):self.store.claim_batch(file,'session-a:worker-1')
+        with self.assertRaises(RunBusy):self.store.claim(file,'session-b:worker-2',key_hash='key-b')
+        with self.assertRaises(RunBusy):self.store.claim_batch(file,'session-b:worker-2',key_hash='key-b')
+        with self.assertRaises(RunBusy):self.store.claim_batch(file,'session-a:worker-1',key_hash='key-a')
         for item in batch:
             self.store.finish(file,item['id'],item['lease_owner'],item['lease_token'],complete(item['nic']))
         self.assertEqual(self.store.get_file(file)['complete'],5)
 
+    def test_lease_upgrades_unkeyed_run_and_rejects_duplicate_key(self):
+        first=self.file(['200012345678'])
+        second=self.file(['912345678V'])
+        item1=self.store.claim(first,'a')
+        item2=self.store.claim(second,'b')
+        # Upgrading first file to key-1 succeeds; second file cannot also use key-1.
+        self.store.lease(first,item1['id'],'a',item1['lease_token'],key_hash='key-1')
+        with self.assertRaises(RunBusy) as ctx:
+            self.store.lease(second,item2['id'],'b',item2['lease_token'],key_hash='key-1')
+        self.assertEqual(ctx.exception.reason,'key_busy')
+        # Second file can upgrade to its own key-2 and run concurrently.
+        self.store.lease(second,item2['id'],'b',item2['lease_token'],key_hash='key-2')
+
     def test_skip_keeps_run_until_next_claim_and_no_work_releases_it(self):
         file=self.file(['200012345678'])
         other=self.file(['912345678V'])
-        item=self.store.claim(file,'a')
+        item=self.store.claim(file,'a',key_hash='key-a')
         self.store.release(file,item['id'],'a',item['lease_token'],defer=True)
-        with self.assertRaises(RunBusy):self.store.claim(other,'b')
+        with self.assertRaises(RunBusy):self.store.claim(other,'b',key_hash='key-a')
         self.assertIsNone(self.store.claim(file,'a'))
-        self.assertIsNotNone(self.store.claim(other,'b'))
+        self.assertIsNotNone(self.store.claim(other,'b',key_hash='key-a'))
 
-    def test_existing_assignment_blocks_other_files_after_schema_upgrade(self):
+    def test_existing_assignment_blocks_same_file_and_same_worker_after_schema_upgrade(self):
         file=self.file(['200012345678'])
         other=self.file(['912345678V'])
         self.store.claim(file,'a')
         with self.store.transaction() as conn:conn.execute('DELETE FROM result_active_run')
-        with self.assertRaises(RunBusy):self.store.claim(other,'b')
+        with self.assertRaises(RunBusy):self.store.claim(file,'b')
+        with self.assertRaises(RunBusy):self.store.claim(other,'a')
         self.assertIsNotNone(self.store.claim(file,'a'))
 
     def test_competing_batch_cannot_interrupt_or_stop_another_worker(self):
         file=self.file(['200012345678','912345678V'])
         other=self.file(['200112345678'])
-        self.store.claim_batch(file,'s1:tab',2)
-        with self.assertRaises(RunBusy):self.store.claim_batch(other,'s2:tab')
+        self.store.claim_batch(file,'s1:tab',2,key_hash='key-1')
+        with self.assertRaises(RunBusy):self.store.claim_batch(other,'s2:tab',key_hash='key-1')
         self.assertFalse(self.store.stop_run(file,'s2:tab'))
         self.assertEqual(self.store.get_file(file)['active'],2)
         self.assertTrue(self.store.stop_run(file,'s1:tab'))
         self.assertEqual(self.store.get_file(file)['active'],0)
-        self.assertIsNotNone(self.store.claim(other,'s2:tab'))
+        self.assertIsNotNone(self.store.claim(other,'s2:tab',key_hash='key-1'))
+
+    def test_single_row_active_run_table_migrates_cleanly(self):
+        schema='run_upgrade_'+uuid4().hex
+        with psycopg.connect(self.base) as conn:
+            conn.execute(sql.SQL('CREATE SCHEMA {}').format(sql.Identifier(schema)))
+        try:
+            dsn=make_conninfo(self.base,options='-c search_path='+schema)
+            from web.store import SCHEMA
+            with psycopg.connect(dsn) as conn:
+                conn.execute(SCHEMA,prepare=False)
+                conn.execute('DROP TABLE result_active_run')
+                conn.execute('''CREATE TABLE result_active_run (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    file_id UUID NOT NULL REFERENCES result_files(id) ON DELETE CASCADE,
+                    worker TEXT NOT NULL,
+                    expires_at TIMESTAMPTZ NOT NULL
+                )''')
+            migrated=PostgresStore(dsn);migrated.initialize()
+            PostgresStore(dsn).initialize()
+            with migrated.transaction() as conn:
+                cols={row['column_name'] for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='result_active_run'"
+                ).fetchall()}
+            self.assertEqual(cols,{'file_id','worker','key_hash','expires_at'})
+        finally:
+            with psycopg.connect(self.base) as conn:
+                conn.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(schema)))
 
     def test_duplicate_input_rows_share_one_assignment_and_keep_export_order(self):
         file=self.file(['200012345678','200012345678','912345678V'])

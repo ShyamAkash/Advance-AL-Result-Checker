@@ -384,6 +384,83 @@ class NoneCapTests(unittest.TestCase):
         self.store.finish.assert_not_called()
         self.assertEqual(self.store.release.call_count, 2)
 
+    def test_auto_solve_uses_key_fingerprint_and_returns_key_busy(self):
+        from web.store import RunBusy, api_key_fingerprint
+        self.signin(admin=False)
+        self.store.get_nonecap_settings.return_value = {
+            'nonecap_enabled': True,
+            'nonecap_user_keys_allowed': True,
+            'nonecap_common_key_allowed': True,
+        }
+        self.store.get_nonecap_key.return_value = 'nc_live_custom_user_key'
+        self.store.lease.side_effect = RunBusy('This API key is already running another file.', reason='key_busy')
+        file_id = uuid4()
+        res = self.client.post(f'/api/files/{file_id}/auto-solve', json={
+            'worker_id': str(uuid4()),
+            'item_id': str(uuid4()),
+            'lease_token': str(uuid4()),
+        })
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(res.json()['error_kind'], 'key_busy')
+        self.assertEqual(
+            self.store.lease.call_args.kwargs['key_hash'],
+            api_key_fingerprint('nc_live_custom_user_key'),
+        )
+        self.assertNotIn('nc_live_custom_user_key', str(self.store.lease.call_args))
+
+        # Common key pasted as a personal key produces the exact same fingerprint.
+        self.assertEqual(
+            api_key_fingerprint('nc_live_default_test_key'),
+            api_key_fingerprint(' nc_live_default_test_key '),
+        )
+        self.assertNotEqual(
+            api_key_fingerprint('nc_live_default_test_key'),
+            api_key_fingerprint('nc_live_custom_user_key'),
+        )
+
+    def test_claim_passes_own_key_hash_only(self):
+        from web.store import api_key_fingerprint
+        self.signin(admin=False)
+        self.store.get_nonecap_settings.return_value = {
+            'nonecap_enabled': True,
+            'nonecap_user_keys_allowed': True,
+            'nonecap_common_key_allowed': True,
+        }
+        # No own key: claim does NOT reserve the common key (lets user open a file to enter their own key).
+        self.store.get_nonecap_key.return_value = None
+        self.store.claim.return_value = None
+        file_id = uuid4()
+        self.assertEqual(self.client.post(f'/api/files/{file_id}/claim', json={'worker_id': str(uuid4())}).status_code, 200)
+        self.assertNotIn('key_hash', self.store.claim.call_args.kwargs)
+
+        # Own key saved: claim passes its hashed fingerprint.
+        self.store.get_nonecap_key.return_value = 'nc_live_user_one'
+        self.assertEqual(self.client.post(f'/api/files/{file_id}/claim', json={'worker_id': str(uuid4())}).status_code, 200)
+        self.assertEqual(self.store.claim.call_args.kwargs['key_hash'], api_key_fingerprint('nc_live_user_one'))
+
+    @patch('app.solve_nonecap', new_callable=AsyncMock)
+    def test_auto_solve_batch_passes_key_hash_and_propagates_key_busy(self, mock_solve):
+        from web.store import RunBusy, api_key_fingerprint
+        self.signin(admin=False)
+        self.store.get_nonecap_settings.return_value = {
+            'nonecap_enabled': True,
+            'nonecap_user_keys_allowed': True,
+            'nonecap_common_key_allowed': False,
+        }
+        self.store.get_nonecap_key.return_value = 'nc_live_batch_key'
+        self.store.claim_batch.side_effect = RunBusy('This API key is already running another file.', reason='key_busy')
+        res = self.client.post(f'/api/files/{uuid4()}/auto-solve-batch', json={
+            'worker_id': str(uuid4()),
+            'count': 5,
+        })
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(res.json()['error_kind'], 'key_busy')
+        self.assertEqual(
+            self.store.claim_batch.call_args.kwargs['key_hash'],
+            api_key_fingerprint('nc_live_batch_key'),
+        )
+        mock_solve.assert_not_awaited()
+
 
 class NoneCapSolverErrorClassificationTests(unittest.IsolatedAsyncioTestCase):
     async def test_sdk_exceptions_map_to_expected_kinds(self):
