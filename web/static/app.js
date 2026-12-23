@@ -205,22 +205,13 @@ $('staff-form').addEventListener('submit',event=>{
 $('cancel-staff').addEventListener('click',()=>$('staff-dialog').close(''));
 async function openFile(id,readOnly=false){
  if(busy)return;
- if(!readOnly){
-  const name=await askStaff();
-  if(!name){
-   history.replaceState({},'',home());
-   if(!fileId){$('work-view').hidden=true;$('files-view').hidden=false;await refresh();}
-   return;
-  }
-  staffName=name;
- }
  if(busy)return;superView=false;$('super-view').hidden=true;autoSolving=false;autoSolveAll=false;$('auto-solve-message').textContent='';$('auto-solve-message').className='';busy=true;renderControls();await release();fileId=id;fileInfo=null;offset=0;dataOnly=readOnly;rowView=readOnly?'complete':'saved';rowsQuery='';if($('rows-search'))$('rows-search').value='';rowsRequest++;filesRequest++;rowsKey='';
  history.replaceState({},'',home()+'?file='+encodeURIComponent(id)+(readOnly?'&view=data':''));
  $('files-view').hidden=true;$('work-view').hidden=false;$('rows-body').replaceChildren();$('rows-empty').hidden=true;$('check-panel').hidden=readOnly;workMessage('');
  try{fileInfo=await(await api('/api/files/'+id)).json();dataOnly=readOnly||fileInfo.remaining===0;if(dataOnly)rowView='complete';renderProgress();await loadRows();busy=false;if(!dataOnly)await claim();}
  catch(error){notify(error.message,true);}finally{busy=false;renderControls();sendPresence(true);}
 }
-async function claim(){if(busy||!fileId||current||dataOnly)return;busy=true;renderControls();try{const data=await(await api('/api/files/'+fileId+'/claim',post({worker_id:workerId,staff_name:staffName}))).json();current=data.item;healthy=true;nextRenewAt=Date.now()+30000;resetCaptcha();if(!current){fileInfo=await(await api('/api/files/'+fileId)).json();workMessage(fileInfo.remaining?'No available NICs.':'Complete.');renderProgress();}else{workMessage('');ensureCaptcha();}}catch(error){
+async function claim(){if(busy||!fileId||current||dataOnly)return;busy=true;renderControls();try{const data=await(await api('/api/files/'+fileId+'/claim',post({worker_id:workerId,...(staffName?{staff_name:staffName}:{})}))).json();current=data.item;healthy=true;nextRenewAt=Date.now()+30000;resetCaptcha();if(!current){fileInfo=await(await api('/api/files/'+fileId)).json();workMessage(fileInfo.remaining?'No available NICs.':'Complete.');renderProgress();}else{workMessage('');ensureCaptcha();}}catch(error){
  if(error.kind==='run_busy'||error.kind==='key_busy'){
   if(error.kind==='key_busy')await release();
   leaveWorkView();notify(error.message,true);await loadFiles().catch(()=>{});sendPresence(true);
@@ -314,7 +305,7 @@ async function doAutoSolveBatch(loop=false){
   do{
    const tally=(totalSaved||totalInvalid)?' ('+totalSaved+' saved'+(totalInvalid?', '+totalInvalid+' invalid':'')+(batchEta?' · '+batchEta:'')+')':'';
    autoSolveMessage('Solving up to 5 NICs concurrently...'+tally);
-   const payload={worker_id:workerId,staff_name:staffName,count:5,...(current?{item_id:current.id,lease_token:current.lease_token}:{})};
+   const payload={worker_id:workerId,...(staffName?{staff_name:staffName}:{}),count:5,...(current?{item_id:current.id,lease_token:current.lease_token}:{})};
    previous=current;
    current=null;resetCaptcha();
    const data=await(await api('/api/files/'+id+'/auto-solve-batch',post(payload))).json();

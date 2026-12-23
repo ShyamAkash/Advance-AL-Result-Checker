@@ -401,11 +401,13 @@ class Worker(BaseModel):
 
 
 class RunStart(Worker):
-    staff_name: str = Field(min_length=1, max_length=100)
+    staff_name: str | None = Field(default=None, max_length=100)
 
     @field_validator('staff_name')
     @classmethod
     def validate_name(cls, value):
+        if value is None or not value.strip():
+            return None
         return reports.staff_name(value)
 
 
