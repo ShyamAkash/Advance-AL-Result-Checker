@@ -137,6 +137,34 @@ class CSVResultsTests(unittest.TestCase):
         self.assertEqual([r['NIC'] for r in core.import_records(csv_results.render(rows))],
                          ['100000000001', '100000000002', '100000000003', 'BAD'])
 
+    def test_unassigned_report_is_editable_after_reupload(self):
+        original = csv_results.render([{'NIC':'200012345678','District':'Galle'}],report=True)
+        row = core.import_records(original)[0]
+        self.assertEqual(row['NIC'],'200012345678')
+        updated = core.update_workbook(original, [saved(row['NIC'],'NON')])
+        record = core.import_records(updated)[0]
+        self.assertEqual(record['District'],'Galle')
+        self.assertEqual(record['Subject Stream'],'Maths')
+        self.assertEqual(store.data_status(record),'complete')
+        exported = csv_results.render([record],report=True)
+        book = load_workbook(BytesIO(exported))
+        self.assertEqual(book['Maths']['C2'].value,row['NIC'])
+        self.assertNotIn('Unassigned',book.sheetnames)
+        book.close()
+
+    def test_database_report_preserves_partial_fields_and_literal_text(self):
+        row={'NIC':'200012345678','Student Name':'=Untrusted','Subject Stream':'Arts',
+             'Subject 2':'Music','Mark 2':'B','Result Note':'=Example','Z-Score':'0'}
+        book=load_workbook(BytesIO(csv_results.render([row],report=True)))
+        sheet=book['Arts']
+        self.assertEqual(sheet['B2'].data_type,'s')
+        self.assertEqual(sheet['N2'].data_type,'s')
+        self.assertIsNone(sheet['F2'].value)
+        self.assertEqual(sheet['H2'].value,'Music')
+        self.assertEqual(sheet['I2'].value,'B')
+        self.assertEqual(sheet['M2'].value,0)
+        book.close()
+
     def test_invalid_only_and_expansion(self):
         rows = csv_results.read_ids(b'NIC\n=1+1\nBAD\nBAD\n').records
         rows.extend({'NIC': str(i)} for i in range(499))

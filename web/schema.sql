@@ -15,6 +15,15 @@ CREATE TABLE IF NOT EXISTS result_files (
 -- Adding the column backfills TRUE once; reruns preserve headerless uploads.
 ALTER TABLE result_files ADD COLUMN IF NOT EXISTS has_title_row BOOLEAN NOT NULL DEFAULT TRUE;
 
+-- Keep earlier contributors when a different staff member resumes a file.
+CREATE TABLE IF NOT EXISTS result_file_staff (
+    file_id UUID NOT NULL REFERENCES result_files(id) ON DELETE CASCADE,
+    name TEXT NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 100),
+    added_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS result_staff_name_file ON result_file_staff(lower(name),file_id);
+CREATE INDEX IF NOT EXISTS result_staff_file ON result_file_staff(file_id);
+
 -- Each file can have one active run, and each API key can run only one file at a time.
 CREATE TABLE IF NOT EXISTS result_active_run (
     file_id UUID PRIMARY KEY REFERENCES result_files(id) ON DELETE CASCADE,
@@ -90,8 +99,7 @@ CREATE TABLE IF NOT EXISTS result_file_rows (
 );
 
 CREATE TABLE IF NOT EXISTS result_settings (
-    id INTEGER PRIMARY KEY CHECK (id=1),
-    official_page_enabled BOOLEAN NOT NULL DEFAULT FALSE
+    id INTEGER PRIMARY KEY CHECK (id=1)
 );
 INSERT INTO result_settings(id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
@@ -158,3 +166,23 @@ CREATE INDEX IF NOT EXISTS result_microsoft_flows_expiry ON result_microsoft_flo
 
 ALTER TABLE result_onedrive_connections ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'msgraph';
 ALTER TABLE result_onedrive_files ADD COLUMN IF NOT EXISTS sync_retry_at TIMESTAMPTZ;
+
+ALTER TABLE result_files ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+ALTER TABLE result_files ADD COLUMN IF NOT EXISTS blob_removed_at TIMESTAMPTZ;
+ALTER TABLE result_files ADD COLUMN IF NOT EXISTS cleanup_due TIMESTAMPTZ;
+ALTER TABLE result_files ALTER COLUMN cleanup_due SET DEFAULT (now()+interval '4 hours');
+UPDATE result_files SET cleanup_due=created_at+interval '4 hours' WHERE cleanup_due IS NULL;
+CREATE INDEX IF NOT EXISTS result_cleanup_due ON result_files(cleanup_due) WHERE blob_removed_at IS NULL;
+ALTER TABLE result_items ADD COLUMN IF NOT EXISTS reused_from UUID REFERENCES result_files(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS result_duplicates_by_nic ON result_items(nic,file_id) WHERE status<>'invalid';
+CREATE INDEX IF NOT EXISTS result_saved_nic ON result_items(nic,file_id) WHERE status='complete';
+CREATE TABLE IF NOT EXISTS result_audit (
+    id BIGSERIAL PRIMARY KEY,
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    file_id UUID,
+    filename TEXT,
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS result_audit_file ON result_audit(file_id,id DESC);

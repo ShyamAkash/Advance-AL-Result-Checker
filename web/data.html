@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><title>Results database</title>
+<link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/data.css">
+<script src="/static/data.js" defer></script>
+</head>
+<body>
+<main>
+<nav><div class="actions"><a href="/superadmin">Overview</a><a href="/superadmin?panel=files">Files</a><strong>Database</strong></div><button class="plain" id="logout">Sign out</button></nav>
+<div class="file-tabs" id="views">
+<button type="button" class="active" data-view="results">Records</button>
+<button type="button" data-view="compare">ICT comparison</button>
+<button type="button" data-view="duplicates">Duplicates</button>
+<button type="button" data-view="bin">Recycle bin</button>
+<button type="button" data-view="audit">Audit log</button>
+</div>
+<section id="history" hidden>
+<h1 id="report-heading"></h1>
+<form id="history-form" class="actions">
+<label>Search<input id="query" maxlength="160" type="search"></label>
+<div class="actions" id="compare-options">
+<label>First year<select id="first-year"></select></label>
+<label>Last year<select id="last-year"></select></label>
+<label>Change<select id="direction"><option value="">All changes</option><option>Improved</option><option>Declined</option><option>Unchanged</option><option>Conflict</option><option>Missing</option></select></label>
+</div>
+<button>Apply</button><button type="button" class="plain" id="compare-download">Export Excel ↓</button>
+</form>
+<p class="muted" id="explain"></p>
+<p id="activity-status" role="status"></p>
+<div class="table-wrap" tabindex="0"><table><thead><tr id="activity-head"></tr></thead><tbody id="activity-body"></tbody></table></div>
+<div class="pagination"><span id="activity-page"></span><button class="plain" id="prev-history">Previous</button><button class="plain" id="next-history">Next</button></div>
+</section>
+<section id="browse">
+<header class="section-head"><h1>Results database</h1><div class="actions">
+<button id="refresh" class="plain">Refresh</button><button id="export" disabled>Export Excel ↓</button></div></header>
+<form id="filters">
+<div class="controls">
+<label class="search">Search<input type="search" name="search" maxlength="200" placeholder="Name, NIC, index, file or subject"></label>
+<label>Staff member<select name="staff"><option value="">All staff</option></select></label>
+<label>Year<select name="year"><option value="">All years</option></select></label>
+<label>Stream<select name="stream"><option value="">All streams</option></select></label>
+<label>District<select name="district"><option value="">All districts</option></select></label>
+<label>ICT grade<select name="grade"><option value="">All grades</option></select></label>
+<label>Status<select name="status"><option value="">All statuses</option><option value="complete">Complete</option><option value="partial">Partial</option><option value="pending">Pending</option><option value="invalid">Invalid</option><option value="error">Error</option></select></label>
+<label>Island rank below<input type="number" min="1" max="10000000" name="island_below" placeholder="Any"></label>
+<label>District rank below<input type="number" min="1" max="10000000" name="district_below" placeholder="Any"></label>
+</div>
+<details id="files"><summary id="selection">All files</summary>
+<div class="actions"><input id="find" placeholder="Find files" type="search" aria-label="Find files">
+<button type="button" class="plain" id="select">Select visible</button>
+<button type="button" class="plain" id="clear">Clear selection</button></div>
+<div id="choices"></div></details>
+<div class="actions"><button type="submit">Apply</button><button type="button" id="reset" class="plain">Reset</button><span id="message" role="status"></span></div>
+</form>
+<section id="results" hidden>
+<div id="numbers"></div>
+<div id="breakdown"></div>
+<div class="section-head"><h2>Records</h2><span class="muted" id="count"></span></div>
+<div class="table-wrap" tabindex="0" aria-label="Student results"><table><thead><tr id="head"></tr></thead><tbody id="records"></tbody></table></div>
+<div class="pagination"><span id="page"></span><button id="previous" class="plain">Previous</button><button id="next" class="plain">Next</button></div>
+</section>
+</section></main>
+<dialog id="assign"><form id="add"><h2>Add staff member</h2><p id="target"></p>
+<input id="staff" aria-label="Staff member name" placeholder="Staff member name" maxlength="100" required autofocus>
+<p role="alert" id="staff-error"></p><div class="actions"><button type="button" id="cancel" class="plain">Cancel</button><button>Save</button></div></form></dialog>
+</body></html>

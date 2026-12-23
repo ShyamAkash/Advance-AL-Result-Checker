@@ -61,14 +61,14 @@ class MonitoringStore:
             leases=conn.execute('''SELECT file_id,count(*)::int AS editing FROM result_items
                 WHERE lease_until>now() GROUP BY file_id''').fetchall()
             totals=conn.execute('''SELECT count(*)::int AS files,
-                coalesce(sum(revision-excel_revision) FILTER(WHERE revision>excel_revision),0)::int AS pending_revisions
-                FROM result_files''').fetchone()
+                coalesce(sum(revision-excel_revision) FILTER(WHERE revision>excel_revision AND blob_removed_at IS NULL),0)::int AS pending_revisions
+                FROM result_files WHERE deleted_at IS NULL''').fetchone()
             work=conn.execute('''SELECT count(*) FILTER(WHERE status='complete')::int AS complete,
                 count(*) FILTER(WHERE status='partial')::int AS partial,
                 count(*) FILTER(WHERE status='invalid')::int AS invalid,
                 count(*) FILTER(WHERE status='error')::int AS errors,
                 count(*) FILTER(WHERE status IN ('pending','partial','error'))::int AS remaining
-                FROM result_items''').fetchone()
+                FROM result_items WHERE file_id IN (SELECT id FROM result_files WHERE deleted_at IS NULL)''').fetchone()
             links=conn.execute('''SELECT l.file_id,l.connection_id,l.synced_revision,l.last_synced_at,l.sync_error,
                 l.web_url FROM result_onedrive_files l''').fetchall()
             connections=conn.execute('''SELECT c.id,c.display_name,c.email,c.provider,c.connected_at,c.refreshed_at,

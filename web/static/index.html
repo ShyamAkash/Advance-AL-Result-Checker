@@ -14,7 +14,7 @@
 <form id="login-form"><label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required autofocus><button type="submit">Sign in</button><p id="login-error" role="alert"></p></form>
 </section>
 <main id="app" hidden>
-<nav><div id="super-nav" class="actions" hidden><button id="overview-tab" class="plain">Overview</button><button id="files-tab" class="plain">Files</button></div><span></span><div class="actions"><button id="nav-nonecap-key-btn" class="plain" hidden>API Key</button><button id="logout" class="plain">Sign out</button></div></nav>
+<nav><div id="super-nav" class="actions" hidden><button id="overview-tab" class="plain">Overview</button><button id="files-tab" class="plain">Files</button><button id="data-tab" class="plain">Database</button></div><span></span><div class="actions"><button id="nav-nonecap-key-btn" class="plain" hidden>API Key</button><button id="logout" class="plain">Sign out</button></div></nav>
 <section id="super-view" hidden>
 <header class="section-head"><h1>Superadmin</h1><span id="monitor-status" class="muted" role="status">Live</span></header>
 <div id="metrics" class="metrics"></div>
@@ -33,9 +33,9 @@
 <section class="dashboard-section"><h2>Recent sessions</h2><div class="table-wrap"><table class="monitor-table"><thead><tr><th>Session</th><th>Role</th><th>State</th><th>Tabs</th><th>Signed in</th><th>Last seen</th><th>Browser / device</th></tr></thead><tbody id="monitor-sessions"></tbody></table></div></section>
 </section>
 <section id="files-view">
-<header class="section-head"><h1 id="page-title">Files</h1><label id="admin-settings" class="setting" hidden><input id="official-page-enabled" type="checkbox">Official page</label></header>
+<header class="section-head"><h1 id="page-title">Files</h1></header>
 <div class="file-tabs"><button id="active-files" class="plain active" aria-pressed="true">In progress</button><button id="completed-files" class="plain" aria-pressed="false">Completed</button></div>
-<form id="upload-form" class="upload" hidden><input id="file" type="file" accept=".csv,.xlsx,.xlsm" required aria-label="CSV or Excel file"><input id="year" type="number" min="1900" max="2099" aria-label="Exam year" required><button id="upload" type="submit">Upload</button></form>
+<form id="upload-form" class="upload" hidden><input id="file" type="file" accept=".csv,.xlsx,.xlsm" required aria-label="CSV or Excel file"><input id="year" type="number" min="1900" max="2099" aria-label="Exam year" required><input id="upload-staff" maxlength="100" placeholder="Staff (optional)" aria-label="Upload staff name"><button id="upload" type="submit">Upload</button></form>
 <div class="table-wrap"><table class="file-table"><thead><tr><th>File</th><th>Progress</th><th>Status</th><th></th></tr></thead><tbody id="files-body"></tbody></table><p id="empty" hidden>No files.</p></div>
 </section>
 <section id="work-view" hidden>
@@ -43,9 +43,7 @@
 <div class="progress"><div id="progress-bar"></div></div>
 <div class="work-grid">
 <section id="check-panel" class="check-panel"><div class="nic-line"><h2 id="nic">—</h2><span id="item-status"></span></div><div id="previous-result"></div>
-<div id="modes" class="modes" hidden><button id="mode-inline" class="plain active">CAPTCHA</button><button id="mode-helper" class="plain" hidden>Official page</button></div>
 <div id="inline-panel"><div id="captcha"></div><button id="fetch-inline" disabled>Fetch</button></div>
-<div id="helper-panel" hidden><div class="actions"><button id="prepare" disabled>Open official page ↗</button><button id="fetch-helper" disabled>Fetch</button><button id="helper-guide" class="plain">Helper</button></div></div>
 <p id="work-message" role="status"></p>
 <div id="nonecap-panel" class="nonecap-user-panel" hidden><div class="actions"><button id="auto-solve" disabled>Auto-solve</button><button id="auto-solve-5" class="outline" disabled>Auto-solve 5</button><button id="auto-solve-all" class="outline" disabled>Auto-solve all</button><button id="nonecap-key-btn" class="plain" hidden>API Key</button></div><p id="auto-solve-message" role="status"></p></div>
 <div class="actions bottom-actions"><button id="next" class="outline">Next NIC →</button><button id="skip" class="plain" disabled>Skip</button></div>
@@ -58,7 +56,13 @@
 </div>
 </section>
 </main>
-<dialog id="helper-dialog"><div class="section-head"><h2>Chrome helper</h2><button id="close-helper" class="plain" aria-label="Close">×</button></div><ol><li><a href="/api/helper-extension.zip">Download</a> and extract.</li><li>Open <code>chrome://extensions</code>. Enable Developer mode.</li><li>Load the extracted folder.</li><li>Pair this URL in the helper popup, then reload:</li></ol><input id="origin" readonly aria-label="Workspace URL"><p>Complete the official CAPTCHA without pressing Submit. Return here and fetch.</p></dialog>
+<dialog id="staff-dialog">
+<form id="staff-form" method="dialog">
+<h2>Start file</h2>
+<label for="staff-input">Staff member name</label>
+<input id="staff-input" maxlength="100" autocomplete="off" required autofocus>
+<div class="actions"><button type="button" class="plain" id="cancel-staff">Cancel</button><button>Start</button></div>
+</form></dialog>
 <dialog id="drive-connect-dialog"><div class="section-head"><h2>Connect OneDrive</h2><button id="close-drive-connect" class="plain" aria-label="Close">×</button></div>
 <p>Run <a href="/api/superadmin/onedrive/setup">setup</a> once on your computer with <code>py connect_onedrive.py</code>, then upload its connection file. <a href="https://rclone.org/downloads/" target="_blank" rel="noopener">rclone</a> must be installed.</p>
 <p id="drive-connect-status" class="muted" role="status" aria-live="polite" hidden></p>

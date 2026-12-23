@@ -78,14 +78,13 @@ td:first-child{max-width:370px;overflow:hidden;text-overflow:ellipsis}
 .nic-line h2{font-size:32px;letter-spacing:.5px;font-variant-numeric:tabular-nums}
 .nic-line span{font-size:12px;color:var(--accent-text)}
 #previous-result{font-size:13px;color:var(--muted);min-height:24px;margin-bottom:16px}
-.file-tabs,.modes{display:inline-flex;gap:4px;padding:4px;max-width:100%;overflow:auto;background:var(--panel);border:1px solid var(--border);border-radius:10px;margin-bottom:24px}
-.file-tabs button,.modes button{padding:7px 14px;min-height:32px;font-size:13px;white-space:nowrap;background:transparent;border-color:transparent;border-radius:6px;color:var(--muted);font-weight:500}
-.file-tabs button:hover:not(:disabled),.modes button:hover:not(:disabled){background:var(--border);border-color:transparent;color:var(--foreground)}
-.file-tabs button.active,.modes button.active,.file-tabs button.active:hover:not(:disabled),.modes button.active:hover:not(:disabled){background:var(--accent);border-color:transparent;color:var(--foreground);font-weight:600}
+.file-tabs{display:inline-flex;gap:4px;padding:4px;max-width:100%;overflow:auto;background:var(--panel);border:1px solid var(--border);border-radius:10px;margin-bottom:24px}
+.file-tabs button{padding:7px 14px;min-height:32px;font-size:13px;white-space:nowrap;background:transparent;border-color:transparent;border-radius:6px;color:var(--muted);font-weight:500}
+.file-tabs button:hover:not(:disabled){background:var(--border);border-color:transparent;color:var(--foreground)}
+.file-tabs button.active,.file-tabs button.active:hover:not(:disabled){background:var(--accent);border-color:transparent;color:var(--foreground);font-weight:600}
 #inline-panel{display:flex;align-items:center;gap:20px;flex-wrap:wrap;min-height:90px}
 #captcha{min-height:78px;max-width:100%}
 .actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-#helper-panel{min-height:90px;display:flex;align-items:center}
 .bottom-actions{justify-content:space-between;border-top:1px solid var(--border);padding-top:18px}
 #work-message{min-height:48px;padding:12px 0;font-size:13px;color:var(--muted)}
 #work-message.error{color:var(--accent-text)}
@@ -125,8 +124,6 @@ dialog code{color:var(--foreground)}
  .nic-line h2{font-size:26px}
  .check-panel{padding:16px}
  .actions{gap:10px}
- #helper-panel .actions{width:100%}
- #helper-panel .actions button:not(.plain){flex:1;font-size:12px;padding:9px 10px}
  #inline-panel{gap:16px}
  #inline-panel>button{min-width:95px}
  .setting{font-size:11px;white-space:normal}
@@ -168,7 +165,7 @@ dialog code{color:var(--foreground)}
 #super-nav+span{flex:1}
 @media(max-width:720px){
  input,select{font-size:16px} /* Prevent iOS zoom during entry. */
- button,nav button,.section-head button,.file-actions button,.pagination button,.work-heading button,.file-tabs button,.modes button{min-height:44px}
+ button,nav button,.section-head button,.file-actions button,.pagination button,.work-heading button,.file-tabs button{min-height:44px}
  main{width:100%;margin:0;border:0;border-radius:0;padding:0 16px 24px;min-height:100dvh;box-shadow:none}
  .section-head{flex-wrap:wrap}
  .file-table,.file-table tbody{display:block;width:100%;white-space:normal}
@@ -207,3 +204,13 @@ dialog code{color:var(--foreground)}
 }
 
 .connect-form{display:grid;gap:14px;margin-top:18px}.connect-form label{display:grid;gap:6px;color:var(--muted);font-size:13px}.connect-form input{width:100%}
+
+#staff-form{display:grid;gap:16px}
+#staff-form .actions{justify-content:flex-end}
+#upload-staff{width:170px;max-width:100%}
+.upload{flex-wrap:wrap}
+@media(max-width:680px){
+ nav{flex-wrap:wrap;gap:8px}
+ #upload-staff{width:100%}
+ #super-nav{flex-wrap:wrap}
+}

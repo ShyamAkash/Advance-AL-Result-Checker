@@ -92,6 +92,13 @@ def _formula_slots(row):
                    if row.find(f"{{*}}c[@r='{letter}{row.get('r')}']/{{*}}f") is not None)
 
 
+def _has_unassigned(book):
+    if 'Unassigned' not in book.sheetnames:
+        return False
+    header = next(book['Unassigned'].iter_rows(max_row=1, max_col=15, values_only=True), ())
+    return header == (*streams.HEADERS, 'Result Note', 'Subject Stream')
+
+
 def _import_streams(book, sheets, content):
     defaults = streams.defaults(book)
     seen = {}
@@ -112,6 +119,17 @@ def _import_streams(book, sheets, content):
                 records.append(record)
                 if len(records) > MAX_ROWS:
                     raise ValueError(f'Import up to {MAX_ROWS:,} students at a time.')
+    # Reports can contain pending records whose stream is still unknown.
+    if _has_unassigned(book):
+        for row in book['Unassigned'].iter_rows(min_row=2, max_col=15, values_only=True):
+            if not text(row[2]):
+                continue
+            record = _stream_record(row, text(row[14]), {}, ())
+            if record['NIC'] in seen:
+                raise ValueError('Check repeated NICs on the Unassigned sheet.')
+            records.append(record)
+            if len(records) > MAX_ROWS:
+                raise ValueError(f'Import up to {MAX_ROWS:,} students at a time.')
     if not records:
         raise ValueError('Enter student NICs in column C, starting in row 2 of a stream sheet.')
     return WorkbookImport(records, True)
@@ -309,7 +327,8 @@ def _update_streams(content, sheets, values, defaults):
             path, xml = _worksheet_xml(archive, sheet.title)
             rows, merged, write = _sheet_writer(xml)
             changed = False
-            for number, row in streams.student_rows(sheet):
+            unassigned = sheet.title == 'Unassigned'
+            for number, row in streams.student_rows(sheet, max_col=15 if unassigned else 14):
                 nic = normalize_nic(row[2])
                 record = values.get(nic)
                 if record is None:
@@ -319,7 +338,7 @@ def _update_streams(content, sheets, values, defaults):
                     changes = [(14, streams.append_note(text(row[13]), INVALID_ID))]
                 else:
                     # Keep user-entered subject order, including manually reordered subjects.
-                    stream = streams.STREAMS[sheet.title.casefold()]
+                    stream = text(row[14]) if unassigned else streams.STREAMS[sheet.title.casefold()]
                     original = _stream_record(row, stream, defaults, _formula_slots(rows[number]))
                     filled = streams.fill_results(original.copy(), record)
                     for slot, col in ((1, 6), (2, 8)):
@@ -328,6 +347,8 @@ def _update_streams(content, sheets, values, defaults):
                             replace_defaults.add(col)
                     changes = [(col, filled[key]) for col, key in enumerate(streams.FIELDS, 2) if col != 3]
                     changes.append((14, filled['Result Note']))
+                    if unassigned:
+                        changes.append((15, filled['Subject Stream']))
                 for col, value in changes:
                     previous = text(row[col-1])
                     if not value or previous == value or (previous and col != 14 and col not in replace_defaults):
@@ -370,6 +391,8 @@ def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=
     try:
         stream_sheets = streams.sheets(book)
         if stream_sheets:
+            if _has_unassigned(book):
+                stream_sheets.append(book['Unassigned'])
             return _update_streams(content, stream_sheets, values, streams.defaults(book))
         worksheet = book.worksheets[0]
         first = next(worksheet.iter_rows(min_row=1, max_row=1, max_col=13, values_only=True))

@@ -52,9 +52,9 @@ def defaults(book):
     return subjects
 
 
-def student_rows(sheet):
+def student_rows(sheet, *, max_col=14):
     # Count and the two subject formulas can exist on every unused table row.
-    for number, row in enumerate(sheet.iter_rows(min_row=2, max_col=14, values_only=True), 2):
+    for number, row in enumerate(sheet.iter_rows(min_row=2, max_col=max_col, values_only=True), 2):
         if any(row[i] is not None and str(row[i]).strip() for i in (1, 2, 3, 4, 6, 8, 9, 10, 11, 12)):
             yield number, row
 

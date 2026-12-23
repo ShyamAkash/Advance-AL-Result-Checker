@@ -37,12 +37,19 @@ class SuperadminApiTests(unittest.TestCase):
         result=self.super_signin();self.assertEqual(result.json()['redirect'],'/superadmin')
         self.assertEqual(self.client.get('/api/config').json()['role'],'superadmin')
         self.client.get('/api/files');self.store.list_files.assert_called_with(admin=True,completed=False)
-        self.assertEqual(self.client.put('/api/admin/settings',json={'official_page_enabled':True}).status_code,200)
+        self.assertEqual(self.client.get('/superadmin/data').status_code,200)
         self.assertEqual(self.client.get('/superadmin').status_code,200)
         self.assertNotIn('password',result.json())
 
     def test_every_privileged_endpoint_rejects_users_and_admins(self):
-        routes=[('GET','/api/superadmin/overview',None),('POST','/api/superadmin/onedrive/connect',{}),
+        routes=[('POST','/api/superadmin/compare',{'start':2025,'end':2026}),
+                ('GET','/api/superadmin/activity/audit',None),('GET','/api/superadmin/activity/bin',None),
+                ('GET','/api/superadmin/activity/duplicates',None),
+                ('POST','/api/superadmin/files/'+str(uuid4())+'/restore',{}),
+                ('GET','/superadmin/data',None),('GET','/api/superadmin/data/options',None),
+                ('POST','/api/superadmin/data',{}),('POST','/api/superadmin/data/export',{}),
+                ('POST','/api/superadmin/files/'+str(uuid4())+'/staff',{'name':'Sam'}),
+                ('GET','/api/superadmin/overview',None),('POST','/api/superadmin/onedrive/connect',{}),
                 ('GET','/api/superadmin/onedrive/callback?state=x&code=x',None),
                 ('DELETE','/api/superadmin/onedrive/connections/'+str(uuid4()),{'confirmed':True}),
                 ('POST','/api/superadmin/onedrive/files',{'url':'https://example.sharepoint.com/abc','year':'2025','connection_id':str(uuid4())})]

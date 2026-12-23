@@ -9,7 +9,6 @@ import json
 import os
 import secrets
 import time
-import zipfile
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
@@ -19,10 +18,10 @@ import psycopg
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from web import csv_results
+from web import csv_results, reports, history, cleanup
 from web.blobs import VercelBlobs, XLSX_TYPE, XLSM_TYPE
 from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_workbook
 from web.official import OfficialError, OfficialTimeout, fetch_official
@@ -146,7 +145,15 @@ async def response_headers(request: Request, call_next):
     origin=request.headers.get('origin')
     if request.method in {'POST','PUT','DELETE','PATCH'} and origin and origin!=str(request.base_url).rstrip('/'):
         return JSONResponse(status_code=403,content={'detail':'Different origin.'})
-    response = await call_next(request)
+    try:
+        identity=history.identity(verified_cookie(request))
+    except HTTPException:
+        identity='anonymous'
+    token=history.actor.set(identity)
+    try:
+        response = await call_next(request)
+    finally:
+        history.actor.reset(token)
     response.headers['X-Content-Type-Options']='nosniff'
     response.headers.setdefault('Referrer-Policy','same-origin')
     if request.url.path.startswith('/api/'):
@@ -212,25 +219,10 @@ def logout(response: Response,session=Depends(authenticated),store=Depends(get_s
 
 
 @app.get('/api/files')
-def list_files(completed: bool=False, session=Depends(authenticated), store=Depends(get_store)):
+def list_files(tasks: BackgroundTasks, completed: bool=False, session=Depends(authenticated),
+               store=Depends(get_store), blobs=Depends(get_blobs)):
+    tasks.add_task(cleanup.sweep,store,blobs)
     return {'files':store.list_files(admin=session['role'] in {'admin','superadmin'}, completed=completed)}
-
-
-@app.get('/api/settings')
-def get_settings(session=Depends(authenticated), store=Depends(get_store)):
-    settings = store.get_settings()
-    nonecap = store.get_nonecap_settings()
-    settings['nonecap_enabled'] = nonecap['nonecap_enabled']
-    return settings
-
-
-class Settings(BaseModel):
-    official_page_enabled: StrictBool
-
-
-@app.put('/api/admin/settings')
-def set_settings(body: Settings, session=Depends(admin_session), store=Depends(get_store)):
-    return store.set_settings(body.official_page_enabled)
 
 
 @app.get('/api/files/{file_id}')
@@ -244,6 +236,8 @@ def workbook_type(name):
 
 def publish_snapshot(store, blobs, file_id):
     with store.workbook_update(file_id) as (file, records, conn):
+        if file.get('blob_removed_at'):
+            return True
         # Existing deployments may still point at a generated result snapshot.
         current = file['excel_revision'] >= file['revision'] and file['excel_path'] == file['source_path']
         generated = csv_results.is_generated(file)
@@ -276,7 +270,8 @@ def schedule_onedrive_sync(tasks, store, file_id, file):
 
 
 @app.post('/api/admin/files')
-async def upload_file(file: UploadFile=File(...), year: str | None = Form(None),
+async def upload_file(tasks: BackgroundTasks, file: UploadFile=File(...), year: str | None = Form(None),
+                      staff_name: str = Form('', max_length=100),
                       session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
     name=(file.filename or 'input.xlsx').replace('\\','/').split('/')[-1][:200]
     extension=Path(name).suffix.lower()
@@ -288,6 +283,7 @@ async def upload_file(file: UploadFile=File(...), year: str | None = Form(None),
         raise HTTPException(400, 'Invalid year.')
     content=await file.read(MAX_UPLOAD_BYTES+1)
     try:
+        staff_name = reports.staff_name(staff_name) if staff_name.strip() else None
         if extension == '.csv':
             imported = await run_in_threadpool(csv_results.read_ids, content)
             name = name[:-4] + '.xlsx'
@@ -307,11 +303,13 @@ async def upload_file(file: UploadFile=File(...), year: str | None = Form(None),
     except Exception:
         raise HTTPException(503,'Could not save upload to Blob.') from None
     try:
-        result=await run_in_threadpool(store.create_file,file_id,name,year,source,imported.records,has_title_row=imported.has_title_row)
+        result=await run_in_threadpool(store.create_file,file_id,name,year,source,imported.records,has_title_row=imported.has_title_row,
+                                         **({'staff_name':staff_name} if staff_name else {}))
     except Exception:
         try: await run_in_threadpool(blobs.delete,source['pathname'])
         except Exception: pass
         raise
+    tasks.add_task(cleanup.schedule,file_id)
     synced=await run_in_threadpool(try_snapshot,store,blobs,file_id)
     return {**result,'excel_synced':synced}
 
@@ -325,19 +323,27 @@ def delete_file(file_id: UUID, body: DeleteFile, session=Depends(admin_session),
                 store=Depends(get_store), blobs=Depends(get_blobs)):
     if not body.confirmed:
         raise HTTPException(400,'Confirm deletion.')
-    def remove_blobs(id, paths):
-        try:
-            blobs.delete_file(id, paths)
-        except StorageNotConfigured:
-            raise
-        except Exception:
-            raise HTTPException(503,'Could not delete stored files. Retry deletion.') from None
-    store.delete_file(file_id, remove_blobs)
+    history.recycle(store,file_id)
+    return {'ok':True}
+
+
+@app.post('/api/superadmin/files/{file_id}/restore')
+def restore_file(file_id: UUID,session=Depends(superadmin_session),store=Depends(get_store)):
+    history.recycle(store,file_id,restore=True)
     return {'ok':True}
 
 
 class Worker(BaseModel):
     worker_id: UUID
+
+
+class RunStart(Worker):
+    staff_name: str = Field(min_length=1, max_length=100)
+
+    @field_validator('staff_name')
+    @classmethod
+    def validate_name(cls, value):
+        return reports.staff_name(value)
 
 
 class Assignment(Worker):
@@ -350,10 +356,17 @@ class Verification(Assignment):
 
 
 @app.post('/api/files/{file_id}/claim')
-def claim(file_id: UUID, body: Worker, session=Depends(authenticated), store=Depends(get_store)):
+def claim(file_id: UUID, body: RunStart, tasks: BackgroundTasks, session=Depends(authenticated),
+          store=Depends(get_store), blobs=Depends(get_blobs)):
     key_hash = resolve_own_key_hash(session, store)
     kwargs = {'key_hash': key_hash} if key_hash else {}
-    return {'item': store.claim(file_id, owner(session, body.worker_id), **kwargs)}
+    item=store.claim(file_id, owner(session, body.worker_id), staff_name=body.staff_name, **kwargs)
+    if item is None:
+        file=store.get_file(file_id)
+        if file.get('reused'):
+            tasks.add_task(try_snapshot,store,blobs,file_id)
+            schedule_onedrive_sync(tasks,store,file_id,file)
+    return {'item': item}
 
 
 @app.post('/api/files/{file_id}/stop')
@@ -377,8 +390,12 @@ def release(file_id: UUID,body: Assignment,session=Depends(authenticated),store=
 async def lookup(file_id: UUID,body: Verification,background_tasks: BackgroundTasks,session=Depends(authenticated),
                  store=Depends(get_store),blobs=Depends(get_blobs)):
     actor=owner(session,body.worker_id)
-    assigned=await run_in_threadpool(store.lease,file_id,body.item_id,actor,body.lease_token)
+    assigned=await run_in_threadpool(store.lease,file_id,body.item_id,actor,body.lease_token,check_saved=True)
     file=await run_in_threadpool(store.get_file,file_id)
+    if assigned.get('status')=='complete':
+        synced=await run_in_threadpool(try_snapshot,store,blobs,file_id)
+        schedule_onedrive_sync(background_tasks,store,file_id,file)
+        return {'item':assigned,'message':'Reused saved result.','excel_synced':synced}
     try:
         result = await asyncio.wait_for(
             fetch_official(assigned['nic'], body.captcha_token, file['exam_year']),
@@ -415,9 +432,21 @@ def file_rows(file_id: UUID,offset:int=0,session=Depends(admin_session),store=De
     return {'rows':store.rows(file_id,max(0,offset),50)}
 
 
+def reconstructed(store,file_id):
+    file,records=store.snapshot(file_id)
+    content=csv_results.render(records,report=True)
+    name=Path(file['name']).stem+'.xlsx'
+    history.audit(store,'Download rebuilt',[file_id])
+    return StreamingResponse(io.BytesIO(content),media_type=XLSX_TYPE,
+        headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(name,safe=''),
+                 'X-Excel-Synced':'true','X-Reconstructed':'true'})
+
+
 @app.get('/api/files/{file_id}/excel')
 def download_excel(file_id: UUID,session=Depends(authenticated),store=Depends(get_store),blobs=Depends(get_blobs)):
     file=store.metadata(file_id)
+    if file.get('blob_removed_at'):
+        return reconstructed(store,file_id)
     synced=try_snapshot(store,blobs,file_id)
     try:
         if not synced and csv_results.is_generated(file):
@@ -430,7 +459,10 @@ def download_excel(file_id: UUID,session=Depends(authenticated),store=Depends(ge
                 _, records = store.snapshot(file_id)
                 content = update_workbook(content, records, has_title_row=file['has_title_row'])
     except Exception:
+        if store.metadata(file_id).get('blob_removed_at'):
+            return reconstructed(store,file_id)
         raise HTTPException(503,'Workbook unavailable.') from None
+    history.audit(store,'Download',[file_id])
     return StreamingResponse(io.BytesIO(content),media_type=workbook_type(file['name']),
         headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(file['name'],safe=''),
                  'X-Excel-Synced':str(synced).lower()})
@@ -444,10 +476,13 @@ def admin_download_excel(file_id: UUID,session=Depends(admin_session),store=Depe
 @app.get('/api/admin/files/{file_id}/original')
 def download_original(file_id: UUID,session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
     file=store.metadata(file_id)
+    if file.get('blob_removed_at'):
+        return reconstructed(store,file_id)
     try:
         content=blobs.get(file['source_url'])
     except Exception:
         raise HTTPException(503,'Workbook unavailable.') from None
+    history.audit(store,'Download original',[file_id])
     return StreamingResponse(io.BytesIO(content),media_type='application/octet-stream',
         headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(file['name'],safe='')})
 
@@ -557,7 +592,7 @@ class AutoSolve(Assignment):
     pass
 
 
-class AutoSolveBatch(Worker):
+class AutoSolveBatch(RunStart):
     count: int = Field(default=5, ge=1, le=5)
     item_id: UUID | None = None
     lease_token: UUID | None = None
@@ -570,8 +605,12 @@ async def auto_solve(file_id: UUID, body: AutoSolve, background_tasks: Backgroun
     api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store)
     key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
-    assigned = await run_in_threadpool(store.lease, file_id, body.item_id, actor, body.lease_token, key_hash=key_hash)
+    assigned = await run_in_threadpool(store.lease, file_id, body.item_id, actor, body.lease_token, key_hash=key_hash, check_saved=True)
     file = await run_in_threadpool(store.get_file, file_id)
+    if assigned.get('status')=='complete':
+        synced=await run_in_threadpool(try_snapshot,store,blobs,file_id)
+        schedule_onedrive_sync(background_tasks,store,file_id,file)
+        return {'item':assigned,'message':'Reused saved result.','excel_synced':synced}
     try:
         result = await solve_nonecap(assigned['nic'], api_key, file['exam_year'])
     except NonecapError as exc:
@@ -613,10 +652,13 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
     actor = owner(session, body.worker_id)
     items = await run_in_threadpool(
         store.claim_batch, file_id, actor, body.count,
-        item_id=body.item_id, lease_token=body.lease_token, key_hash=key_hash,
+        item_id=body.item_id, lease_token=body.lease_token, key_hash=key_hash, staff_name=body.staff_name,
     )
     file = await run_in_threadpool(store.get_file, file_id)
     if not items:
+        if file.get('reused') and not file['excel_synced']:
+            file['excel_synced']=await run_in_threadpool(try_snapshot,store,blobs,file_id)
+            schedule_onedrive_sync(background_tasks,store,file_id,file)
         return {
             'claimed': 0, 'solved': 0, 'partial': 0, 'invalid': 0, 'errors': 0, 'released': 0,
             'results': [], 'stop_reason': None, 'error': None, 'retry_after': None,
@@ -737,19 +779,6 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
     return batch
 
 
-@app.get('/api/helper-extension.zip')
-def helper(session=Depends(authenticated),store=Depends(get_store)):
-    if not store.get_settings()['official_page_enabled']:
-        raise HTTPException(403,'Official page disabled.')
-    output=io.BytesIO()
-    with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as archive:
-        for path in (ROOT/'extension').iterdir():
-            if path.is_file():archive.write(path,'ict-results-helper/'+path.name)
-    output.seek(0)
-    return StreamingResponse(output,media_type='application/zip',
-        headers={'Content-Disposition':'attachment; filename="ict-results-helper.zip"'})
-
-
 class Presence(Worker):
     file_id: UUID | None = None
     page: Literal['files','work','data','superadmin'] = 'files'
@@ -767,7 +796,8 @@ def presence(body: Presence, request: Request, session=Depends(authenticated),st
 
 
 @app.get('/api/superadmin/overview')
-def overview(session=Depends(superadmin_session),store=Depends(get_store)):
+def overview(tasks: BackgroundTasks,session=Depends(superadmin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
+    tasks.add_task(cleanup.sweep,store,blobs)
     setup=onedrive.readiness()
     return {**store.dashboard(),'onedrive_configured':setup['ready'],
             'onedrive_setup':setup,'onedrive_provider':'rclone'}
@@ -835,6 +865,45 @@ def link_onedrive_file(body: OneDriveFile,background_tasks: BackgroundTasks,sess
         if isinstance(exc,psycopg.errors.UniqueViolation):
             raise HTTPException(409,'This OneDrive workbook is already linked.') from None
         raise
+    background_tasks.add_task(cleanup.schedule,file_id)
     synced=try_snapshot(store,blobs,file_id)
     background_tasks.add_task(onedrive.sync, store, file_id)
     return {**result,'excel_synced':synced}
+
+
+@app.get('/superadmin/data')
+def data_page(session=Depends(superadmin_session)):
+    return FileResponse(ROOT/'web'/'data.html', headers={'Cache-Control':'no-store'})
+
+
+@app.get('/api/superadmin/data/options')
+def data_options(session=Depends(superadmin_session), store=Depends(get_store)):
+    return reports.options(store)
+
+
+@app.post('/api/superadmin/data')
+def data_search(body: reports.Filters, session=Depends(superadmin_session), store=Depends(get_store)):
+    return reports.search(store, body)
+
+
+@app.post('/api/superadmin/data/export')
+def data_export(body: reports.Filters, session=Depends(superadmin_session), store=Depends(get_store)):
+    return reports.export(store, body)
+
+
+@app.post('/api/superadmin/files/{file_id}/staff')
+def assign_staff(file_id: UUID, body: reports.Staff, session=Depends(superadmin_session), store=Depends(get_store)):
+    store.add_staff(file_id, body.name)
+    return {'ok': True}
+
+
+@app.post('/api/superadmin/compare')
+def compare(body: reports.Comparison, download: bool=False, session=Depends(superadmin_session),
+            store=Depends(get_store)):
+    return reports.comparison(store,body,download)
+
+
+@app.get('/api/superadmin/activity/{section}')
+def activity(section: Literal['bin','audit','duplicates'], page: int=Query(1,ge=1),
+             search: str=Query('',max_length=160),session=Depends(superadmin_session),store=Depends(get_store)):
+    return reports.activity(store,section,page,search)
