@@ -421,7 +421,7 @@ class Verification(Assignment):
 @app.post('/api/files/{file_id}/claim')
 def claim(file_id: UUID, body: RunStart, tasks: BackgroundTasks, session=Depends(authenticated),
           store=Depends(get_store), blobs=Depends(get_blobs)):
-    key_hash = resolve_own_key_hash(session, store)
+    key_hash = resolve_own_key_hash(session, store, worker_id=body.worker_id)
     kwargs = {'key_hash': key_hash} if key_hash else {}
     item=store.claim(file_id, owner(session, body.worker_id), staff_name=body.staff_name, **kwargs)
     if item is None:
@@ -579,11 +579,16 @@ def sync_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_st
 
 
 @app.get('/api/nonecap/settings')
-def nonecap_settings(session=Depends(authenticated), store=Depends(get_store)):
+def nonecap_settings(worker_id: str | None = Query(None, max_length=128),
+                     session=Depends(authenticated), store=Depends(get_store)):
     settings = store.get_nonecap_settings()
-    has_own_key = bool(store.get_nonecap_key(session['sid']))
+    own_key = store.get_nonecap_key(session['sid'], worker_id=worker_id) if worker_id else store.get_nonecap_key(session['sid'])
+    has_own_key = bool(own_key)
+    common_key = os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY')
+    is_common_key = bool(has_own_key and common_key and api_key_fingerprint(own_key) == api_key_fingerprint(common_key))
+    key_suffix = own_key[-4:] if isinstance(own_key, str) and len(own_key) >= 4 else ''
     is_superadmin = session['role'] == 'superadmin'
-    common_configured = bool(os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY'))
+    common_configured = bool(common_key)
     enabled = is_superadmin or bool(settings.get('nonecap_enabled'))
     user_keys_allowed = is_superadmin or bool(settings.get('nonecap_user_keys_allowed'))
     common_key_allowed = is_superadmin or bool(settings.get('nonecap_common_key_allowed'))
@@ -592,6 +597,8 @@ def nonecap_settings(session=Depends(authenticated), store=Depends(get_store)):
             'common_key_allowed': common_key_allowed,
             'common_key_configured': common_configured,
             'has_own_key': has_own_key,
+            'is_common_key': is_common_key,
+            'key_suffix': key_suffix,
             'nonecap_enabled': bool(settings.get('nonecap_enabled')),
             'nonecap_user_keys_allowed': bool(settings.get('nonecap_user_keys_allowed')),
             'nonecap_common_key_allowed': bool(settings.get('nonecap_common_key_allowed'))}
@@ -612,6 +619,7 @@ def set_nonecap_settings(body: NonecapSettings, session=Depends(superadmin_sessi
 
 class NonecapKey(BaseModel):
     api_key: str = Field(min_length=1, max_length=512)
+    worker_id: str | None = Field(default=None, max_length=128)
 
 
 @app.put('/api/nonecap/key')
@@ -623,37 +631,45 @@ def set_nonecap_key(body: NonecapKey, session=Depends(authenticated), store=Depe
     key=body.api_key.strip()
     if not key:
         raise HTTPException(400,'Enter an API key.')
-    if not store.save_nonecap_key(session['sid'], key):
+    saved = store.save_nonecap_key(session['sid'], key, worker_id=body.worker_id) if body.worker_id else store.save_nonecap_key(session['sid'], key)
+    if not saved:
         raise HTTPException(401,'Sign in.')
-    return {'ok': True}
+    common_key = os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY')
+    is_common_key = bool(common_key and api_key_fingerprint(key) == api_key_fingerprint(common_key))
+    key_suffix = key[-4:] if len(key) >= 4 else ''
+    return {'ok': True, 'is_common_key': is_common_key, 'key_suffix': key_suffix}
 
 
 @app.delete('/api/nonecap/key')
-def delete_nonecap_key(session=Depends(authenticated), store=Depends(get_store)):
-    store.delete_nonecap_key(session['sid'])
+def delete_nonecap_key(worker_id: str | None = Query(None, max_length=128),
+                       session=Depends(authenticated), store=Depends(get_store)):
+    if worker_id:
+        store.delete_nonecap_key(session['sid'], worker_id=worker_id)
+    else:
+        store.delete_nonecap_key(session['sid'])
     return {'ok': True}
 
 
-def resolve_own_key_hash(session, store):
+def resolve_own_key_hash(session, store, worker_id=None):
     settings = store.get_nonecap_settings()
     if not isinstance(settings, dict):
         return None
     is_superadmin = session['role'] == 'superadmin'
     if not is_superadmin and (not settings.get('nonecap_enabled') or not settings.get('nonecap_user_keys_allowed')):
         return None
-    api_key = store.get_nonecap_key(session['sid'])
+    api_key = store.get_nonecap_key(session['sid'], worker_id=worker_id) if worker_id else store.get_nonecap_key(session['sid'])
     if not isinstance(api_key, str) or not api_key.strip():
         return None
     return api_key_fingerprint(api_key)
 
 
-def resolve_nonecap_api_key(session, settings, store):
+def resolve_nonecap_api_key(session, settings, store, worker_id=None):
     is_superadmin = session['role'] == 'superadmin'
     if not is_superadmin and not settings.get('nonecap_enabled'):
         raise HTTPException(403, 'Auto-solve is not enabled.')
     api_key = None
     if is_superadmin or settings.get('nonecap_user_keys_allowed'):
-        api_key = store.get_nonecap_key(session['sid'])
+        api_key = store.get_nonecap_key(session['sid'], worker_id=worker_id) if worker_id else store.get_nonecap_key(session['sid'])
     if api_key:
         return api_key
     if not is_superadmin and not settings.get('nonecap_common_key_allowed'):
@@ -680,7 +696,7 @@ class AutoSolveBatch(RunStart):
 async def auto_solve(file_id: UUID, body: AutoSolve, background_tasks: BackgroundTasks, session=Depends(authenticated),
                      store=Depends(get_store), blobs=Depends(get_blobs)):
     settings = await run_in_threadpool(store.get_nonecap_settings)
-    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store)
+    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=body.worker_id)
     key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
     assigned = await run_in_threadpool(store.lease, file_id, body.item_id, actor, body.lease_token, key_hash=key_hash, check_saved=True)
@@ -725,7 +741,7 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
     if (body.item_id is None) != (body.lease_token is None):
         raise HTTPException(422, 'Provide both item_id and lease_token.')
     settings = await run_in_threadpool(store.get_nonecap_settings)
-    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store)
+    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=body.worker_id)
     key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
     items = await run_in_threadpool(

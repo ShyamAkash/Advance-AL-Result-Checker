@@ -322,7 +322,8 @@ class PostgresStore(MonitoringStore):
         if not key_hash or key_hash == common:
             key_hash = None
         else:
-            saved = PostgresStore._read_key(conn, worker.partition(':')[0])
+            sid, _, tab_worker = worker.partition(':')
+            saved = PostgresStore._read_key(conn, sid, tab_worker or None)
             if api_key_fingerprint(saved) != key_hash:
                 raise RunBusy('Your API key changed. Reopen the file.', reason='key_busy')
 
@@ -578,34 +579,57 @@ class PostgresStore(MonitoringStore):
         return dict(row)
 
     @staticmethod
-    def _guard_key_change(conn, sid):
+    def _guard_key_change(conn, sid, worker_id=None):
         conn.execute('SELECT pg_advisory_xact_lock(7639041202672)')
+        if worker_id:
+            target = f'{sid}:{worker_id}'
+            if conn.execute('''SELECT 1 FROM result_active_run WHERE worker=%s
+                    AND expires_at>clock_timestamp() LIMIT 1''', (target,)).fetchone():
+                raise RunBusy('Stop your active file in this tab before changing or removing its API key.')
+            conn.execute('''DELETE FROM result_active_run WHERE worker=%s
+                            AND expires_at<=clock_timestamp()''', (target,))
+            return
         if conn.execute('''SELECT 1 FROM result_active_run WHERE starts_with(worker,%s)
                 AND expires_at>clock_timestamp() LIMIT 1''', (sid + ':',)).fetchone():
             raise RunBusy('Stop your active file before changing or removing your API key.')
         conn.execute('''DELETE FROM result_active_run WHERE starts_with(worker,%s)
                         AND expires_at<=clock_timestamp()''', (sid + ':',))
 
-    def save_nonecap_key(self, sid, api_key):
+    def save_nonecap_key(self, sid, api_key, worker_id=None):
         encrypted = _fernet().encrypt(api_key.encode()).decode()
         with self.transaction() as conn:
-            self._guard_key_change(conn, sid)
+            self._guard_key_change(conn, sid, worker_id=worker_id)
             # Serialize key creation against logout; never recreate a revoked credential.
             if not conn.execute('''SELECT 1 FROM result_sessions WHERE sid=%s
                 AND NOT signed_out AND expires_at>now() FOR UPDATE''',(sid,)).fetchone():
                 return False
-            conn.execute(
-                'INSERT INTO result_nonecap_keys(sid, encrypted_key) VALUES (%s, %s) '
-                'ON CONFLICT(sid) DO UPDATE SET encrypted_key=excluded.encrypted_key, created_at=now()',
-                (sid, encrypted))
+            if worker_id:
+                conn.execute(
+                    'INSERT INTO result_nonecap_worker_keys(sid, worker_id, encrypted_key) VALUES (%s, %s, %s) '
+                    'ON CONFLICT(sid, worker_id) DO UPDATE SET encrypted_key=excluded.encrypted_key, created_at=now()',
+                    (sid, worker_id, encrypted))
+            else:
+                conn.execute(
+                    'INSERT INTO result_nonecap_keys(sid, encrypted_key) VALUES (%s, %s) '
+                    'ON CONFLICT(sid) DO UPDATE SET encrypted_key=excluded.encrypted_key, created_at=now()',
+                    (sid, encrypted))
             return True
 
-    def get_nonecap_key(self, sid):
+    def get_nonecap_key(self, sid, worker_id=None):
         with self.transaction() as conn:
-            return self._read_key(conn, sid)
+            return self._read_key(conn, sid, worker_id=worker_id)
 
     @staticmethod
-    def _read_key(conn, sid):
+    def _read_key(conn, sid, worker_id=None):
+        if worker_id:
+            row = conn.execute('''SELECT k.encrypted_key FROM result_nonecap_worker_keys k
+                    JOIN result_sessions s ON s.sid=k.sid WHERE s.sid=%s AND k.worker_id=%s
+                    AND NOT s.signed_out AND s.expires_at>now()''', (sid, worker_id)).fetchone()
+            if row:
+                try:
+                    return _fernet().decrypt(row['encrypted_key'].encode()).decode()
+                except (InvalidToken, Exception):
+                    return None
         row = conn.execute('''SELECT k.encrypted_key FROM result_nonecap_keys k
                 JOIN result_sessions s ON s.sid=k.sid WHERE s.sid=%s
                 AND NOT s.signed_out AND s.expires_at>now()''', (sid,)).fetchone()
@@ -616,10 +640,13 @@ class PostgresStore(MonitoringStore):
         except (InvalidToken, Exception):
             return None
 
-    def delete_nonecap_key(self, sid):
+    def delete_nonecap_key(self, sid, worker_id=None):
         with self.transaction() as conn:
-            self._guard_key_change(conn, sid)
-            conn.execute('DELETE FROM result_nonecap_keys WHERE sid=%s', (sid,))
+            self._guard_key_change(conn, sid, worker_id=worker_id)
+            if worker_id:
+                conn.execute('DELETE FROM result_nonecap_worker_keys WHERE sid=%s AND worker_id=%s', (sid, worker_id))
+            else:
+                conn.execute('DELETE FROM result_nonecap_keys WHERE sid=%s', (sid,))
 
     def snapshot(self, file_id):
         with self.transaction(snapshot=True) as conn:

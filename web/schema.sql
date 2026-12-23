@@ -186,3 +186,11 @@ CREATE TABLE IF NOT EXISTS result_audit (
     detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS result_audit_file ON result_audit(file_id,id DESC);
+
+CREATE TABLE IF NOT EXISTS result_nonecap_worker_keys (
+    sid TEXT NOT NULL REFERENCES result_sessions(sid) ON DELETE CASCADE,
+    worker_id TEXT NOT NULL,
+    encrypted_key TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(sid, worker_id)
+);
