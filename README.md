@@ -25,7 +25,7 @@ The required Neon and Blob credentials were not available in the implementation 
 ## Roles
 
 - **User password:** opens `/`. Users can continue incomplete/partial files, manually verify CAPTCHA, view saved and completed results, and download Excel files at any stage. They cannot upload files or change admin settings.
-- **Admin password:** opens `/admin`. Admins can upload CSV or Excel files, view all files and results, download updated workbooks, delete files after confirmation, retry an Excel sync, and enable or disable the official-page section for everyone. Admin actions are enforced by the API, not only by hidden buttons.
+- **Admin password:** opens `/admin`. Admins can upload CSV or Excel files, view all files and results, download updated workbooks, delete files after confirmation, and retry an Excel sync. Admin actions are enforced by the API, not only by hidden buttons.
 - **Superadmin password:** opens `/superadmin`, manages Microsoft connections and workbook links, views live monitoring, and inherits admin file controls.
 - The passwords must differ. Every login has its own signed session; every open tab also has its own worker ID. Older browser-only workspaces are no longer the source of shared progress.
 
@@ -78,20 +78,21 @@ A PostgreSQL per-file row lock serializes Blob updates and their revision bookke
 
 A Blob failure does not roll back a saved database result. Admins see `Excel pending` and can select **Sync**. Excel downloads first attempt to sync the stored workbook and retain its uploaded filename and formatting. If the Blob write fails but the workbook can still be read, the download patches that workbook with the latest consistent database results in memory and returns it with `X-Excel-Synced: false`. The stored Blob remains pending for a later retry. If the workbook cannot be read, the app reports that error. All completed data stays in Neon.
 
+## Staff and results database
+
+Continue prompts for a staff member name. Starting work requires a name, including batch starts. Opening Data or downloading a workbook does not. Names are self-reported. The database records each name once per file, ignoring case and extra spaces. New contributors keep earlier names intact. Admins can supply an optional name when uploading completed workbooks.
+
+Superadmins can open **Database** at `/superadmin/data`. Expand **All files** to select workbooks or add staff to an existing file. Choose any combination of staff, year, stream, district, ICT grade, status, rank limits and search text. Apply updates the table and statistics. Click a column heading to sort. Refresh loads new results.
+
+**Export Excel** uses all matching records across every page. To export whole files, reset the filters, select a staff member or several files, then apply. A staff match includes the entire file. Selecting files and a staff member together returns their intersection. Each file contributes one record per saved NIC. The same NIC in two files counts twice, while the distinct ID metric excludes invalid records and counts each ID once. ICT pass rate uses A, B, C and S over A, B, C, S and W. Invalid records are excluded from grade, rank and Z-score statistics.
+
+The combined workbook retains the five stream sheets, TOP RANK and SETTINGS. Invalid IDs are highlighted on Maths. Records without a recognized stream appear on an extra Unassigned sheet when needed. File and staff details stay in the database. Uploading a completed template imports the results from each stream into PostgreSQL. Fully resolved files go directly to Completed. Partly filled files retain saved values.
+
+Startup creates the staff table and indexes automatically. The old display preference is unused on existing databases. No manual SQL or new secrets are needed. Reload open tabs after deploying to use the updated start form.
+
 ## Manual CAPTCHA
 
-The app makes one normal HTTP request to the official results API for each human-completed CAPTCHA. It does not automate CAPTCHA solving. The official HTTP flow was verified with a manually completed challenge during earlier implementation.
-
-Use **CAPTCHA** to verify inside the app. **Official page** and the Chrome-helper section are hidden by default. An admin can enable **Official page** with the checkbox at the top of `/admin`. This setting is saved in PostgreSQL, applies to all users, and updates on the next refresh; disabling it switches open helper panels back to CAPTCHA. The helper download is also disabled while the setting is off.
-
-When the option is enabled, the official-page flow is:
-
-1. Download the helper from **Helper**, extract it, and load the folder with **Load unpacked** at `chrome://extensions` in Developer mode.
-2. Pair the exact workspace origin in the helper popup. Reload the workspace.
-3. Select **Open official page**, complete its CAPTCHA manually, and leave the official Submit button untouched.
-4. Return to the app and select **Fetch** before the token expires.
-
-The helper accepts requests only from the paired origin. It does not store verification tokens. NIC-related error payloads are classified before HTTP error handling, including invalid-NIC responses returned with HTTP 500. CAPTCHA errors and real service outages remain separate errors.
+Complete the CAPTCHA inside the app and select Fetch. Invalid IDs, CAPTCHA failures and service outages are reported separately.
 
 ## Local development — no virtual environment
 

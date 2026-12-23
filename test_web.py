@@ -223,7 +223,6 @@ class AuthAndApiTests(unittest.TestCase):
         self.store.finish.return_value={**self.item,'values':core.normalize_result(RESULT,NIC,'2025')['values'],'status':'complete'}
         self.store.create_file.return_value=self.info
         self.store.rows.return_value=[]
-        self.store.get_settings.return_value={'official_page_enabled':False}
         self.store.get_nonecap_settings.return_value={'nonecap_enabled':False,'nonecap_user_keys_allowed':False}
         self.store.snapshot.return_value=({'revision':0,'excel_revision':0,'exam_year':'2025'},[])
         server.app.dependency_overrides[server.get_store]=lambda:self.store
@@ -421,25 +420,26 @@ class AuthAndApiTests(unittest.TestCase):
         self.store.rows.assert_not_called()
 
     def test_new_shared_views_require_signin(self):
-        for path in ['/api/settings',f'/api/files/{self.file_id}/rows',f'/api/files/{self.file_id}/excel']:
+        for path in [f'/api/files/{self.file_id}/rows',f'/api/files/{self.file_id}/excel']:
             self.assertEqual(self.client.get(path).status_code,401)
 
-    def test_only_admin_can_enable_official_page(self):
-        self.signin();self.assertFalse(self.client.get('/api/settings').json()['official_page_enabled'])
-        response=self.client.put('/api/admin/settings',json={'official_page_enabled':True})
-        self.assertEqual(response.status_code,403);self.store.set_settings.assert_not_called()
-        self.signin(True);self.store.set_settings.return_value={'official_page_enabled':True}
-        response=self.client.put('/api/admin/settings',json={'official_page_enabled':True})
-        self.assertEqual(response.status_code,200,response.text);self.assertTrue(response.json()['official_page_enabled'])
-        self.store.set_settings.assert_called_once_with(True)
-        self.assertEqual(self.client.put('/api/admin/settings',json={'official_page_enabled':'false'}).status_code,422)
+    def test_official_helper_and_settings_removed(self):
+        self.signin(True)
+        self.assertEqual(self.client.get('/api/settings').status_code,404)
+        self.assertEqual(self.client.put('/api/admin/settings',json={}).status_code,404)
+        self.assertEqual(self.client.get('/api/helper-extension.zip').status_code,404)
 
-    def test_helper_download_follows_the_admin_setting(self):
-        self.signin();self.assertEqual(self.client.get('/api/helper-extension.zip').status_code,403)
-        self.store.get_settings.return_value={'official_page_enabled':True}
-        response=self.client.get('/api/helper-extension.zip');self.assertEqual(response.status_code,200)
-        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-            self.assertIn('ict-results-helper/manifest.json',archive.namelist())
+    def test_staff_required_even_for_direct_starts(self):
+        self.signin()
+        for path in ('claim','auto-solve-batch'):
+            for name in (None,'  ','x'*101):
+                payload={'worker_id':str(self.worker)}
+                if name is not None:
+                    payload['staff_name']=name
+                response=self.client.post(f'/api/files/{self.file_id}/{path}',json=payload)
+                self.assertEqual(response.status_code,422)
+        self.store.claim.assert_not_called()
+        self.store.claim_batch.assert_not_called()
 
     def test_missing_workbook_download_returns_not_found(self):
         self.signin(True);self.store.metadata.side_effect=MissingFile()
@@ -447,8 +447,8 @@ class AuthAndApiTests(unittest.TestCase):
         self.blobs.get.assert_not_called()
 
     def test_separate_logins_have_separate_worker_owners(self):
-        self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker)});first=self.store.claim.call_args.args[1]
-        self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker)});second=self.store.claim.call_args.args[1]
+        self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker),'staff_name':'Sam'});first=self.store.claim.call_args.args[1]
+        self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker),'staff_name':'Sam'});second=self.store.claim.call_args.args[1]
         self.assertNotEqual(first,second)
 
     def test_busy_file_returns_conflict_and_stop_is_session_scoped(self):
@@ -456,7 +456,7 @@ class AuthAndApiTests(unittest.TestCase):
         self.store.claim.side_effect=RunBusy()
         url=f'/api/files/{self.file_id}'
         payload={'worker_id':str(self.worker)}
-        response=self.client.post(url+'/claim',json=payload)
+        response=self.client.post(url+'/claim',json={**payload,'staff_name':'Sam'})
         self.assertEqual(response.status_code,409)
         self.assertEqual(response.json()['error_kind'],'run_busy')
         self.assertIn('already running',response.json()['detail'])

@@ -42,7 +42,6 @@ class PostgresQueueTests(unittest.TestCase):
     def setUp(self):
         with self.store.transaction() as conn:
             conn.execute('TRUNCATE result_files, result_sessions CASCADE')
-            conn.execute('UPDATE result_settings SET official_page_enabled=FALSE')
 
     def key(self,sid,value):
         self.store.record_session(sid,'user',int(time.time())+3600)
@@ -53,6 +52,79 @@ class PostgresQueueTests(unittest.TestCase):
         file_id=uuid4()
         self.store.create_file(file_id,'test.xlsx','2025',{'url':'https://test/original','pathname':'original'},records or [record(n) for n in nics])
         return file_id
+
+    def test_staff_history_only_for_successful_runs_and_handoffs(self):
+        from web import reports
+        file=self.file(['200012345678','912345678V'])
+        self.store.claim(file,'a',staff_name='Kamal')
+        with self.assertRaises(RunBusy):
+            self.store.claim(file,'b',staff_name='Rejected')
+        self.store.stop_run(file,'a')
+        self.store.claim_batch(file,'b',staff_name='Nimali')
+        self.store.add_staff(file,'NIMALI')
+        names=reports.options(self.store)['files'][0]['names']
+        self.assertCountEqual(names,['Kamal','Nimali'])
+        for name in ('kamal','Nimali'):
+            result=reports.search(self.store,reports.Filters(staff=name))
+            self.assertEqual(result['stats']['total'],2)
+        self.assertEqual(reports.search(self.store,reports.Filters(staff='Rejected'))['stats']['total'],0)
+        self.store.delete_file(file,MagicMock())
+        with self.store.transaction() as conn:
+            self.assertIsNone(conn.execute('SELECT 1 FROM result_file_staff').fetchone())
+
+    def test_completed_workbook_upload_and_filtered_report(self):
+        from web import core,csv_results,reports
+        from test_csv_results import saved
+        from fastapi.testclient import TestClient
+        import app
+        cases=[('NON',('PHYSICS','COMBINED MATHEMATICS')),('ARTS',('HISTORY','LOGIC')),
+               ('COMMERCE',('ACCOUNTING','ECONOMICS')),('ET',('ET','SFT')),('BST',('BST','SFT'))]
+        data=[saved(str(100000000001+i),stream,pair) for i,(stream,pair) in enumerate(cases)]
+        for i,row in enumerate(data):
+            row['Island Rank']=str([2,10,20,21,100][i])
+            row['District Rank']=str([1,9,10,11,12][i])
+            row['ICT Grade']='ABCSW'[i]
+            row['Z-Score']=str(i-2)
+        original=csv_results.render(data)
+        blobs=MagicMock()
+        blobs.put.return_value={'url':'mock','pathname':'original.xlsx'}
+        blobs.get.return_value=original
+        deps={app.get_store:lambda:self.store,app.get_blobs:lambda:blobs,
+              app.superadmin_session:lambda:{'role':'superadmin'},app.admin_session:lambda:{'role':'admin'}}
+        with patch.dict(app.app.dependency_overrides,deps),TestClient(app.app) as client:
+            result=client.post('/api/admin/files',files={'file':('done.xlsx',original)},
+                               data={'year':'2026','staff_name':'  Sam   Dev '})
+            self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(result.json()['complete'],5)
+            self.assertEqual(result.json()['remaining'],0)
+            file=result.json()['id']
+            self.assertEqual(self.store.list_files(completed=True)[0]['id'],file)
+            other=self.file(records=[data[0],record('BAD'),record('200012345678')])
+            params={'staff':'sam dev','sort':'island','descending':False}
+            report=client.post('/api/superadmin/data',json=params).json()
+            stats=report['stats']
+            self.assertEqual([stats[k] for k in ('total','complete','passes','graded','island_top','district_top')],[5,5,4,5,2,2])
+            self.assertEqual(float(stats['average_z']),0)
+            self.assertEqual([r['data']['Island Rank'] for r in report['rows']],['2','10','20','21','100'])
+            self.assertEqual({g['label'] for g in report['groups'] if g['category']=='grade'},set('ABCSW'))
+            subset={**params,'search':'stud','year':'2026','district':'Colombo','stream':'Maths',
+                    'grade':'A','status':'complete','island_below':3,'district_below':2}
+            self.assertEqual(client.post('/api/superadmin/data',json=subset).json()['stats']['total'],1)
+            for query,count in [({**params,'page':3},5),({'files':[file,str(other)]},8)]:
+                export=client.post('/api/superadmin/data/export',json=query)
+                self.assertEqual(export.status_code,200)
+                book=load_workbook(io.BytesIO(export.content),data_only=True)
+                self.assertEqual(book['Arts']['D2'].value,'0012345')
+                self.assertEqual(book['Arts']['E2'].value,'B')
+                self.assertEqual(book['Arts']['J2'].value,10)
+                self.assertEqual(book['Arts']['L2'].value,'Colombo')
+                if count==8:
+                    self.assertEqual(book['Maths']['N4'].value,'Invalid ID')
+                    self.assertEqual(book['Unassigned']['C2'].value,'200012345678')
+                book.close()
+                self.assertEqual(len(core.import_records(export.content)),count)
+            self.assertEqual(client.post('/api/superadmin/data',json={'sort':'invalid'}).status_code,422)
+            self.assertEqual(client.post('/api/superadmin/data/export',json={'files':[str(uuid4())]}).status_code,409)
 
     def test_only_one_worker_per_file_and_one_file_per_key(self):
         # Same file: only one worker wins.
@@ -409,13 +481,6 @@ class PostgresQueueTests(unittest.TestCase):
         with self.store.transaction() as conn:
             conn.execute("UPDATE result_items SET status='error' WHERE nic='912345678V'")
         self.assertEqual(len(self.store.rows(file,view='saved')),2)
-
-    def test_official_page_defaults_off_and_setting_survives_reinitialization(self):
-        self.assertFalse(self.store.get_settings()['official_page_enabled'])
-        self.store.set_settings(True)
-        fresh=PostgresStore(self.store.dsn)
-        self.assertTrue(fresh.get_settings()['official_page_enabled'])
-        fresh.set_settings(False);self.assertFalse(self.store.get_settings()['official_page_enabled'])
 
     def test_title_flag_is_persisted_per_file_and_used_to_update_blob(self):
         import app

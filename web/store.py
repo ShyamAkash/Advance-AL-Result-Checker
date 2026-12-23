@@ -163,7 +163,7 @@ class PostgresStore(MonitoringStore):
                 conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
             yield conn
 
-    def create_file(self, file_id, name, year, source, records, *, has_title_row=True):
+    def create_file(self, file_id, name, year, source, records, *, has_title_row=True, staff_name=None):
         # A unique item for each NIC prevents duplicate rows being handed to
         # different workers. The original row order is retained separately.
         items = {}
@@ -188,6 +188,7 @@ class PostgresStore(MonitoringStore):
         with self.transaction() as conn:
             conn.execute('INSERT INTO result_files(id,name,exam_year,source_url,source_path,has_title_row) VALUES (%s,%s,%s,%s,%s,%s)',
                          (file_id, name, year, source['url'], source['pathname'], has_title_row))
+            self._add_staff(conn, file_id, staff_name)
             with conn.cursor() as cur:
                 cur.executemany('''INSERT INTO result_items(id,file_id,nic,position,data,status,note)
                     VALUES (%s,%s,%s,%s,%s,%s,%s)''',
@@ -248,16 +249,17 @@ class PostgresStore(MonitoringStore):
                                 condition + ' ORDER BY position LIMIT %s OFFSET %s', (file_id, limit, offset)).fetchall()
         return [public_item(row) for row in rows]
 
-    def get_settings(self):
-        with self.transaction() as conn:
-            row = conn.execute('SELECT official_page_enabled FROM result_settings WHERE id=1').fetchone()
-        return dict(row)
+    @staticmethod
+    def _add_staff(conn, file_id, name):
+        if name:
+            conn.execute('''INSERT INTO result_file_staff(file_id,name) VALUES (%s,%s)
+                            ON CONFLICT DO NOTHING''', (file_id, name))
 
-    def set_settings(self, official_page_enabled):
+    def add_staff(self, file_id, name):
         with self.transaction() as conn:
-            row = conn.execute('UPDATE result_settings SET official_page_enabled=%s WHERE id=1 RETURNING official_page_enabled',
-                               (official_page_enabled,)).fetchone()
-        return dict(row)
+            if not conn.execute('SELECT id FROM result_files WHERE id=%s FOR KEY SHARE', (file_id,)).fetchone():
+                raise MissingFile
+            self._add_staff(conn, file_id, name)
 
     @staticmethod
     def _check_run_key(conn, file_id, worker, key_hash):
@@ -352,12 +354,13 @@ class PostgresStore(MonitoringStore):
                     (file_id, worker, worker + ':batch:'))
             return bool(stopped)
 
-    def claim(self, file_id, owner, *, key_hash=None):
+    def claim(self, file_id, owner, *, key_hash=None, staff_name=None):
         with self.transaction() as conn:
             self._reserve_run(conn, file_id, owner, key_hash=key_hash)
             current = conn.execute('''SELECT * FROM result_items WHERE file_id=%s AND lease_owner=%s
                 AND lease_until>clock_timestamp() FOR UPDATE''', (file_id, owner)).fetchone()
             if current:
+                self._add_staff(conn, file_id, staff_name)
                 return public_item(current)
             token = uuid4()
             row = conn.execute('''WITH next_item AS (
@@ -372,9 +375,11 @@ class PostgresStore(MonitoringStore):
               (file_id, owner, token, LEASE_SECONDS)).fetchone()
             if not row:
                 conn.execute('DELETE FROM result_active_run WHERE file_id=%s AND worker=%s', (file_id, owner))
+            else:
+                self._add_staff(conn, file_id, staff_name)
             return public_item(row)
 
-    def claim_batch(self, file_id, owner_prefix, count=5, *, item_id=None, lease_token=None, key_hash=None):
+    def claim_batch(self, file_id, owner_prefix, count=5, *, item_id=None, lease_token=None, key_hash=None, staff_name=None):
         """Claim up to ``count`` available NICs for concurrent processing."""
         count = max(1, min(int(count), 5))
         with self.transaction() as conn:
@@ -414,6 +419,8 @@ class PostgresStore(MonitoringStore):
                         claimed.append({**public_item(row), 'lease_owner': row['lease_owner']})
             if not claimed:
                 conn.execute('DELETE FROM result_active_run WHERE file_id=%s AND worker=%s', (file_id, owner_prefix))
+            else:
+                self._add_staff(conn, file_id, staff_name)
             return claimed
 
     def lease(self, file_id, item_id, owner, token, *, key_hash=None):

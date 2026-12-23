@@ -1,0 +1,44 @@
+main{max-width:1500px}
+nav .actions{gap:16px}
+nav a{font-weight:500;color:var(--muted);text-decoration:none}
+nav a:hover,nav strong,summary{color:var(--accent-text)}
+.controls,#numbers,#breakdown{display:grid;gap:12px}
+.controls{grid-template-columns:repeat(5,minmax(0,1fr))}
+.controls label{font-size:12px;color:var(--muted);display:grid;gap:5px}
+.controls input,.controls select{width:100%;font-size:14px;color:var(--foreground);min-width:0}
+.search{grid-column:span 2}
+details{margin:16px 0;border-block:1px solid var(--border)}
+summary{padding:14px 0;cursor:pointer;font-weight:600}
+#choices{max-height:280px;overflow:auto;margin:10px 0}
+#choices>div{display:flex;align-items:center;justify-content:space-between;padding:8px 0;gap:12px}
+#choices label{display:flex;align-items:center;gap:12px;overflow-wrap:anywhere;cursor:pointer}
+#choices input{accent-color:var(--accent);min-height:20px;width:18px;flex:none}
+#choices button{flex:none;font-size:12px;min-height:32px;padding:6px 10px}
+#numbers{grid-template-columns:repeat(6,minmax(0,1fr));margin:24px 0 12px}
+#numbers>div,#breakdown>section{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;min-width:0}
+#numbers span,#message{color:var(--muted);font-size:13px}
+#numbers strong{display:block;font-size:clamp(17px,1.6vw,25px);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#breakdown{grid-template-columns:repeat(3,minmax(0,1fr));margin-bottom:28px}
+#breakdown section{max-height:260px;overflow:auto}
+#breakdown h3{margin:0 0 12px;font-size:14px}
+.bar{display:grid;grid-template-columns:minmax(65px,1fr) 1fr 48px;gap:8px;align-items:center;font-size:13px;margin:8px 0}
+.bar span{overflow-wrap:anywhere}
+.bar b{text-align:right;font-weight:500}
+.bar i{height:6px;background:var(--accent);border-radius:4px}
+#message.error,#staff-error{color:var(--accent-text)}
+.table-wrap{max-height:65vh;overflow:auto}
+th{position:sticky;top:0;background:var(--panel);z-index:1;padding:0 10px}
+th button{background:transparent;color:inherit;border:0;font-size:13px;padding:8px}
+th button:hover:not(:disabled){background:var(--border)}
+td{font-variant-numeric:tabular-nums;max-width:320px;overflow:hidden;text-overflow:ellipsis}
+#add input{width:100%}
+#target{overflow-wrap:anywhere}
+@media(max-width:980px){.controls,#numbers{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:680px){
+ .controls,#numbers{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ #breakdown{grid-template-columns:1fr}
+ #numbers>div{padding:10px}
+ nav .actions{gap:9px;font-size:12px}
+ .controls input,.controls select{font-size:16px;padding:9px}
+ .pagination{flex-wrap:wrap}
+}

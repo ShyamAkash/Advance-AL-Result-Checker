@@ -58,10 +58,8 @@ class SessionPrivacyTests(unittest.TestCase):
             old='\n'.join(line for line in old.splitlines() if not line.startswith('ALTER TABLE result_settings ADD COLUMN IF NOT EXISTS nonecap_'))
             with psycopg.connect(dsn) as conn:
                 conn.execute(old,prepare=False)
-                conn.execute('UPDATE result_settings SET official_page_enabled=TRUE WHERE id=1')
                 conn.execute("INSERT INTO result_sessions(sid,role,expires_at) VALUES ('existing','admin',now()+interval '1 hour')")
             migrated=PostgresStore(dsn);migrated.initialize()
-            self.assertTrue(migrated.get_settings()['official_page_enabled'])
             self.assertTrue(migrated.session_active('existing'))
             self.assertTrue(migrated.save_nonecap_key('existing','synthetic-upgrade-key'))
             PostgresStore(dsn).initialize()

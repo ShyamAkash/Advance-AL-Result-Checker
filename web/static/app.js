@@ -2,10 +2,10 @@
 const $=id=>document.getElementById(id);
 const workerId=crypto.randomUUID();
 let config,role=null,fileId=null,fileInfo=null,current=null,token='',widgetId=null,widgetLoading=false;
-let busy=false,healthy=true,mode='inline',offset=0,polling=false,renewing=false,nextRenewAt=0,timer=null,noticeTimer;
-let listView='active',rowView='saved',dataOnly=false,rowsRequest=0,filesRequest=0,settingsVersion=0,settingsSaving=false;
+let busy=false,healthy=true,offset=0,polling=false,renewing=false,nextRenewAt=0,timer=null,noticeTimer;
+let listView='active',rowView='saved',dataOnly=false,rowsRequest=0,filesRequest=0;
 let filesKey='',rowsKey='';
-const bridgeCalls=new Map();
+let staffName='';
 let superView=false,nextPresenceAt=0,presenceBusy=false,connectionsKey='';
 let nonecapConfig={enabled:false,user_keys_allowed:false,common_key_allowed:false,common_key_configured:false,has_own_key:false,nonecap_enabled:false,nonecap_user_keys_allowed:false,nonecap_common_key_allowed:false},autoSolving=false,autoSolveAll=false;
 let accessSettingsSaving=false,accessSettingsVersion=0;
@@ -19,22 +19,7 @@ async function api(path,options={}){let response;try{response=await fetch(path,{
 const post=body=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 function assignment(){return current?{worker_id:workerId,item_id:current.id,lease_token:current.lease_token}:null;}
 function clearSavedApiKey(){for(const name of ['localStorage','sessionStorage']){try{window[name].removeItem('user_api_key');}catch{}}for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}}
-function showLogin(){clearSavedApiKey();nonecapConfig={enabled:false,user_keys_allowed:false,common_key_allowed:false,common_key_configured:false,has_own_key:false,nonecap_enabled:false,nonecap_user_keys_allowed:false,nonecap_common_key_allowed:false};autoSolving=false;autoSolveAll=false;clearInterval(timer);current=null;token='';$('app').hidden=true;$('login').hidden=false;resetCaptcha();}
-function officialEnabled(){return config?.official_page_enabled===true;}
-function applySettings(settings){
- config.official_page_enabled=settings.official_page_enabled===true;
- const enabled=officialEnabled();$('official-page-enabled').checked=enabled;$('mode-helper').hidden=!enabled;$('modes').hidden=!enabled;
- if(!enabled){if(mode==='helper')switchMode('inline');$('helper-panel').hidden=true;if($('helper-dialog').open)$('helper-dialog').close();}
- renderControls();
-}
-async function loadSettings(){const version=settingsVersion;const settings=await(await api('/api/settings')).json();if(version===settingsVersion&&!settingsSaving)applySettings(settings);}
-async function saveSettings(){
- if(!manager()||settingsSaving)return;
- settingsSaving=true;settingsVersion++;$('official-page-enabled').disabled=true;
- try{const options={...post({official_page_enabled:$('official-page-enabled').checked}),method:'PUT'};applySettings(await(await api('/api/admin/settings',options)).json());}
- catch(error){$('official-page-enabled').checked=officialEnabled();notify(error.message,true);}
- finally{settingsVersion++;settingsSaving=false;$('official-page-enabled').disabled=false;}
-}
+function showLogin(){staffName='';$('staff-input').value='';$('upload-staff').value='';clearSavedApiKey();nonecapConfig={enabled:false,user_keys_allowed:false,common_key_allowed:false,common_key_configured:false,has_own_key:false,nonecap_enabled:false,nonecap_user_keys_allowed:false,nonecap_common_key_allowed:false};autoSolving=false;autoSolveAll=false;clearInterval(timer);current=null;token='';$('app').hidden=true;$('login').hidden=false;resetCaptcha();}
 async function loadNonecapSettings(){
  const version=accessSettingsVersion;
  try{const data=await(await api('/api/nonecap/settings')).json();if(version===accessSettingsVersion&&!accessSettingsSaving){nonecapConfig=data;renderNonecap();}}catch{}
@@ -84,7 +69,7 @@ function renderNonecap(){
   $('nonecap-common-status').textContent=missingCommon?'Set NONECAP_API in environment variables to enable the common key.':'';
  }
 }
-function renderControls(){const available=!!current&&healthy&&!busy&&!dataOnly;$('fetch-inline').disabled=!available||!token;$('fetch-helper').disabled=!available||!officialEnabled();$('prepare').disabled=!available||!officialEnabled();$('skip').disabled=!available;$('next').disabled=busy||!!current||!fileInfo||fileInfo.remaining===0||dataOnly;$('back').disabled=busy;$('logout').disabled=busy;$('nic').textContent=current?.nic||'—';$('item-status').textContent=current?.status==='partial'?'Partial':'';$('previous-result').textContent=current?[current.values?.['Student Name'],current.values?.['ICT Grade']].filter(Boolean).join(' · '):'';if(typeof renderNonecap==='function')renderNonecap();}
+function renderControls(){const available=!!current&&healthy&&!busy&&!dataOnly;$('fetch-inline').disabled=!available||!token;$('skip').disabled=!available;$('next').disabled=busy||!!current||!fileInfo||fileInfo.remaining===0||dataOnly;$('back').disabled=busy;$('logout').disabled=busy;$('data-tab').disabled=busy;$('nic').textContent=current?.nic||'—';$('item-status').textContent=current?.status==='partial'?'Partial':'';$('previous-result').textContent=current?[current.values?.['Student Name'],current.values?.['ICT Grade']].filter(Boolean).join(' · '):'';if(typeof renderNonecap==='function')renderNonecap();}
 function renderProgress(){
  if(!fileInfo)return;
  $('file-name').textContent=fileInfo.name;$('progress').textContent=fileInfo.done+' / '+fileInfo.total;
@@ -140,7 +125,7 @@ async function loadRows(){
  $('rows-page').textContent=data.rows.length?(offset+1)+'–'+(offset+data.rows.length):'0';
 }
 function leaveWorkView(){autoSolving=false;autoSolveAll=false;current=null;fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;filesRequest++;filesKey='';rowsKey='';healthy=true;resetCaptcha();history.replaceState({},'',home());$('work-view').hidden=true;$('files-view').hidden=false;}
-async function refresh(){if(polling||!role||document.hidden)return;polling=true;const requested=fileId;try{if(superView){await Promise.all([loadDashboard(),loadNonecapSettings()]);return;}await loadSettings();if(typeof loadNonecapSettings==='function')await loadNonecapSettings();if(requested){const update=await(await api('/api/files/'+requested)).json();if(fileId!==requested)return;fileInfo=update;queueDriveSync([fileInfo]);renderProgress();await loadRows();}else await loadFiles();}catch(error){if(error.status===404&&requested&&fileId===requested&&!busy){leaveWorkView();await loadFiles().catch(e=>notify(e.message,true));notify('File deleted.');}else notify(error.message,true);}finally{polling=false;}}
+async function refresh(){if(polling||!role||document.hidden)return;polling=true;const requested=fileId;try{if(superView){await Promise.all([loadDashboard(),loadNonecapSettings()]);return;}if(typeof loadNonecapSettings==='function')await loadNonecapSettings();if(requested){const update=await(await api('/api/files/'+requested)).json();if(fileId!==requested)return;fileInfo=update;queueDriveSync([fileInfo]);renderProgress();await loadRows();}else await loadFiles();}catch(error){if(error.status===404&&requested&&fileId===requested&&!busy){leaveWorkView();await loadFiles().catch(e=>notify(e.message,true));notify('File deleted.');}else notify(error.message,true);}finally{polling=false;}}
 async function release(){
  const previous=fileId;
  current=null;healthy=true;resetCaptcha();
@@ -160,14 +145,38 @@ async function skipItem(){
  finally{busy=false;renderControls();}
  await claim();
 }
+function askStaff(){
+ const dialog=$('staff-dialog'),input=$('staff-input');
+ input.value='';dialog.returnValue='';
+ return new Promise(resolve=>{
+  dialog.addEventListener('close',()=>resolve(dialog.returnValue==='start'?input.value.trim():''),{once:true});
+  dialog.showModal();
+ });
+}
+$('staff-form').addEventListener('submit',event=>{
+ event.preventDefault();
+ if($('staff-input').value.trim())$('staff-dialog').close('start');
+ else $('staff-input').focus();
+});
+$('cancel-staff').addEventListener('click',()=>$('staff-dialog').close(''));
 async function openFile(id,readOnly=false){
+ if(busy)return;
+ if(!readOnly){
+  const name=await askStaff();
+  if(!name){
+   history.replaceState({},'',home());
+   if(!fileId){$('work-view').hidden=true;$('files-view').hidden=false;await refresh();}
+   return;
+  }
+  staffName=name;
+ }
  if(busy)return;superView=false;$('super-view').hidden=true;autoSolving=false;autoSolveAll=false;$('auto-solve-message').textContent='';$('auto-solve-message').className='';busy=true;renderControls();await release();fileId=id;fileInfo=null;offset=0;dataOnly=readOnly;rowView=readOnly?'complete':'saved';rowsRequest++;filesRequest++;rowsKey='';
  history.replaceState({},'',home()+'?file='+encodeURIComponent(id)+(readOnly?'&view=data':''));
  $('files-view').hidden=true;$('work-view').hidden=false;$('rows-body').replaceChildren();$('rows-empty').hidden=true;$('check-panel').hidden=readOnly;workMessage('');
  try{fileInfo=await(await api('/api/files/'+id)).json();dataOnly=readOnly||fileInfo.remaining===0;if(dataOnly)rowView='complete';renderProgress();await loadRows();busy=false;if(!dataOnly)await claim();}
  catch(error){notify(error.message,true);}finally{busy=false;renderControls();sendPresence(true);}
 }
-async function claim(){if(busy||!fileId||current||dataOnly)return;busy=true;renderControls();try{const data=await(await api('/api/files/'+fileId+'/claim',post({worker_id:workerId}))).json();current=data.item;healthy=true;nextRenewAt=Date.now()+30000;resetCaptcha();if(!current){fileInfo=await(await api('/api/files/'+fileId)).json();workMessage(fileInfo.remaining?'No available NICs.':'Complete.');renderProgress();}else{workMessage('');if(mode==='inline')ensureCaptcha();}}catch(error){
+async function claim(){if(busy||!fileId||current||dataOnly)return;busy=true;renderControls();try{const data=await(await api('/api/files/'+fileId+'/claim',post({worker_id:workerId,staff_name:staffName}))).json();current=data.item;healthy=true;nextRenewAt=Date.now()+30000;resetCaptcha();if(!current){fileInfo=await(await api('/api/files/'+fileId)).json();workMessage(fileInfo.remaining?'No available NICs.':'Complete.');renderProgress();}else{workMessage('');ensureCaptcha();}}catch(error){
  if(error.kind==='run_busy'||error.kind==='key_busy'){
   if(error.kind==='key_busy')await release();
   leaveWorkView();notify(error.message,true);await loadFiles().catch(()=>{});sendPresence(true);
@@ -207,12 +216,9 @@ async function fetchResult(verification){
  }
 }
 function resetCaptcha(){token='';if(widgetId!==null&&window.hcaptcha){try{window.hcaptcha.reset(widgetId);}catch{}}renderControls();}
-function captchaError(){workMessage(officialEnabled()?'CAPTCHA unavailable. Use Official page.':'CAPTCHA unavailable. Retry.',true);}
-function ensureCaptcha(){if(!current||mode!=='inline')return;if(window.hcaptcha){renderCaptcha();return;}if(widgetLoading)return;widgetLoading=true;window.resultsCaptchaReady=renderCaptcha;const script=document.createElement('script');script.src='https://js.hcaptcha.com/1/api.js?onload=resultsCaptchaReady&render=explicit';script.async=true;script.defer=true;script.onerror=()=>{widgetLoading=false;script.remove();captchaError();};document.head.append(script);}
+function captchaError(){workMessage('CAPTCHA unavailable. Retry.',true);}
+function ensureCaptcha(){if(!current)return;if(window.hcaptcha){renderCaptcha();return;}if(widgetLoading)return;widgetLoading=true;window.resultsCaptchaReady=renderCaptcha;const script=document.createElement('script');script.src='https://js.hcaptcha.com/1/api.js?onload=resultsCaptchaReady&render=explicit';script.async=true;script.defer=true;script.onerror=()=>{widgetLoading=false;script.remove();captchaError();};document.head.append(script);}
 function renderCaptcha(){widgetLoading=false;if(widgetId!==null||!window.hcaptcha)return;try{widgetId=window.hcaptcha.render('captcha',{sitekey:config.sitekey,theme:'dark',callback:value=>{token=value;renderControls();},'expired-callback':()=>{token='';renderControls();},'error-callback':()=>{token='';captchaError();renderControls();}});}catch{captchaError();}}
-function switchMode(value){if(value==='helper'&&!officialEnabled())return;mode=value;$('mode-inline').classList.toggle('active',value==='inline');$('mode-helper').classList.toggle('active',value==='helper');$('inline-panel').hidden=value!=='inline';$('helper-panel').hidden=value!=='helper';resetCaptcha();ensureCaptcha();}
-function bridge(action,payload={}){if(!officialEnabled())return Promise.reject(new Error('Official page disabled.'));return new Promise((resolve,reject)=>{const id=crypto.randomUUID(),timeout=setTimeout(()=>{bridgeCalls.delete(id);reject(new Error('Install and pair the Chrome helper.'));},action==='prepare'?25000:4000);bridgeCalls.set(id,{resolve,reject,timeout});window.postMessage({source:'ict-results-dashboard',id,action,payload},location.origin);});}
-window.addEventListener('message',event=>{if(event.source!==window||event.origin!==location.origin||event.data?.source!=='ict-results-helper')return;const pending=bridgeCalls.get(event.data.id);if(!pending)return;clearTimeout(pending.timeout);bridgeCalls.delete(event.data.id);event.data.error?pending.reject(new Error(event.data.error)):pending.resolve(event.data.result);});
 async function download(url,name){try{const response=await api(url),blob=await response.blob(),link=document.createElement('a'),object=URL.createObjectURL(blob);link.href=object;link.download=name;link.click();setTimeout(()=>URL.revokeObjectURL(object),1000);}catch(error){notify(error.message,true);}}
 function setListView(value){listView=value;$('active-files').classList.toggle('active',value==='active');$('completed-files').classList.toggle('active',value==='completed');$('active-files').setAttribute('aria-pressed',String(value==='active'));$('completed-files').setAttribute('aria-pressed',String(value==='completed'));$('upload-form').hidden=!manager()||value==='completed';return loadFiles().catch(error=>notify(error.message,true));}
 function autoSolveMessage(message,error=false){const el=$('auto-solve-message');el.textContent=message;el.className=error?'error':'';}
@@ -249,7 +255,7 @@ async function doAutoSolveBatch(loop=false){
   do{
    const tally=(totalSaved||totalInvalid)?' ('+totalSaved+' saved'+(totalInvalid?', '+totalInvalid+' invalid':'')+')':'';
    autoSolveMessage('Solving up to 5 NICs concurrently...'+tally);
-   const payload={worker_id:workerId,count:5,...(current?{item_id:current.id,lease_token:current.lease_token}:{})};
+   const payload={worker_id:workerId,staff_name:staffName,count:5,...(current?{item_id:current.id,lease_token:current.lease_token}:{})};
    previous=current;
    current=null;resetCaptcha();
    const data=await(await api('/api/files/'+id+'/auto-solve-batch',post(payload))).json();
@@ -335,10 +341,10 @@ async function doAutoSolveBatch(loop=false){
 }
 async function startApp(){
  clearSavedApiKey();role=config.role;$('login').hidden=true;$('app').hidden=false;$('super-nav').hidden=role!=='superadmin';
- $('upload-form').hidden=!manager()||listView==='completed';$('admin-settings').hidden=!manager();
+ $('upload-form').hidden=!manager()||listView==='completed';
  $('page-title').textContent=manager()?'Admin':'Files';$('year').value=config.year;$('onedrive-year').value=config.year;
  document.title=role==='superadmin'?'Superadmin':manager()?'Admin':'Files';
- history.replaceState({},'',home()+location.search);await loadSettings();await loadNonecapSettings();clearInterval(timer);
+ history.replaceState({},'',home()+location.search);await loadNonecapSettings();clearInterval(timer);
  timer=setInterval(()=>{refresh();renew();sendPresence();},2000);
  const params=new URLSearchParams(location.search),requested=params.get('file');
  if(params.has('microsoft')){notify(params.get('microsoft')==='connected'?'Microsoft connected.':'Microsoft connection failed. Check the account and server configuration.',params.get('microsoft')!=='connected');history.replaceState({},'',home());}
@@ -349,14 +355,10 @@ async function startApp(){
 }
 $('login-form').addEventListener('submit',async event=>{event.preventDefault();const button=event.currentTarget.querySelector('button');button.disabled=true;try{const data=await(await api('/api/session',post({password:$('password').value}))).json();$('password').value='';$('login-error').textContent='';config.role=data.role;await startApp();}catch(error){$('login-error').textContent=error.message;}finally{button.disabled=false;}});
 $('logout').addEventListener('click',async()=>{if(busy)return;await release();await api('/api/session',{method:'DELETE'});role=null;fileId=null;history.replaceState({},'','/');showLogin();});
-$('upload-form').addEventListener('submit',async event=>{event.preventDefault();if(!manager()||busy)return;const file=$('file').files[0];if(!file)return;busy=true;$('upload').disabled=true;try{const form=new FormData();form.append('file',file);form.append('year',$('year').value);const uploaded=await(await api('/api/admin/files',{method:'POST',body:form})).json();$('file').value='';notify('Uploaded · '+uploaded.complete+' complete · '+uploaded.partial+' partial.');await setListView(uploaded.remaining===0?'completed':'active');}catch(error){notify(error.message,true);}finally{busy=false;$('upload').disabled=false;}});
+$('upload-form').addEventListener('submit',async event=>{event.preventDefault();if(!manager()||busy)return;const file=$('file').files[0];if(!file)return;busy=true;$('upload').disabled=true;try{const form=new FormData();form.append('file',file);form.append('staff_name',$('upload-staff').value.trim());form.append('year',$('year').value);const uploaded=await(await api('/api/admin/files',{method:'POST',body:form})).json();$('file').value='';$('upload-staff').value='';notify('Uploaded · '+uploaded.complete+' complete · '+uploaded.partial+' partial.');await setListView(uploaded.remaining===0?'completed':'active');}catch(error){notify(error.message,true);}finally{busy=false;$('upload').disabled=false;}});
 $('back').addEventListener('click',async()=>{if(busy)return;await release();fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;history.replaceState({},'',home());$('work-view').hidden=true;$('files-view').hidden=false;await refresh();sendPresence(true);});
 $('active-files').addEventListener('click',()=>setListView('active'));$('completed-files').addEventListener('click',()=>setListView('completed'));
-$('official-page-enabled').addEventListener('change',()=>saveSettings());
-$('next').addEventListener('click',()=>claim());$('skip').addEventListener('click',skipItem);$('fetch-inline').addEventListener('click',()=>fetchResult(token));$('mode-inline').addEventListener('click',()=>switchMode('inline'));$('mode-helper').addEventListener('click',()=>switchMode('helper'));
-$('prepare').addEventListener('click',async()=>{if(!current||busy||!officialEnabled())return;busy=true;renderControls();try{await bridge('prepare',{nic:current.nic,year:fileInfo.exam_year});if(officialEnabled())workMessage('Complete CAPTCHA, then return and fetch.');}catch(error){workMessage(error.message,true);if(officialEnabled())$('helper-dialog').showModal();}finally{busy=false;renderControls();}});
-$('fetch-helper').addEventListener('click',async()=>{if(!current||busy||!officialEnabled())return;const nic=current.nic;busy=true;renderControls();try{const data=await bridge('read',{nic});if(!officialEnabled())return;if(data.nic!==nic)throw new Error('Different NIC. Open the official page again.');busy=false;await fetchResult(data.token);}catch(error){workMessage(error.message,true);}finally{busy=false;renderControls();}});
-$('helper-guide').addEventListener('click',()=>{if(officialEnabled())$('helper-dialog').showModal();});$('close-helper').addEventListener('click',()=>$('helper-dialog').close());$('origin').value=location.origin;
+$('next').addEventListener('click',()=>claim());$('skip').addEventListener('click',skipItem);$('fetch-inline').addEventListener('click',()=>fetchResult(token));
 function openNonecapKeyDialog(){for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}$('nonecap-key-hint').textContent=nonecapConfig.common_key_allowed?'Enter your API key for auto-solving, or remove it to use the common key.':'Enter your own NoneCap API key for auto-solving (common key is disabled).';$('remove-nonecap-key').hidden=!nonecapConfig.has_own_key;$('nonecap-key-dialog').showModal();}
 $('auto-solve').addEventListener('click',()=>{autoSolveAll=false;doAutoSolve();});$('auto-solve-5').addEventListener('click',()=>{autoSolveAll=false;doAutoSolveBatch(false);});$('auto-solve-all').addEventListener('click',()=>{if(autoSolveAll){stopRequested=true;autoSolveAll=false;autoSolveMessage('Stopping after current batch finishes...');renderControls();return;}if(!window.confirm('Auto-solve all remaining NICs (5 at a time)? This will use API credits.'))return;doAutoSolveBatch(true);});$('nonecap-key-btn').addEventListener('click',openNonecapKeyDialog);$('nav-nonecap-key-btn').addEventListener('click',openNonecapKeyDialog);
 $('download-results').addEventListener('click',()=>download('/api/files/'+fileId+'/excel',fileInfo.name));
@@ -425,6 +427,10 @@ async function disconnectMicrosoft(connection){
  if(!window.confirm('Disconnect '+(connection.email||connection.display_name)+'? Linked workbooks will stop syncing. Saved results stay.'))return;
  try{await api('/api/superadmin/onedrive/connections/'+connection.id,{...post({confirmed:true}),method:'DELETE'});await loadDashboard();notify('Disconnected.');}catch(error){notify(error.message,true);}
 }
+$('data-tab').addEventListener('click',async()=>{
+ if(role!=='superadmin'||busy)return;
+ await release();location.assign('/superadmin/data');
+});
 $('overview-tab').addEventListener('click',()=>showOverview().catch(error=>notify(error.message,true)));
 $('files-tab').addEventListener('click',()=>showFiles().catch(error=>notify(error.message,true)));
 $('nonecap-enabled').addEventListener('change',()=>saveAccessSettings());

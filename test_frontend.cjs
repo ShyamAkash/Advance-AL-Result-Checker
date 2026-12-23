@@ -7,11 +7,11 @@ function extract(start,end){return source.slice(source.indexOf(start),source.ind
 function context(){
  const elements=new Map();const c=vm.createContext({Date,JSON,encodeURIComponent,setTimeout,clearTimeout});
  c.$=id=>{if(!elements.has(id))elements.set(id,{disabled:false,textContent:'',style:{},hidden:false,children:[],classList:{toggle(){}},replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);},addEventListener(){},setAttribute(){},close(){this.open=false;}});return elements.get(id);};
- c.queueDriveSync=()=>{};c.superView=false;c.manager=()=>c.role==='admin'||c.role==='superadmin';c.home=()=>c.role==='superadmin'?'/superadmin':c.role==='admin'?'/admin':'/';c.sendPresence=()=>{};c.filesKey='';c.rowsKey='';c.config={columns:['NIC','Student Name','District Rank','Island Rank','Z-Score','Subject Stream','ICT Grade'],official_page_enabled:false};c.dataOnly=false;c.offset=0;c.rowView='saved';c.rowsRequest=0;c.filesRequest=0;c.listView='active';c.settingsVersion=0;c.settingsSaving=false;c.mode='inline';c.officialEnabled=()=>c.config.official_page_enabled===true;c.loadSettings=async()=>{};c.current={id:'item',nic:'200012345678',lease_token:'lease',status:'pending',values:{}};c.workerId='worker';c.fileId='file';c.fileInfo={remaining:1,done:0,total:1};c.busy=false;c.healthy=true;c.token='human-token';c.polling=false;c.renewing=false;c.nextRenewAt=0;c.role='user';c.document={hidden:false,createElement:()=>({children:[],append(...items){this.children.push(...items);},addEventListener(type,fn){this[type]=fn;}})};c.renderControls=()=>{};c.renderProgress=()=>{};c.loadRows=async()=>{};c.resetCaptcha=()=>{c.token='';};c.ensureCaptcha=()=>{};c.workMessage=message=>{c.message=message;};c.notify=()=>{};c.claim=async()=>{};c.post=body=>({body:JSON.stringify(body)});
+ c.queueDriveSync=()=>{};c.superView=false;c.manager=()=>c.role==='admin'||c.role==='superadmin';c.home=()=>c.role==='superadmin'?'/superadmin':c.role==='admin'?'/admin':'/';c.sendPresence=()=>{};c.filesKey='';c.rowsKey='';c.config={columns:['NIC','Student Name','District Rank','Island Rank','Z-Score','Subject Stream','ICT Grade']};c.dataOnly=false;c.offset=0;c.rowView='saved';c.rowsRequest=0;c.filesRequest=0;c.listView='active';c.staffName='Sam';c.current={id:'item',nic:'200012345678',lease_token:'lease',status:'pending',values:{}};c.workerId='worker';c.fileId='file';c.fileInfo={remaining:1,done:0,total:1};c.busy=false;c.healthy=true;c.token='human-token';c.polling=false;c.renewing=false;c.nextRenewAt=0;c.role='user';c.document={hidden:false,createElement:()=>({children:[],append(...items){this.children.push(...items);},addEventListener(type,fn){this[type]=fn;}})};c.renderControls=()=>{};c.renderProgress=()=>{};c.loadRows=async()=>{};c.resetCaptcha=()=>{c.token='';};c.ensureCaptcha=()=>{};c.workMessage=message=>{c.message=message;};c.notify=()=>{};c.claim=async()=>{};c.post=body=>({body:JSON.stringify(body)});
  vm.runInContext(extract('function assignment()','function showLogin()'),c);return c;
 }
 test('fetch controls reject stale or disconnected assignments',()=>{
- const c=context();vm.runInContext(extract('function renderControls()','function renderProgress()'),c);c.healthy=false;c.renderControls();assert.equal(c.$('fetch-inline').disabled,true);assert.equal(c.$('fetch-helper').disabled,true);c.healthy=true;c.renderControls();assert.equal(c.$('fetch-inline').disabled,false);c.current=null;c.renderControls();assert.equal(c.$('fetch-helper').disabled,true);
+ const c=context();vm.runInContext(extract('function renderControls()','function renderProgress()'),c);c.healthy=false;c.renderControls();assert.equal(c.$('fetch-inline').disabled,true);c.healthy=true;c.renderControls();assert.equal(c.$('fetch-inline').disabled,false);c.current=null;c.renderControls();assert.equal(c.$('fetch-inline').disabled,true);
 });
 test('lookup sends item ID and fencing token, never a caller-selected NIC',async()=>{
  const c=context();let sent;c.api=async(path,opts)=>{if(path.endsWith('/lookup')){sent=JSON.parse(opts.body);return {json:async()=>({item:{status:'complete'},message:'Saved.'})};}return {json:async()=>({remaining:0,total:1,done:1})};};
@@ -85,28 +85,26 @@ test('completed data can be opened without claiming a NIC',async()=>{
  const c=context();c.busy=false;c.release=async()=>{};c.history={replaceState(){}};c.api=async()=>({json:async()=>({name:'Class.xlsx',remaining:0})});let claims=0;c.claim=async()=>{claims++;};
  vm.runInContext(extract('async function openFile(','async function claim()'),c);await c.openFile('done',true);assert.equal(claims,0);assert.equal(c.dataOnly,true);assert.equal(c.rowView,'complete');
 });
-test('turning the official-page option off closes its UI for everyone',()=>{
- const c=context();c.config.official_page_enabled=true;c.mode='helper';c.$('helper-dialog').open=true;c.switchMode=value=>{c.mode=value;};
- vm.runInContext(extract('function applySettings(','async function loadSettings()'),c);c.applySettings({official_page_enabled:false});
- assert.equal(c.mode,'inline');assert.equal(c.$('modes').hidden,true);assert.equal(c.$('mode-helper').hidden,true);assert.equal(c.$('helper-panel').hidden,true);assert.equal(c.$('helper-dialog').open,false);
+test('the retired official page controls and bridge are absent',()=>{
+ const html=fs.readFileSync(__dirname+'/web/static/index.html','utf8');
+ assert.doesNotMatch(html+source,/helper-extension|helper-dialog|mode-helper|official-page-enabled|ict-results-helper/);
 });
-test('official-page mode cannot be opened while disabled',()=>{
- const c=context();vm.runInContext(extract('function switchMode(','function bridge('),c);c.switchMode('helper');assert.equal(c.mode,'inline');
+test('canceling staff entry does not reserve a file',async()=>{
+ const c=context();c.history={replaceState(){}};c.fileId=null;c.refresh=async()=>{};c.askStaff=async()=>'';
+ let calls=0;c.api=async()=>{calls++;};
+ vm.runInContext(extract('async function openFile(','async function claim()'),c);
+ await c.openFile('one');assert.equal(calls,0);assert.equal(c.fileId,null);
 });
-test('only admins can save the official-page setting',async()=>{
- const c=context();let requests=0;c.api=async()=>{requests++;};
- vm.runInContext(extract('async function saveSettings()','function renderControls()'),c);await c.saveSettings();assert.equal(requests,0);
+test('a claim includes the current staff name',async()=>{
+ const c=context();c.current=null;let body;
+ c.api=async(path,options)=>{body=JSON.parse(options.body);return {json:async()=>({item:{id:'x'}})};};
+ vm.runInContext(extract('async function claim()','async function renew()'),c);
+ await c.claim();assert.equal(body.staff_name,'Sam');
 });
-
 test('unchanged live polling keeps file action buttons in place',async()=>{
  const c=context();c.fileId=null;c.api=async()=>({json:async()=>({files:[{id:'partial',name:'Class.xlsx',remaining:1,done:1,total:2,status:'partial'}]})});
  vm.runInContext(extract('function cell(','async function loadRows()'),c);await c.loadFiles();const row=c.$('files-body').children[0];await c.loadFiles();assert.equal(c.$('files-body').children[0],row);
 });
-test('a stale settings poll cannot undo an admin toggle',async()=>{
- const c=context();c.api=async()=>{c.settingsVersion++;c.config.official_page_enabled=true;return {json:async()=>({official_page_enabled:false})};};let applied=false;c.applySettings=()=>{applied=true;};
- vm.runInContext(extract('async function loadSettings()','async function saveSettings()'),c);await c.loadSettings();assert.equal(applied,false);assert.equal(c.config.official_page_enabled,true);
-});
-
 test('only admin file lists have a delete action',async()=>{
  const c=context();c.role='admin';c.fileId=null;c.api=async()=>({json:async()=>({files:[{id:'one',name:'Class.xlsx',remaining:1,done:0,total:1,status:'incomplete',excel_synced:true}]})});
  vm.runInContext(extract('function cell(','async function loadRows()'),c);await c.loadFiles();
@@ -235,7 +233,7 @@ test('superadmin overview refreshes permission state alongside monitoring',async
 });
 test('sign-out UI clears remembered credentials and the previous permission cache',()=>{
  const c=context();let cleared=0;c.clearSavedApiKey=()=>{cleared++;};c.nonecapConfig={has_own_key:true,enabled:true,user_keys_allowed:true};c.clearInterval=()=>{};c.timer=null;
- vm.runInContext(extract('function showLogin()','function officialEnabled()'),c);c.showLogin();assert.equal(cleared,1);assert.equal(c.nonecapConfig.has_own_key,false);assert.equal(c.nonecapConfig.enabled,false);
+ vm.runInContext(extract('function showLogin()','async function loadNonecapSettings()'),c);c.showLogin();assert.equal(cleared,1);assert.equal(c.nonecapConfig.has_own_key,false);assert.equal(c.nonecapConfig.enabled,false);
 });
 
 test('cloud sync requests contain only the linked file identifier and avoid duplicate in-flight jobs',async()=>{
@@ -261,7 +259,7 @@ test('automatic OneDrive sync waits until the server retry deadline',async()=>{
  await c.queueDriveSync([file]);assert.equal(requests,1);
 });
 test('fully filled uploads open Completed and show imported counts',async()=>{
- const c=context();let handler,selected,message;c.$('upload-form').addEventListener=(event,fn)=>{handler=fn;};c.$('file').files=[{}];c.$('year').value='2025';c.FormData=class{append(){}};
+ const c=context();let handler,selected,message;c.$('upload-form').addEventListener=(event,fn)=>{handler=fn;};c.$('file').files=[{}];c.$('year').value='2025';c.$('upload-staff').value='';c.FormData=class{append(){}};
  c.api=async()=>({json:async()=>({complete:3,partial:0,remaining:0})});c.setListView=async value=>{selected=value;};c.notify=value=>{message=value;};
  vm.runInContext(extract("$('upload-form').addEventListener", "$('back').addEventListener"),c);c.role='admin';await handler({preventDefault(){}});
  assert.equal(selected,'completed');assert.match(message,/3 complete/);assert.equal(c.busy,false);

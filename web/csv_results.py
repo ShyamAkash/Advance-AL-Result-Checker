@@ -5,7 +5,7 @@ from copy import deepcopy
 from functools import lru_cache
 from io import BytesIO, StringIO
 from pathlib import Path
-from zipfile import ZipFile
+from zipfile import ZipFile, ZIP_DEFLATED
 
 from lxml import etree
 
@@ -157,20 +157,59 @@ def _invalid_style(archive, patches):
     return str(len(formats) - 1)
 
 
-def _write_invalid(rows, write, number, record, style):
+def _write_invalid(rows, write, number, record, style, report=False):
     # Keep the Count and subject formulas. They display blanks without a name.
     values = {3: record['NIC'], 12: record.get('_csv_district', ''), 14: core.INVALID_ID}
+    if report:
+        values.update({i: record.get(field, '') for i, field in enumerate(streams.FIELDS, 2)})
+        values[14] = streams.append_note(core.INVALID_ID, record.get('Result Note', ''))
     for col in range(2, 15):
-        if col not in (6, 8):
+        if col not in (6, 8) or (report and values.get(col)):
             write(number, col, values.get(col, ''))
     for cell in rows[number].findall('{*}c'):
         cell.set('s', style)
 
 
-def render(records):
+def _unassigned(archive, patches, records):
+    """Keep unknown streams out of the five grade tables and their rank formulas."""
+    ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+    rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    sheet = etree.Element('{'+ns+'}worksheet', nsmap={None:ns})
+    body = etree.SubElement(sheet, '{'+ns+'}sheetData')
+    # Allocate rows once. Inserting each new row in sorted order is quadratic.
+    for number in range(1, len(records)+2):
+        etree.SubElement(body, '{'+ns+'}row', r=str(number))
+    _, _, write = core._sheet_writer(sheet)
+    for col, label in enumerate((*streams.HEADERS, 'Result Note', 'Subject Stream'), 1):
+        write(1, col, label)
+    for n, record in enumerate(records, 2):
+        for col, key in enumerate((*streams.FIELDS,'Result Note','Subject Stream'), 2):
+            if record.get(key):
+                write(n, col, record[key], numeric=core._stream_numeric(col,record[key]))
+    target = 'worksheets/unassigned.xml'
+    book = etree.fromstring(patches.get('xl/workbook.xml', archive.read('xl/workbook.xml')))
+    sheets = book.find('{*}sheets')
+    sid = max(int(node.get('sheetId')) for node in sheets) + 1
+    node = etree.SubElement(sheets, '{'+ns+'}sheet', name='Unassigned', sheetId=str(sid))
+    node.set('{'+rel+'}id','rIdUnassigned')
+    links = etree.fromstring(archive.read('xl/_rels/workbook.xml.rels'))
+    etree.SubElement(links, '{'+etree.QName(links).namespace+'}Relationship',
+                     Id='rIdUnassigned', Type=rel+'/worksheet', Target=target)
+    types = etree.fromstring(archive.read('[Content_Types].xml'))
+    etree.SubElement(types, '{'+etree.QName(types).namespace+'}Override',
+                     PartName='/xl/'+target,
+                     ContentType='application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml')
+    for path, xml in [('xl/workbook.xml', book), ('xl/_rels/workbook.xml.rels', links),
+                      ('[Content_Types].xml', types)]:
+        patches[path] = etree.tostring(xml, encoding='utf-8')
+    return 'xl/'+target, etree.tostring(sheet, encoding='utf-8')
+
+
+def render(records, *, report=False):
     """Rebuild on each revision so late results land in CSV order without stale rows."""
     grouped = {name: [] for name in streams.STREAMS.values()}
     invalid = []
+    unassigned = []
     for record in records:
         if record.get('_invalid') or not core.valid_nic(record['NIC']):
             invalid.append(record)
@@ -178,6 +217,8 @@ def render(records):
         title = streams.stream_name(record.get('Subject Stream'))
         if title:
             grouped[title].append(record)
+        elif report:
+            unassigned.append(record)
     patches = {}
     with ZipFile(BytesIO(template())) as archive:
         for title, group in grouped.items():
@@ -190,11 +231,15 @@ def render(records):
             defaults = streams.DEFAULT_SUBJECTS.get(title, ())
             last_column = 'M'
             for number, record in enumerate(group, 2):
-                # Match by subject even when an earlier partial response lacked a stream.
-                data = core._stream_record([''] * 14, title, streams.DEFAULT_SUBJECTS, ())
-                data['NIC'] = record['NIC']
-                streams.fill_results(data, record)
-                data['Student Name'] = data['Student Name'].title()
+                if report:
+                    # Preserve saved subject order and marks, including partial pairs.
+                    data = {**dict.fromkeys(streams.FIELDS, ''), 'Result Note': '', **record}
+                else:
+                    # Match by subject even when an earlier partial response lacked a stream.
+                    data = core._stream_record([''] * 14, title, streams.DEFAULT_SUBJECTS, ())
+                    data['NIC'] = record['NIC']
+                    streams.fill_results(data, record)
+                    data['Student Name'] = data['Student Name'].title()
                 for col, field in enumerate(streams.FIELDS, 2):
                     value = data[field]
                     if not value or (defaults and col in (6, 8) and value == defaults[(col-6)//2]):
@@ -207,14 +252,17 @@ def render(records):
                 last_column = 'N'
                 style = _invalid_style(archive, patches)
                 for number, record in enumerate(extra, len(group) + 2):
-                    _write_invalid(rows, write, number, record, style)
+                    _write_invalid(rows, write, number, record, style, report)
             xml.find('{*}dimension').set('ref', f'A1:{last_column}{max(rows)}')
             patches[path] = etree.tostring(xml, encoding='utf-8')
-        if not patches:
+        if not patches and not unassigned:
             return template()
         _extend_rank_filter(archive, patches, sum(map(len, grouped.values())))
         output = BytesIO()
         with ZipFile(output, 'w') as result:
+            if unassigned:
+                path, content = _unassigned(archive, patches, unassigned)
+                result.writestr(path, content, compress_type=ZIP_DEFLATED)
             if invalid:
                 result.comment = INVALID_ROWS_VERSION
             for entry in archive.infolist():

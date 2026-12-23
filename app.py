@@ -9,7 +9,6 @@ import json
 import os
 import secrets
 import time
-import zipfile
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
@@ -19,10 +18,10 @@ import psycopg
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from web import csv_results
+from web import csv_results, reports
 from web.blobs import VercelBlobs, XLSX_TYPE, XLSM_TYPE
 from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_workbook
 from web.official import OfficialError, OfficialTimeout, fetch_official
@@ -216,23 +215,6 @@ def list_files(completed: bool=False, session=Depends(authenticated), store=Depe
     return {'files':store.list_files(admin=session['role'] in {'admin','superadmin'}, completed=completed)}
 
 
-@app.get('/api/settings')
-def get_settings(session=Depends(authenticated), store=Depends(get_store)):
-    settings = store.get_settings()
-    nonecap = store.get_nonecap_settings()
-    settings['nonecap_enabled'] = nonecap['nonecap_enabled']
-    return settings
-
-
-class Settings(BaseModel):
-    official_page_enabled: StrictBool
-
-
-@app.put('/api/admin/settings')
-def set_settings(body: Settings, session=Depends(admin_session), store=Depends(get_store)):
-    return store.set_settings(body.official_page_enabled)
-
-
 @app.get('/api/files/{file_id}')
 def get_file(file_id: UUID, session=Depends(authenticated), store=Depends(get_store)):
     return store.get_file(file_id)
@@ -277,6 +259,7 @@ def schedule_onedrive_sync(tasks, store, file_id, file):
 
 @app.post('/api/admin/files')
 async def upload_file(file: UploadFile=File(...), year: str | None = Form(None),
+                      staff_name: str = Form('', max_length=100),
                       session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
     name=(file.filename or 'input.xlsx').replace('\\','/').split('/')[-1][:200]
     extension=Path(name).suffix.lower()
@@ -288,6 +271,7 @@ async def upload_file(file: UploadFile=File(...), year: str | None = Form(None),
         raise HTTPException(400, 'Invalid year.')
     content=await file.read(MAX_UPLOAD_BYTES+1)
     try:
+        staff_name = reports.staff_name(staff_name) if staff_name.strip() else None
         if extension == '.csv':
             imported = await run_in_threadpool(csv_results.read_ids, content)
             name = name[:-4] + '.xlsx'
@@ -307,7 +291,8 @@ async def upload_file(file: UploadFile=File(...), year: str | None = Form(None),
     except Exception:
         raise HTTPException(503,'Could not save upload to Blob.') from None
     try:
-        result=await run_in_threadpool(store.create_file,file_id,name,year,source,imported.records,has_title_row=imported.has_title_row)
+        result=await run_in_threadpool(store.create_file,file_id,name,year,source,imported.records,has_title_row=imported.has_title_row,
+                                         **({'staff_name':staff_name} if staff_name else {}))
     except Exception:
         try: await run_in_threadpool(blobs.delete,source['pathname'])
         except Exception: pass
@@ -340,6 +325,15 @@ class Worker(BaseModel):
     worker_id: UUID
 
 
+class RunStart(Worker):
+    staff_name: str = Field(min_length=1, max_length=100)
+
+    @field_validator('staff_name')
+    @classmethod
+    def validate_name(cls, value):
+        return reports.staff_name(value)
+
+
 class Assignment(Worker):
     item_id: UUID
     lease_token: UUID
@@ -350,10 +344,10 @@ class Verification(Assignment):
 
 
 @app.post('/api/files/{file_id}/claim')
-def claim(file_id: UUID, body: Worker, session=Depends(authenticated), store=Depends(get_store)):
+def claim(file_id: UUID, body: RunStart, session=Depends(authenticated), store=Depends(get_store)):
     key_hash = resolve_own_key_hash(session, store)
     kwargs = {'key_hash': key_hash} if key_hash else {}
-    return {'item': store.claim(file_id, owner(session, body.worker_id), **kwargs)}
+    return {'item': store.claim(file_id, owner(session, body.worker_id), staff_name=body.staff_name, **kwargs)}
 
 
 @app.post('/api/files/{file_id}/stop')
@@ -557,7 +551,7 @@ class AutoSolve(Assignment):
     pass
 
 
-class AutoSolveBatch(Worker):
+class AutoSolveBatch(RunStart):
     count: int = Field(default=5, ge=1, le=5)
     item_id: UUID | None = None
     lease_token: UUID | None = None
@@ -613,7 +607,7 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
     actor = owner(session, body.worker_id)
     items = await run_in_threadpool(
         store.claim_batch, file_id, actor, body.count,
-        item_id=body.item_id, lease_token=body.lease_token, key_hash=key_hash,
+        item_id=body.item_id, lease_token=body.lease_token, key_hash=key_hash, staff_name=body.staff_name,
     )
     file = await run_in_threadpool(store.get_file, file_id)
     if not items:
@@ -737,19 +731,6 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
     return batch
 
 
-@app.get('/api/helper-extension.zip')
-def helper(session=Depends(authenticated),store=Depends(get_store)):
-    if not store.get_settings()['official_page_enabled']:
-        raise HTTPException(403,'Official page disabled.')
-    output=io.BytesIO()
-    with zipfile.ZipFile(output,'w',zipfile.ZIP_DEFLATED) as archive:
-        for path in (ROOT/'extension').iterdir():
-            if path.is_file():archive.write(path,'ict-results-helper/'+path.name)
-    output.seek(0)
-    return StreamingResponse(output,media_type='application/zip',
-        headers={'Content-Disposition':'attachment; filename="ict-results-helper.zip"'})
-
-
 class Presence(Worker):
     file_id: UUID | None = None
     page: Literal['files','work','data','superadmin'] = 'files'
@@ -838,3 +819,29 @@ def link_onedrive_file(body: OneDriveFile,background_tasks: BackgroundTasks,sess
     synced=try_snapshot(store,blobs,file_id)
     background_tasks.add_task(onedrive.sync, store, file_id)
     return {**result,'excel_synced':synced}
+
+
+@app.get('/superadmin/data')
+def data_page(session=Depends(superadmin_session)):
+    return FileResponse(ROOT/'web'/'data.html', headers={'Cache-Control':'no-store'})
+
+
+@app.get('/api/superadmin/data/options')
+def data_options(session=Depends(superadmin_session), store=Depends(get_store)):
+    return reports.options(store)
+
+
+@app.post('/api/superadmin/data')
+def data_search(body: reports.Filters, session=Depends(superadmin_session), store=Depends(get_store)):
+    return reports.search(store, body)
+
+
+@app.post('/api/superadmin/data/export')
+def data_export(body: reports.Filters, session=Depends(superadmin_session), store=Depends(get_store)):
+    return reports.export(store, body)
+
+
+@app.post('/api/superadmin/files/{file_id}/staff')
+def assign_staff(file_id: UUID, body: reports.Staff, session=Depends(superadmin_session), store=Depends(get_store)):
+    store.add_staff(file_id, body.name)
+    return {'ok': True}
