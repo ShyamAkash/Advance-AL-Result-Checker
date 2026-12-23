@@ -214,3 +214,22 @@ dialog code{color:var(--foreground)}
  #upload-staff{width:100%}
  #super-nav{flex-wrap:wrap}
 }
+
+.nic-group{display:flex;align-items:center;gap:12px;min-width:0}
+.copy-btn{min-height:30px;padding:4px 10px;font-size:12px}
+.sound-toggle{margin-left:auto}
+.drop-zone{flex:1 1 100%;padding:18px;border:1px dashed var(--border-hover);border-radius:var(--radius);background:var(--panel);cursor:pointer;text-align:center;transition:border-color .15s,background-color .15s}
+.drop-zone:hover,.drop-zone.dragover{border-color:var(--accent);background:rgba(221,57,11,.06)}
+.drop-zone:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.upload-controls{display:flex;gap:12px;align-items:center;flex-wrap:wrap;width:100%}
+.upload-controls #upload-staff{flex:1;min-width:160px}
+.upload-preview{margin-top:10px;padding-top:10px;border-top:1px solid var(--border);font-size:12px;color:var(--muted);text-align:left;display:grid;gap:6px}
+.upload-preview strong{color:var(--foreground)}
+.upload-preview .invalid-sample{color:var(--accent-text);overflow-wrap:anywhere}
+.files-filter{display:flex;gap:10px;align-items:center;margin-bottom:14px;flex-wrap:wrap}
+.files-filter input{flex:1;min-width:200px;min-height:36px;padding:7px 12px;font-size:13px}
+.files-filter select{min-height:36px;padding:7px 12px;font-size:13px}
+.results-tools{flex-wrap:wrap}
+.results-tools input{min-height:36px;padding:7px 12px;font-size:13px;flex:1;min-width:180px;max-width:280px}
+.results-tools button{min-height:36px;padding:7px 12px;font-size:12px;margin-left:auto}
+.retry-btn{min-height:28px;padding:4px 10px;font-size:12px}

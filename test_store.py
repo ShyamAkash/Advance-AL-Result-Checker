@@ -337,23 +337,29 @@ class PostgresQueueTests(unittest.TestCase):
         self.assertEqual(self.store.get_file(file)['complete'],5)
 
     @patch.dict(os.environ,{'NONECAP_API':'shared-default'})
-    def test_unkeyed_and_common_runs_are_exclusive_in_both_orders(self):
+    def test_common_key_allows_distinct_personal_key_but_blocks_second_common_run(self):
         first=self.file(['200012345678'])
         second=self.file(['912345678V'])
+        third=self.file(['200112345678'])
         personal=self.key('b','personal')
         common=self.key('a',' shared-default ')
         for exclusive in (None,common):
             item=self.store.claim(first,'a:tab',key_hash=exclusive)
-            with self.assertRaises(RunBusy):
-                self.store.claim(second,'b:tab')
             with self.assertRaises(RunBusy) as ctx:
-                self.store.claim(second,'b:tab',key_hash=personal)
+                self.store.claim(second,'b:tab')
+            self.assertEqual(ctx.exception.reason,'key_busy')
+            # A different personal key can run concurrently with the common key.
+            self.assertIsNotNone(self.store.claim(second,'b:tab',key_hash=personal))
+            with self.assertRaises(RunBusy) as ctx:
+                self.store.claim(third,'c:tab',key_hash=personal)
             self.assertEqual(ctx.exception.reason,'key_busy')
             self.store.lease(first,item['id'],'a:tab',item['lease_token'],key_hash=common)
             self.assertTrue(self.store.stop_run(first,'a:tab'))
-            self.store.claim(second,'b:tab',key_hash=personal)
-            with self.assertRaises(RunBusy):
-                self.store.claim(first,'a:tab',key_hash=exclusive)
+            self.assertTrue(self.store.stop_run(second,'b:tab'))
+            # Reverse order: personal key first, then common key.
+            self.assertIsNotNone(self.store.claim(second,'b:tab',key_hash=personal))
+            self.assertIsNotNone(self.store.claim(first,'a:tab',key_hash=exclusive))
+            self.assertTrue(self.store.stop_run(first,'a:tab'))
             self.assertTrue(self.store.stop_run(second,'b:tab'))
 
     def test_key_changes_require_stop_and_stale_requests_cannot_reacquire(self):

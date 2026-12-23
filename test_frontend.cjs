@@ -89,11 +89,12 @@ test('the retired official page controls and bridge are absent',()=>{
  const html=fs.readFileSync(__dirname+'/web/static/index.html','utf8');
  assert.doesNotMatch(html+source,/helper-extension|helper-dialog|mode-helper|official-page-enabled|ict-results-helper/);
 });
-test('canceling staff entry does not reserve a file',async()=>{
- const c=context();c.history={replaceState(){}};c.fileId=null;c.refresh=async()=>{};c.askStaff=async()=>'';
- let calls=0;c.api=async()=>{calls++;};
+test('opening a file continues directly without prompting for staff name',async()=>{
+ const c=context();c.history={replaceState(){}};c.fileId=null;c.staffName='';
+ let claimed=false;c.api=async path=>{if(path.endsWith('/claim'))claimed=true;return {json:async()=>({remaining:1,total:2,done:1,rows:[],has_more:false})};};
  vm.runInContext(extract('async function openFile(','async function claim()'),c);
- await c.openFile('one');assert.equal(calls,0);assert.equal(c.fileId,null);
+ c.release=async()=>{};c.claim=async()=>{claimed=true;};
+ await c.openFile('one');assert.equal(c.fileId,'one');assert.equal(claimed,true);
 });
 test('a claim includes the current staff name',async()=>{
  const c=context();c.current=null;let body;

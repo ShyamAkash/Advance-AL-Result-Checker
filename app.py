@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from web import csv_results, reports, history, cleanup
 from web.blobs import VercelBlobs, XLSX_TYPE, XLSM_TYPE
-from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_workbook
+from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_workbook, valid_nic, template_layout
 from web.official import OfficialError, OfficialTimeout, fetch_official
 from web.nonecap import solve_nonecap, NonecapError
 from web import rclone_drive as onedrive
@@ -269,6 +269,69 @@ def schedule_onedrive_sync(tasks, store, file_id, file):
         tasks.add_task(onedrive.sync, store, file_id)
 
 
+@app.post('/api/admin/files/preview')
+async def preview_upload(file: UploadFile=File(...), session=Depends(admin_session)):
+    name = (file.filename or 'input.xlsx').replace('\\', '/').split('/')[-1][:200]
+    extension = Path(name).suffix.lower()
+    if extension not in {'.csv', '.xlsx', '.xlsm'}:
+        raise HTTPException(400, 'Upload a CSV or Excel file.')
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    try:
+        if extension == '.csv':
+            imported = await run_in_threadpool(csv_results.read_ids, content)
+            fmt = 'CSV'
+        else:
+            imported = await run_in_threadpool(import_workbook, content)
+            def detect_format():
+                from openpyxl import load_workbook
+                from web import streams
+                book = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+                try:
+                    if streams.sheets(book):
+                        return '2026 Template'
+                    sheet = book.worksheets[0]
+                    first = next(sheet.iter_rows(min_row=1, max_row=1, max_col=13, values_only=True))
+                    roster, _ = template_layout(first)
+                    return '6-Column Roster' if roster else 'Legacy Excel'
+                finally:
+                    book.close()
+            fmt = await run_in_threadpool(detect_format)
+    except Exception as exc:
+        raise HTTPException(400, str(exc) if isinstance(exc, ValueError) else 'Invalid Excel file.') from None
+
+    from web.store import data_status
+    complete = partial = pending = invalid = 0
+    invalid_preview = []
+    seen = set()
+    for record in imported.records:
+        nic = record.get('NIC', '')
+        if nic in seen and valid_nic(nic):
+            continue
+        seen.add(nic)
+        if record.get('_invalid') or not valid_nic(nic):
+            invalid += 1
+            if len(invalid_preview) < 10:
+                invalid_preview.append(nic or '(blank)')
+        else:
+            status = data_status(record)
+            if status == 'complete':
+                complete += 1
+            elif status == 'partial':
+                partial += 1
+            else:
+                pending += 1
+    return {
+        'filename': name,
+        'format': fmt,
+        'total': len(seen),
+        'complete': complete,
+        'partial': partial,
+        'pending': pending,
+        'invalid': invalid,
+        'invalid_preview': invalid_preview,
+    }
+
+
 @app.post('/api/admin/files')
 async def upload_file(tasks: BackgroundTasks, file: UploadFile=File(...), year: str | None = Form(None),
                       staff_name: str = Form('', max_length=100),
@@ -338,11 +401,13 @@ class Worker(BaseModel):
 
 
 class RunStart(Worker):
-    staff_name: str = Field(min_length=1, max_length=100)
+    staff_name: str | None = Field(default=None, max_length=100)
 
     @field_validator('staff_name')
     @classmethod
     def validate_name(cls, value):
+        if value is None or not value.strip():
+            return None
         return reports.staff_name(value)
 
 
@@ -358,7 +423,7 @@ class Verification(Assignment):
 @app.post('/api/files/{file_id}/claim')
 def claim(file_id: UUID, body: RunStart, tasks: BackgroundTasks, session=Depends(authenticated),
           store=Depends(get_store), blobs=Depends(get_blobs)):
-    key_hash = resolve_own_key_hash(session, store)
+    key_hash = resolve_own_key_hash(session, store, worker_id=str(body.worker_id))
     kwargs = {'key_hash': key_hash} if key_hash else {}
     item=store.claim(file_id, owner(session, body.worker_id), staff_name=body.staff_name, **kwargs)
     if item is None:
@@ -421,10 +486,25 @@ async def lookup(file_id: UUID,body: Verification,background_tasks: BackgroundTa
 
 @app.get('/api/files/{file_id}/rows')
 def saved_rows(file_id: UUID, offset: int=Query(0,ge=0,le=MAX_ROWS),
-               view: Literal['saved','complete','all']='saved',
+               view: Literal['saved','complete','partial','pending','all','invalid','error']='saved',
+               q: str = Query('', max_length=160),
                session=Depends(authenticated),store=Depends(get_store)):
-    rows=store.rows(file_id,offset,51,view=view)
+    rows=store.rows(file_id,offset,51,view=view,search=q)
     return {'rows':rows[:50], 'has_more':len(rows)>50, 'offset':offset}
+
+
+@app.post('/api/files/{file_id}/items/{item_id}/retry')
+def retry_item(file_id: UUID, item_id: UUID, session=Depends(authenticated), store=Depends(get_store)):
+    retried = store.retry_items(file_id, item_id=item_id)
+    if not retried:
+        raise HTTPException(409, 'Only invalid or error rows can be retried.')
+    return {'retried': retried, 'file': store.get_file(file_id)}
+
+
+@app.post('/api/admin/files/{file_id}/retry')
+def retry_all_items(file_id: UUID, session=Depends(admin_session), store=Depends(get_store)):
+    retried = store.retry_items(file_id)
+    return {'retried': retried, 'file': store.get_file(file_id)}
 
 
 @app.get('/api/admin/files/{file_id}/rows')
@@ -501,11 +581,16 @@ def sync_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_st
 
 
 @app.get('/api/nonecap/settings')
-def nonecap_settings(session=Depends(authenticated), store=Depends(get_store)):
+def nonecap_settings(worker_id: str | None = Query(None, max_length=128),
+                     session=Depends(authenticated), store=Depends(get_store)):
     settings = store.get_nonecap_settings()
-    has_own_key = bool(store.get_nonecap_key(session['sid']))
+    own_key = store.get_nonecap_key(session['sid'], worker_id=worker_id) if worker_id else store.get_nonecap_key(session['sid'])
+    has_own_key = bool(own_key)
+    common_key = os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY')
+    is_common_key = bool(has_own_key and common_key and api_key_fingerprint(own_key) == api_key_fingerprint(common_key))
+    key_suffix = own_key[-4:] if isinstance(own_key, str) and len(own_key) >= 4 else ''
     is_superadmin = session['role'] == 'superadmin'
-    common_configured = bool(os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY'))
+    common_configured = bool(common_key)
     enabled = is_superadmin or bool(settings.get('nonecap_enabled'))
     user_keys_allowed = is_superadmin or bool(settings.get('nonecap_user_keys_allowed'))
     common_key_allowed = is_superadmin or bool(settings.get('nonecap_common_key_allowed'))
@@ -514,6 +599,8 @@ def nonecap_settings(session=Depends(authenticated), store=Depends(get_store)):
             'common_key_allowed': common_key_allowed,
             'common_key_configured': common_configured,
             'has_own_key': has_own_key,
+            'is_common_key': is_common_key,
+            'key_suffix': key_suffix,
             'nonecap_enabled': bool(settings.get('nonecap_enabled')),
             'nonecap_user_keys_allowed': bool(settings.get('nonecap_user_keys_allowed')),
             'nonecap_common_key_allowed': bool(settings.get('nonecap_common_key_allowed'))}
@@ -534,6 +621,7 @@ def set_nonecap_settings(body: NonecapSettings, session=Depends(superadmin_sessi
 
 class NonecapKey(BaseModel):
     api_key: str = Field(min_length=1, max_length=512)
+    worker_id: str | None = Field(default=None, max_length=128)
 
 
 @app.put('/api/nonecap/key')
@@ -545,37 +633,45 @@ def set_nonecap_key(body: NonecapKey, session=Depends(authenticated), store=Depe
     key=body.api_key.strip()
     if not key:
         raise HTTPException(400,'Enter an API key.')
-    if not store.save_nonecap_key(session['sid'], key):
+    saved = store.save_nonecap_key(session['sid'], key, worker_id=body.worker_id) if body.worker_id else store.save_nonecap_key(session['sid'], key)
+    if not saved:
         raise HTTPException(401,'Sign in.')
-    return {'ok': True}
+    common_key = os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY')
+    is_common_key = bool(common_key and api_key_fingerprint(key) == api_key_fingerprint(common_key))
+    key_suffix = key[-4:] if len(key) >= 4 else ''
+    return {'ok': True, 'is_common_key': is_common_key, 'key_suffix': key_suffix}
 
 
 @app.delete('/api/nonecap/key')
-def delete_nonecap_key(session=Depends(authenticated), store=Depends(get_store)):
-    store.delete_nonecap_key(session['sid'])
+def delete_nonecap_key(worker_id: str | None = Query(None, max_length=128),
+                       session=Depends(authenticated), store=Depends(get_store)):
+    if worker_id:
+        store.delete_nonecap_key(session['sid'], worker_id=worker_id)
+    else:
+        store.delete_nonecap_key(session['sid'])
     return {'ok': True}
 
 
-def resolve_own_key_hash(session, store):
+def resolve_own_key_hash(session, store, worker_id=None):
     settings = store.get_nonecap_settings()
     if not isinstance(settings, dict):
         return None
     is_superadmin = session['role'] == 'superadmin'
     if not is_superadmin and (not settings.get('nonecap_enabled') or not settings.get('nonecap_user_keys_allowed')):
         return None
-    api_key = store.get_nonecap_key(session['sid'])
+    api_key = store.get_nonecap_key(session['sid'], worker_id=str(worker_id)) if worker_id else store.get_nonecap_key(session['sid'])
     if not isinstance(api_key, str) or not api_key.strip():
         return None
     return api_key_fingerprint(api_key)
 
 
-def resolve_nonecap_api_key(session, settings, store):
+def resolve_nonecap_api_key(session, settings, store, worker_id=None):
     is_superadmin = session['role'] == 'superadmin'
     if not is_superadmin and not settings.get('nonecap_enabled'):
         raise HTTPException(403, 'Auto-solve is not enabled.')
     api_key = None
     if is_superadmin or settings.get('nonecap_user_keys_allowed'):
-        api_key = store.get_nonecap_key(session['sid'])
+        api_key = store.get_nonecap_key(session['sid'], worker_id=str(worker_id)) if worker_id else store.get_nonecap_key(session['sid'])
     if api_key:
         return api_key
     if not is_superadmin and not settings.get('nonecap_common_key_allowed'):
@@ -602,7 +698,7 @@ class AutoSolveBatch(RunStart):
 async def auto_solve(file_id: UUID, body: AutoSolve, background_tasks: BackgroundTasks, session=Depends(authenticated),
                      store=Depends(get_store), blobs=Depends(get_blobs)):
     settings = await run_in_threadpool(store.get_nonecap_settings)
-    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store)
+    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=str(body.worker_id))
     key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
     assigned = await run_in_threadpool(store.lease, file_id, body.item_id, actor, body.lease_token, key_hash=key_hash, check_saved=True)
@@ -647,7 +743,7 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
     if (body.item_id is None) != (body.lease_token is None):
         raise HTTPException(422, 'Provide both item_id and lease_token.')
     settings = await run_in_threadpool(store.get_nonecap_settings)
-    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store)
+    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=str(body.worker_id))
     key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
     items = await run_in_threadpool(

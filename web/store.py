@@ -80,9 +80,25 @@ def required_fields(data):
     return TEMPLATE_RESULTS if 'Index Number' in data else COLUMNS[1:]
 
 
+def _is_empty_official_result(data):
+    """Official service returned candidate info with '-' placeholders for stream/ranks/Z-score."""
+    return (
+        bool(data.get('Student Name'))
+        and bool(data.get('Index Number'))
+        and data.get('Subject Stream') == '-'
+        and data.get('District Rank') == '-'
+        and data.get('Island Rank') == '-'
+        and data.get('Z-Score') == '-'
+    )
+
+
 def data_status(data):
     fields = required_fields(data)
-    if (streams.no_ict(data) and data.get('Subject Stream')) or all(data.get(column) for column in fields):
+    if (
+        (streams.no_ict(data) and data.get('Subject Stream'))
+        or _is_empty_official_result(data)
+        or all(data.get(column) for column in fields)
+    ):
         return 'complete'
     progress = streams.RESULT_FIELDS if 'Subject 1' in data else fields
     # A supplied district is roster data, not a saved exam result.
@@ -92,6 +108,7 @@ def data_status(data):
 
 FILE_SUMMARY = '''
 SELECT f.id,f.name,f.exam_year,f.blob_removed_at,
+    COALESCE((SELECT array_agg(s.name ORDER BY s.name) FROM result_file_staff s WHERE s.file_id=f.id), ARRAY[]::text[]) AS staff,
     count(i.reused_from)::int AS reused,
     count(*) FILTER (WHERE i.status<>'invalid' AND EXISTS (
         SELECT 1 FROM result_items d JOIN result_files df ON df.id=d.file_id
@@ -159,6 +176,23 @@ class PostgresStore(MonitoringStore):
             with self.connect() as conn:
                 conn.execute('SELECT pg_advisory_xact_lock(7639041202671)')
                 conn.execute(SCHEMA, prepare=False)
+                conn.execute("""UPDATE result_items
+                    SET status='complete',
+                        note=CASE
+                            WHEN COALESCE(data->>'ICT Grade', '') = ''
+                             AND COALESCE(data->>'Mark 1', '') = ''
+                             AND COALESCE(data->>'Mark 2', '') = ''
+                            THEN 'No subjects returned'
+                            ELSE COALESCE(NULLIF(data->>'Result Note', ''), 'Incomplete official result')
+                        END,
+                        lease_owner=NULL, lease_token=NULL, lease_until=NULL
+                    WHERE status='partial'
+                      AND COALESCE(data->>'Student Name', '') <> ''
+                      AND COALESCE(data->>'Index Number', '') <> ''
+                      AND data->>'Subject Stream' = '-'
+                      AND data->>'District Rank' = '-'
+                      AND data->>'Island Rank' = '-'
+                      AND data->>'Z-Score' = '-'""")
             self._initialized = True
 
     @contextmanager
@@ -236,12 +270,16 @@ class PostgresStore(MonitoringStore):
             raise MissingFile
         return public_file(row)
 
-    def rows(self, file_id, offset=0, limit=50, view='all'):
+    def rows(self, file_id, offset=0, limit=50, view='all', search=''):
         self.get_file(file_id)
         with self.transaction() as conn:
             filters = {
                 'all': '',
                 'complete': " AND status='complete'",
+                'partial': " AND status='partial'",
+                'pending': " AND status='pending'",
+                'invalid': " AND status='invalid'",
+                'error': " AND status='error'",
                 'saved': """ AND EXISTS (
                     SELECT 1 FROM jsonb_each_text(
                         CASE WHEN data ? 'Subject 1'
@@ -253,9 +291,49 @@ class PostgresStore(MonitoringStore):
                 )""",
             }
             condition = filters[view]
+            params = [file_id]
+            term = (search or '').strip()
+            if term:
+                escaped = term.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+                pattern = f'%{escaped}%'
+                condition += " AND (nic ILIKE %s ESCAPE '\\' OR COALESCE(data->>'Student Name','') ILIKE %s ESCAPE '\\')"
+                params.extend([pattern, pattern])
+            params.extend([limit, offset])
             rows = conn.execute('SELECT id,nic,data,status,note FROM result_items WHERE file_id=%s' +
-                                condition + ' ORDER BY position LIMIT %s OFFSET %s', (file_id, limit, offset)).fetchall()
+                                condition + ' ORDER BY position LIMIT %s OFFSET %s', params).fetchall()
         return [public_item(row) for row in rows]
+
+    def retry_items(self, file_id, item_id=None):
+        with self.transaction() as conn:
+            if not conn.execute('SELECT id FROM result_files WHERE deleted_at IS NULL AND id=%s FOR UPDATE', (file_id,)).fetchone():
+                raise MissingFile
+            if item_id is not None:
+                rows = conn.execute(
+                    "SELECT id, data FROM result_items WHERE file_id=%s AND id=%s AND status IN ('invalid','error') FOR UPDATE",
+                    (file_id, item_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, data FROM result_items WHERE file_id=%s AND status IN ('invalid','error') FOR UPDATE",
+                    (file_id,),
+                ).fetchall()
+            if not rows:
+                return 0
+            for row in rows:
+                next_status = data_status(row['data'])
+                if next_status == 'complete':
+                    next_status = 'partial'
+                conn.execute(
+                    """UPDATE result_items
+                       SET status=%s, note='', next_attempt_at=clock_timestamp(),
+                           lease_owner=NULL, lease_token=NULL, lease_until=NULL
+                       WHERE id=%s AND file_id=%s""",
+                    (next_status, row['id'], file_id),
+                )
+            conn.execute('UPDATE result_files SET revision=revision+1 WHERE id=%s', (file_id,))
+            label = f'Retried {len(rows)} invalid/error row' + ('' if len(rows) == 1 else 's')
+            history.log(conn, 'Retry', file_id, label)
+            return len(rows)
 
     @staticmethod
     def _add_staff(conn, file_id, name):
@@ -279,15 +357,23 @@ class PostgresStore(MonitoringStore):
         if not key_hash or key_hash == common:
             key_hash = None
         else:
-            saved = PostgresStore._read_key(conn, worker.partition(':')[0])
+            sid, _, tab_worker = worker.partition(':')
+            saved = PostgresStore._read_key(conn, sid, tab_worker or None)
             if api_key_fingerprint(saved) != key_hash:
                 raise RunBusy('Your API key changed. Reopen the file.', reason='key_busy')
 
-        # Treat common hashes written by an earlier deployment as exclusive too.
-        if conn.execute('''SELECT 1 FROM result_active_run WHERE file_id<>%s
-                AND (key_hash IS NULL OR %s::text IS NULL OR key_hash=%s OR key_hash=%s)
-                LIMIT 1''', (file_id, key_hash, key_hash, common)).fetchone():
-            raise RunBusy('Running multiple files requires a different personal API key for each file.',
+        # Allow the common key alongside distinct personal keys, while blocking
+        # two files from using the same key (including two common-key runs).
+        if key_hash is None:
+            conflict = conn.execute('''SELECT 1 FROM result_active_run WHERE file_id<>%s
+                    AND (key_hash IS NULL OR key_hash=%s)
+                    LIMIT 1''', (file_id, common)).fetchone()
+        else:
+            conflict = conn.execute('''SELECT 1 FROM result_active_run WHERE file_id<>%s
+                    AND key_hash=%s
+                    LIMIT 1''', (file_id, key_hash)).fetchone()
+        if conflict:
+            raise RunBusy('This API key is already running another file. Use a different API key.',
                           reason='key_busy')
         if conn.execute('''SELECT 1 FROM result_items i WHERE i.file_id<>%s
                 AND i.lease_owner IS NOT NULL AND i.lease_until>clock_timestamp()
@@ -496,7 +582,11 @@ class PostgresStore(MonitoringStore):
             fields = required_fields(data)
             note = 'Invalid NIC.' if invalid else error or ('Missing: ' + ', '.join(c for c in fields if not data[c]) if status=='partial' else '')
             if status == 'complete':
-                note = data.get('Result Note', '')
+                if _is_empty_official_result(data) and not data.get('Result Note'):
+                    no_marks = not data.get('ICT Grade') and not data.get('Mark 1') and not data.get('Mark 2')
+                    note = 'No subjects returned' if no_marks else 'Incomplete official result'
+                else:
+                    note = data.get('Result Note', '')
             updated = conn.execute('''UPDATE result_items SET data=%s,status=%s,note=%s,attempts=attempts+1,
                 lease_owner=NULL,lease_token=NULL,lease_until=NULL,
                 next_attempt_at=clock_timestamp()+(%s * interval '1 second'),updated_at=clock_timestamp()
@@ -535,34 +625,57 @@ class PostgresStore(MonitoringStore):
         return dict(row)
 
     @staticmethod
-    def _guard_key_change(conn, sid):
+    def _guard_key_change(conn, sid, worker_id=None):
         conn.execute('SELECT pg_advisory_xact_lock(7639041202672)')
+        if worker_id:
+            target = f'{sid}:{worker_id}'
+            if conn.execute('''SELECT 1 FROM result_active_run WHERE worker=%s
+                    AND expires_at>clock_timestamp() LIMIT 1''', (target,)).fetchone():
+                raise RunBusy('Stop your active file in this tab before changing or removing its API key.')
+            conn.execute('''DELETE FROM result_active_run WHERE worker=%s
+                            AND expires_at<=clock_timestamp()''', (target,))
+            return
         if conn.execute('''SELECT 1 FROM result_active_run WHERE starts_with(worker,%s)
                 AND expires_at>clock_timestamp() LIMIT 1''', (sid + ':',)).fetchone():
             raise RunBusy('Stop your active file before changing or removing your API key.')
         conn.execute('''DELETE FROM result_active_run WHERE starts_with(worker,%s)
                         AND expires_at<=clock_timestamp()''', (sid + ':',))
 
-    def save_nonecap_key(self, sid, api_key):
+    def save_nonecap_key(self, sid, api_key, worker_id=None):
         encrypted = _fernet().encrypt(api_key.encode()).decode()
         with self.transaction() as conn:
-            self._guard_key_change(conn, sid)
+            self._guard_key_change(conn, sid, worker_id=worker_id)
             # Serialize key creation against logout; never recreate a revoked credential.
             if not conn.execute('''SELECT 1 FROM result_sessions WHERE sid=%s
                 AND NOT signed_out AND expires_at>now() FOR UPDATE''',(sid,)).fetchone():
                 return False
-            conn.execute(
-                'INSERT INTO result_nonecap_keys(sid, encrypted_key) VALUES (%s, %s) '
-                'ON CONFLICT(sid) DO UPDATE SET encrypted_key=excluded.encrypted_key, created_at=now()',
-                (sid, encrypted))
+            if worker_id:
+                conn.execute(
+                    'INSERT INTO result_nonecap_worker_keys(sid, worker_id, encrypted_key) VALUES (%s, %s, %s) '
+                    'ON CONFLICT(sid, worker_id) DO UPDATE SET encrypted_key=excluded.encrypted_key, created_at=now()',
+                    (sid, str(worker_id), encrypted))
+            else:
+                conn.execute(
+                    'INSERT INTO result_nonecap_keys(sid, encrypted_key) VALUES (%s, %s) '
+                    'ON CONFLICT(sid) DO UPDATE SET encrypted_key=excluded.encrypted_key, created_at=now()',
+                    (sid, encrypted))
             return True
 
-    def get_nonecap_key(self, sid):
+    def get_nonecap_key(self, sid, worker_id=None):
         with self.transaction() as conn:
-            return self._read_key(conn, sid)
+            return self._read_key(conn, sid, worker_id=worker_id)
 
     @staticmethod
-    def _read_key(conn, sid):
+    def _read_key(conn, sid, worker_id=None):
+        if worker_id:
+            row = conn.execute('''SELECT k.encrypted_key FROM result_nonecap_worker_keys k
+                    JOIN result_sessions s ON s.sid=k.sid WHERE s.sid=%s AND k.worker_id=%s
+                    AND NOT s.signed_out AND s.expires_at>now()''', (sid, str(worker_id))).fetchone()
+            if row:
+                try:
+                    return _fernet().decrypt(row['encrypted_key'].encode()).decode()
+                except (InvalidToken, Exception):
+                    return None
         row = conn.execute('''SELECT k.encrypted_key FROM result_nonecap_keys k
                 JOIN result_sessions s ON s.sid=k.sid WHERE s.sid=%s
                 AND NOT s.signed_out AND s.expires_at>now()''', (sid,)).fetchone()
@@ -573,10 +686,13 @@ class PostgresStore(MonitoringStore):
         except (InvalidToken, Exception):
             return None
 
-    def delete_nonecap_key(self, sid):
+    def delete_nonecap_key(self, sid, worker_id=None):
         with self.transaction() as conn:
-            self._guard_key_change(conn, sid)
-            conn.execute('DELETE FROM result_nonecap_keys WHERE sid=%s', (sid,))
+            self._guard_key_change(conn, sid, worker_id=worker_id)
+            if worker_id:
+                conn.execute('DELETE FROM result_nonecap_worker_keys WHERE sid=%s AND worker_id=%s', (sid, str(worker_id)))
+            else:
+                conn.execute('DELETE FROM result_nonecap_keys WHERE sid=%s', (sid,))
 
     def snapshot(self, file_id):
         with self.transaction(snapshot=True) as conn:
