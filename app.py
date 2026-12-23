@@ -423,7 +423,7 @@ class Verification(Assignment):
 @app.post('/api/files/{file_id}/claim')
 def claim(file_id: UUID, body: RunStart, tasks: BackgroundTasks, session=Depends(authenticated),
           store=Depends(get_store), blobs=Depends(get_blobs)):
-    key_hash = resolve_own_key_hash(session, store, worker_id=body.worker_id)
+    key_hash = resolve_own_key_hash(session, store, worker_id=str(body.worker_id))
     kwargs = {'key_hash': key_hash} if key_hash else {}
     item=store.claim(file_id, owner(session, body.worker_id), staff_name=body.staff_name, **kwargs)
     if item is None:
@@ -659,7 +659,7 @@ def resolve_own_key_hash(session, store, worker_id=None):
     is_superadmin = session['role'] == 'superadmin'
     if not is_superadmin and (not settings.get('nonecap_enabled') or not settings.get('nonecap_user_keys_allowed')):
         return None
-    api_key = store.get_nonecap_key(session['sid'], worker_id=worker_id) if worker_id else store.get_nonecap_key(session['sid'])
+    api_key = store.get_nonecap_key(session['sid'], worker_id=str(worker_id)) if worker_id else store.get_nonecap_key(session['sid'])
     if not isinstance(api_key, str) or not api_key.strip():
         return None
     return api_key_fingerprint(api_key)
@@ -671,7 +671,7 @@ def resolve_nonecap_api_key(session, settings, store, worker_id=None):
         raise HTTPException(403, 'Auto-solve is not enabled.')
     api_key = None
     if is_superadmin or settings.get('nonecap_user_keys_allowed'):
-        api_key = store.get_nonecap_key(session['sid'], worker_id=worker_id) if worker_id else store.get_nonecap_key(session['sid'])
+        api_key = store.get_nonecap_key(session['sid'], worker_id=str(worker_id)) if worker_id else store.get_nonecap_key(session['sid'])
     if api_key:
         return api_key
     if not is_superadmin and not settings.get('nonecap_common_key_allowed'):
@@ -698,7 +698,7 @@ class AutoSolveBatch(RunStart):
 async def auto_solve(file_id: UUID, body: AutoSolve, background_tasks: BackgroundTasks, session=Depends(authenticated),
                      store=Depends(get_store), blobs=Depends(get_blobs)):
     settings = await run_in_threadpool(store.get_nonecap_settings)
-    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=body.worker_id)
+    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=str(body.worker_id))
     key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
     assigned = await run_in_threadpool(store.lease, file_id, body.item_id, actor, body.lease_token, key_hash=key_hash, check_saved=True)
@@ -743,7 +743,7 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
     if (body.item_id is None) != (body.lease_token is None):
         raise HTTPException(422, 'Provide both item_id and lease_token.')
     settings = await run_in_threadpool(store.get_nonecap_settings)
-    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=body.worker_id)
+    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=str(body.worker_id))
     key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
     items = await run_in_threadpool(

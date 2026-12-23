@@ -609,7 +609,7 @@ class PostgresStore(MonitoringStore):
                 conn.execute(
                     'INSERT INTO result_nonecap_worker_keys(sid, worker_id, encrypted_key) VALUES (%s, %s, %s) '
                     'ON CONFLICT(sid, worker_id) DO UPDATE SET encrypted_key=excluded.encrypted_key, created_at=now()',
-                    (sid, worker_id, encrypted))
+                    (sid, str(worker_id), encrypted))
             else:
                 conn.execute(
                     'INSERT INTO result_nonecap_keys(sid, encrypted_key) VALUES (%s, %s) '
@@ -626,7 +626,7 @@ class PostgresStore(MonitoringStore):
         if worker_id:
             row = conn.execute('''SELECT k.encrypted_key FROM result_nonecap_worker_keys k
                     JOIN result_sessions s ON s.sid=k.sid WHERE s.sid=%s AND k.worker_id=%s
-                    AND NOT s.signed_out AND s.expires_at>now()''', (sid, worker_id)).fetchone()
+                    AND NOT s.signed_out AND s.expires_at>now()''', (sid, str(worker_id))).fetchone()
             if row:
                 try:
                     return _fernet().decrypt(row['encrypted_key'].encode()).decode()
@@ -646,7 +646,7 @@ class PostgresStore(MonitoringStore):
         with self.transaction() as conn:
             self._guard_key_change(conn, sid, worker_id=worker_id)
             if worker_id:
-                conn.execute('DELETE FROM result_nonecap_worker_keys WHERE sid=%s AND worker_id=%s', (sid, worker_id))
+                conn.execute('DELETE FROM result_nonecap_worker_keys WHERE sid=%s AND worker_id=%s', (sid, str(worker_id)))
             else:
                 conn.execute('DELETE FROM result_nonecap_keys WHERE sid=%s', (sid,))
 
