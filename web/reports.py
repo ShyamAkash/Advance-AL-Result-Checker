@@ -146,7 +146,7 @@ SELECT count(*) AS total,count(DISTINCT file_id) AS files,
     max(z) FILTER (WHERE status<>'invalid') AS highest_z,
     min(z) FILTER (WHERE status<>'invalid') AS lowest_z,
     count(*) FILTER (WHERE status<>'invalid' AND grade IN ('A','B','C','S')) AS passes,
-    count(*) FILTER (WHERE status<>'invalid' AND grade IN ('A','B','C','S','W')) AS graded
+    count(*) FILTER (WHERE status<>'invalid' AND grade IN ('A','B','C','S','F')) AS graded
 FROM filtered"""
 GROUPS = """SELECT CASE WHEN grouping(grade)=0 THEN 'grade'
                           WHEN grouping(stream)=0 THEN 'stream'
@@ -217,7 +217,7 @@ def comparison(store, options, download=False):
     students=defaultdict(list)
     for row in records:
         students[row['nic']].append(row)
-    levels=['W','S','C','B','A']
+    levels=['F','S','C','B','A']
     results=[]
     counts=Counter()
     sources=set()
