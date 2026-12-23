@@ -83,7 +83,7 @@ class PostgresQueueTests(unittest.TestCase):
         for i,row in enumerate(data):
             row['Island Rank']=str([2,10,20,21,100][i])
             row['District Rank']=str([1,9,10,11,12][i])
-            row['ICT Grade']='ABCSW'[i]
+            row['ICT Grade']='ABCSF'[i]
             row['Z-Score']=str(i-2)
         original=csv_results.render(data)
         blobs=MagicMock()
@@ -106,7 +106,7 @@ class PostgresQueueTests(unittest.TestCase):
             self.assertEqual([stats[k] for k in ('total','complete','passes','graded','island_top','district_top')],[5,5,4,5,2,2])
             self.assertEqual(float(stats['average_z']),0)
             self.assertEqual([r['data']['Island Rank'] for r in report['rows']],['2','10','20','21','100'])
-            self.assertEqual({g['label'] for g in report['groups'] if g['category']=='grade'},set('ABCSW'))
+            self.assertEqual({g['label'] for g in report['groups'] if g['category']=='grade'},set('ABCSF'))
             subset={**params,'search':'stud','year':'2026','district':'Colombo','stream':'Maths',
                     'grade':'A','status':'complete','island_below':3,'district_below':2}
             self.assertEqual(client.post('/api/superadmin/data',json=subset).json()['stats']['total'],1)
@@ -218,14 +218,14 @@ class PostgresQueueTests(unittest.TestCase):
         import app
         def entries(marks):
             return [{**complete(str(200000000000+i)),'ICT Grade':grade} for i,grade in enumerate(marks)]
-        self.import_year(2024,entries('WABCB'))
+        self.import_year(2024,entries('FABCB'))
         self.import_year(2025,entries('CBCAA'))
         self.import_year(2026,entries('ASBC'))
         self.import_year(2026,entries('ASBA'))
         query=reports.Comparison(start=2024,end=2026)
         result=reports.comparison(self.store,query)
         self.assertEqual(result['counts'],dict(Improved=1,Declined=1,Unchanged=1,Conflict=1,Missing=1))
-        self.assertEqual(result['rows'][0][2:-1],['W','C','A',2,2,4,'Improved'])
+        self.assertEqual(result['rows'][0][2:-1],['F','C','A',2,2,4,'Improved'])
         self.assertEqual(result['rows'][1][-3],-3)
         deps={app.get_store:lambda:self.store,app.superadmin_session:lambda:{'role':'superadmin'}}
         with patch.dict(app.app.dependency_overrides,deps),TestClient(app.app) as client:

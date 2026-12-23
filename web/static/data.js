@@ -89,7 +89,7 @@ function metrics(s,groups){
  }));
  $('breakdown').replaceChildren(...[['grade','ICT grades'],['stream','Streams'],['district','Districts']].map(([key,title])=>{
   const box=el('section');box.append(el('h3',title));
-  const values=new Map(key==='grade'?[...'ABCSW'].map(label=>[label,0]):[]);
+  const values=new Map(key==='grade'?[...'ABCSF'].map(label=>[label,0]):[]);
   let max=1;
   for(const group of groups){
    if(group.category!==key)continue;
@@ -272,7 +272,7 @@ for(const tab of $('views').children)tab.onclick=()=>{
  $('query').value='';$('direction').value='';
  $('compare-options').hidden=$('compare-download').hidden=view!=='compare';
  $('explain').textContent={
-  compare:'ICT only. W → S → C → B → A. Each move is one step. Net compares the first and last selected years. Counts cover all changes matching the search.',
+  compare:'ICT only. F → S → C → B → A. Each move is one step. Net compares the first and last selected years. Counts cover all changes matching the search.',
   duplicates:'Matching NICs in different files for the same exam year.',
   audit:'Times are shown in your local time zone.',
   bin:'Restoring a file brings back its records and staff assignments.'
