@@ -42,3 +42,12 @@ td{font-variant-numeric:tabular-nums;max-width:320px;overflow:hidden;text-overfl
  .controls input,.controls select{font-size:16px;padding:9px}
  .pagination{flex-wrap:wrap}
 }
+
+#history-form{margin:16px 0;align-items:end}
+#history-form label{display:grid;gap:5px;color:var(--muted);font-size:13px}
+#history-form input,#history-form select{color:white}
+#activity-body td:last-child{white-space:normal;overflow-wrap:anywhere}
+.gain{color:#85dba2}.loss{color:#ff977c}
+#activity-status{font-variant-numeric:tabular-nums}
+#views{display:flex;width:fit-content;max-width:100%}
+#views button{flex:none}

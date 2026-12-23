@@ -9,6 +9,30 @@
 <body>
 <main>
 <nav><div class="actions"><a href="/superadmin">Overview</a><a href="/superadmin?panel=files">Files</a><strong>Database</strong></div><button class="plain" id="logout">Sign out</button></nav>
+<div class="file-tabs" id="views">
+<button type="button" class="active" data-view="results">Records</button>
+<button type="button" data-view="compare">ICT comparison</button>
+<button type="button" data-view="duplicates">Duplicates</button>
+<button type="button" data-view="bin">Recycle bin</button>
+<button type="button" data-view="audit">Audit log</button>
+</div>
+<section id="history" hidden>
+<h1 id="report-heading"></h1>
+<form id="history-form" class="actions">
+<label>Search<input id="query" maxlength="160" type="search"></label>
+<div class="actions" id="compare-options">
+<label>First year<select id="first-year"></select></label>
+<label>Last year<select id="last-year"></select></label>
+<label>Change<select id="direction"><option value="">All changes</option><option>Improved</option><option>Declined</option><option>Unchanged</option><option>Conflict</option><option>Missing</option></select></label>
+</div>
+<button>Apply</button><button type="button" class="plain" id="compare-download">Export Excel ↓</button>
+</form>
+<p class="muted" id="explain"></p>
+<p id="activity-status" role="status"></p>
+<div class="table-wrap" tabindex="0"><table><thead><tr id="activity-head"></tr></thead><tbody id="activity-body"></tbody></table></div>
+<div class="pagination"><span id="activity-page"></span><button class="plain" id="prev-history">Previous</button><button class="plain" id="next-history">Next</button></div>
+</section>
+<section id="browse">
 <header class="section-head"><h1>Results database</h1><div class="actions">
 <button id="refresh" class="plain">Refresh</button><button id="export" disabled>Export Excel ↓</button></div></header>
 <form id="filters">
@@ -37,7 +61,7 @@
 <div class="table-wrap" tabindex="0" aria-label="Student results"><table><thead><tr id="head"></tr></thead><tbody id="records"></tbody></table></div>
 <div class="pagination"><span id="page"></span><button id="previous" class="plain">Previous</button><button id="next" class="plain">Next</button></div>
 </section>
-</main>
+</section></main>
 <dialog id="assign"><form id="add"><h2>Add staff member</h2><p id="target"></p>
 <input id="staff" aria-label="Staff member name" placeholder="Staff member name" maxlength="100" required autofocus>
 <p role="alert" id="staff-error"></p><div class="actions"><button type="button" id="cancel" class="plain">Cancel</button><button>Save</button></div></form></dialog>

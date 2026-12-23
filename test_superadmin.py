@@ -42,7 +42,11 @@ class SuperadminApiTests(unittest.TestCase):
         self.assertNotIn('password',result.json())
 
     def test_every_privileged_endpoint_rejects_users_and_admins(self):
-        routes=[('GET','/superadmin/data',None),('GET','/api/superadmin/data/options',None),
+        routes=[('POST','/api/superadmin/compare',{'start':2025,'end':2026}),
+                ('GET','/api/superadmin/activity/audit',None),('GET','/api/superadmin/activity/bin',None),
+                ('GET','/api/superadmin/activity/duplicates',None),
+                ('POST','/api/superadmin/files/'+str(uuid4())+'/restore',{}),
+                ('GET','/superadmin/data',None),('GET','/api/superadmin/data/options',None),
                 ('POST','/api/superadmin/data',{}),('POST','/api/superadmin/data/export',{}),
                 ('POST','/api/superadmin/files/'+str(uuid4())+'/staff',{'name':'Sam'}),
                 ('GET','/api/superadmin/overview',None),('POST','/api/superadmin/onedrive/connect',{}),

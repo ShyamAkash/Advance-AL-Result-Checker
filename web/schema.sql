@@ -166,3 +166,23 @@ CREATE INDEX IF NOT EXISTS result_microsoft_flows_expiry ON result_microsoft_flo
 
 ALTER TABLE result_onedrive_connections ADD COLUMN IF NOT EXISTS provider TEXT NOT NULL DEFAULT 'msgraph';
 ALTER TABLE result_onedrive_files ADD COLUMN IF NOT EXISTS sync_retry_at TIMESTAMPTZ;
+
+ALTER TABLE result_files ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+ALTER TABLE result_files ADD COLUMN IF NOT EXISTS blob_removed_at TIMESTAMPTZ;
+ALTER TABLE result_files ADD COLUMN IF NOT EXISTS cleanup_due TIMESTAMPTZ;
+ALTER TABLE result_files ALTER COLUMN cleanup_due SET DEFAULT (now()+interval '4 hours');
+UPDATE result_files SET cleanup_due=created_at+interval '4 hours' WHERE cleanup_due IS NULL;
+CREATE INDEX IF NOT EXISTS result_cleanup_due ON result_files(cleanup_due) WHERE blob_removed_at IS NULL;
+ALTER TABLE result_items ADD COLUMN IF NOT EXISTS reused_from UUID REFERENCES result_files(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS result_duplicates_by_nic ON result_items(nic,file_id) WHERE status<>'invalid';
+CREATE INDEX IF NOT EXISTS result_saved_nic ON result_items(nic,file_id) WHERE status='complete';
+CREATE TABLE IF NOT EXISTS result_audit (
+    id BIGSERIAL PRIMARY KEY,
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    file_id UUID,
+    filename TEXT,
+    detail TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS result_audit_file ON result_audit(file_id,id DESC);

@@ -126,6 +126,116 @@ class PostgresQueueTests(unittest.TestCase):
             self.assertEqual(client.post('/api/superadmin/data',json={'sort':'invalid'}).status_code,422)
             self.assertEqual(client.post('/api/superadmin/data/export',json={'files':[str(uuid4())]}).status_code,409)
 
+    def import_year(self,year,records):
+        file=uuid4()
+        self.store.create_file(file,'Class '+str(year)+'.xlsx',str(year),
+            {'url':'mock','pathname':f'uploads/{file}/original.xlsx'},records)
+        return file
+
+    def test_reuse_and_conflicting_saved_results(self):
+        from web import csv_results,reports,history
+        from test_csv_results import saved
+        nic='200012345678'
+        original=saved(nic,'Maths')
+        self.import_year(2025,[original])
+        csv=csv_results.read_ids((nic+',Galle').encode()).records
+        pending=self.import_year(2026,csv)
+        self.assertEqual(self.store.get_file(pending)['remaining'],1)
+        source=self.import_year(2026,[original])
+        self.assertIsNone(self.store.claim(pending,'a',staff_name='Sam'))
+        self.assertEqual(self.store.get_file(pending)['reused'],1)
+        self.assertEqual(self.store.snapshot(pending)[1][0]['District'],'Galle')
+        target=self.import_year(2026,csv)
+        self.assertEqual(self.store.get_file(target)['complete'],1)
+        self.assertEqual(self.store.get_file(target)['duplicates'],1)
+        conflict=self.import_year(2026,[{**original,'ICT Grade':'B'}])
+        waiting=self.import_year(2026,csv)
+        self.assertEqual(self.store.get_file(waiting)['remaining'],1)
+        dup=reports.activity(self.store,'duplicates',1,nic)['rows'][0]
+        self.assertEqual((dup['grades'],dup['files'],dup['reused']),('A, B',5,2))
+        history.recycle(self.store,conflict)
+        self.assertEqual(self.store.claim_batch(waiting,'a'),[])
+        self.assertEqual(self.store.get_file(waiting)['complete'],1)
+        history.recycle(self.store,source)
+        isolated=self.import_year(2026,csv)
+        self.assertEqual(self.store.get_file(isolated)['remaining'],1)
+
+    def test_late_result_reuse_with_validated_lease(self):
+        from test_csv_results import saved
+        from web import csv_results
+        nic='200012345678'
+        target=self.import_year(2026,csv_results.read_ids(nic.encode()).records)
+        item=self.store.claim(target,'a')
+        self.import_year(2026,[saved(nic,'Maths')])
+        with self.assertRaises(LeaseLost):
+            self.store.lease(target,item['id'],'a',uuid4(),check_saved=True)
+        self.assertEqual(self.store.get_file(target)['remaining'],1)
+        hit=self.store.lease(target,item['id'],'a',item['lease_token'],check_saved=True)
+        self.assertEqual(hit['status'],'complete')
+        self.assertEqual(self.store.get_file(target)['active'],0)
+
+    def test_recycle_expiration_and_database_only_rebuild(self):
+        from web import reports,history,core,csv_results
+        import app
+        from test_csv_results import saved
+        from fastapi.testclient import TestClient
+        original=csv_results.render([saved('200012345678','Maths'),saved('200112345678','ET',('ET','SFT'))])
+        records=core.import_records(original)
+        file=self.import_year(2026,records)
+        self.store.add_staff(file,'Sam')
+        blobs=MagicMock()
+        self.assertFalse(history.expire(self.store,blobs,file))
+        history.recycle(self.store,file)
+        with self.assertRaises(MissingFile):self.store.claim(file,'a')
+        with self.assertRaises(MissingFile):self.store.snapshot(file)
+        self.assertEqual(reports.search(self.store,reports.Filters())['stats']['total'],0)
+        self.assertEqual(reports.activity(self.store,'bin',1,'Class')[ 'rows'][0]['id'],file)
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE result_files SET cleanup_due=now()-interval '1 minute' WHERE id=%s",(file,))
+        blobs.delete_file.side_effect=RuntimeError('temporary')
+        with self.assertRaises(RuntimeError):history.expire(self.store,blobs,file)
+        blobs.delete_file.side_effect=None
+        self.assertTrue(history.expire(self.store,blobs,file))
+        self.assertFalse(history.expire(self.store,blobs,file))
+        history.recycle(self.store,file,restore=True)
+        deps={app.get_store:lambda:self.store,app.get_blobs:lambda:blobs,app.authenticated:lambda:{'role':'user'}}
+        with patch.dict(app.app.dependency_overrides,deps),TestClient(app.app) as client:
+            response=client.get(f'/api/files/{file}/excel')
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.headers['X-Reconstructed'],'true')
+            self.assertEqual(core.import_records(response.content),records)
+        self.assertTrue(app.try_snapshot(self.store,blobs,file))
+        blobs.put.assert_not_called()
+        blobs.get.assert_not_called()
+        log=reports.activity(self.store,'audit',1,str(file))
+        self.assertEqual([r['action'] for r in log['rows']],
+            ['Download rebuilt','Restore','Blob expired','Delete','Staff assigned','Upload'])
+        self.assertEqual(reports.search(self.store,reports.Filters(staff='Sam'))['stats']['complete'],2)
+
+    def test_compare_ict_three_years_deduplicates_and_flags_conflict(self):
+        from web import reports
+        from fastapi.testclient import TestClient
+        import app
+        def entries(marks):
+            return [{**complete(str(200000000000+i)),'ICT Grade':grade} for i,grade in enumerate(marks)]
+        self.import_year(2024,entries('WABCB'))
+        self.import_year(2025,entries('CBCAA'))
+        self.import_year(2026,entries('ASBC'))
+        self.import_year(2026,entries('ASBA'))
+        query=reports.Comparison(start=2024,end=2026)
+        result=reports.comparison(self.store,query)
+        self.assertEqual(result['counts'],dict(Improved=1,Declined=1,Unchanged=1,Conflict=1,Missing=1))
+        self.assertEqual(result['rows'][0][2:-1],['W','C','A',2,2,4,'Improved'])
+        self.assertEqual(result['rows'][1][-3],-3)
+        deps={app.get_store:lambda:self.store,app.superadmin_session:lambda:{'role':'superadmin'}}
+        with patch.dict(app.app.dependency_overrides,deps),TestClient(app.app) as client:
+            response=client.post('/api/superadmin/compare?download=true',json={'start':2024,'end':2026,'direction':'Improved'})
+            self.assertEqual(response.status_code,200)
+            book=load_workbook(io.BytesIO(response.content))
+            self.assertEqual(book.active.max_row,2)
+            self.assertEqual(book.active['H2'].value,4)
+            book.close()
+
     def test_only_one_worker_per_file_and_one_file_per_key(self):
         # Same file: only one worker wins.
         file=self.file(['200012345678','912345678V'])

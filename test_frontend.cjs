@@ -113,7 +113,7 @@ test('only admin file lists have a delete action',async()=>{
 test('cancelling deletion confirms the filename and sends no request',async()=>{
  const c=context();c.role='admin';let prompt,requests=0;c.window={confirm:message=>{prompt=message;return false;}};c.api=async()=>{requests++;};
  vm.runInContext(extract('async function deleteFile(','async function loadRows()'),c);await c.deleteFile({id:'one',name:'Class.xlsx'});
- assert.match(prompt,/Class.xlsx/);assert.match(prompt,/all saved results/);assert.match(prompt,/cannot be undone/);assert.equal(requests,0);assert.equal(c.busy,false);
+ assert.match(prompt,/Class.xlsx/);assert.match(prompt,/recycle bin/);assert.match(prompt,/restore/);assert.equal(requests,0);assert.equal(c.busy,false);
 });
 test('confirmed deletion sends DELETE and refreshes the file list',async()=>{
  const c=context();c.role='admin';c.window={confirm:()=>true};let sent,loads=0;c.api=async(url,options)=>{sent={url,options};};c.loadFiles=async()=>{loads++;};

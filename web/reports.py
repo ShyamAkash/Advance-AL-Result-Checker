@@ -5,7 +5,7 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from web import csv_results, streams
+from web import csv_results, streams, history
 from web.blobs import XLSX_TYPE
 
 PAGE_SIZE = 50
@@ -71,7 +71,7 @@ STAFF = """SELECT file_id, array_agg(name ORDER BY lower(name)) AS names
            FROM result_file_staff GROUP BY file_id"""
 BASE = f"""
 WITH records AS (
-    SELECT i.id,i.file_id,i.position,i.status,i.updated_at,i.data,i.note,
+    SELECT i.id,i.file_id,i.reused_from,i.position,i.status,i.updated_at,i.data,i.note,
            f.name AS filename,f.exam_year,array_to_string(s.names,', ') AS staff,
            nullif(i.data->>'District','') AS district,
            nullif(i.data->>'Subject Stream','') AS stream,
@@ -85,7 +85,7 @@ WITH records AS (
            CASE WHEN i.data->>'Z-Score' ~ '^-?[0-9]{{1,4}}([.][0-9]{{1,15}})?$'
                 THEN (i.data->>'Z-Score')::numeric END AS z
     FROM result_items i JOIN result_files f ON f.id=i.file_id
-    LEFT JOIN ({STAFF}) s ON s.file_id=i.file_id
+    LEFT JOIN ({STAFF}) s ON s.file_id=i.file_id WHERE f.deleted_at IS NULL
 )
 """
 
@@ -93,7 +93,7 @@ WITH records AS (
 def options(store):
     with store.transaction(snapshot=True) as conn:
         files = conn.execute(f"""SELECT f.id,f.name,f.exam_year,f.created_at,s.names
-            FROM result_files f LEFT JOIN ({STAFF}) s ON s.file_id=f.id
+            FROM result_files f LEFT JOIN ({STAFF}) s ON s.file_id=f.id WHERE f.deleted_at IS NULL
             ORDER BY f.created_at DESC,f.id""").fetchall()
         choices = conn.execute(BASE + """SELECT array_agg(DISTINCT stream ORDER BY stream) AS stream,
             array_agg(DISTINCT district ORDER BY district) AS district,
@@ -155,7 +155,7 @@ GROUPS = """SELECT CASE WHEN grouping(grade)=0 THEN 'grade'
             FROM filtered WHERE status<>'invalid'
             GROUP BY GROUPING SETS ((grade),(stream),(district))
             ORDER BY category,n DESC,label"""
-ROWS = """SELECT file_id,filename,exam_year,staff,status,updated_at,note,
+ROWS = """SELECT file_id,reused_from,filename,exam_year,staff,status,updated_at,note,
           data - '_defaults' - '_csv_district' AS data FROM filtered"""
 
 
@@ -173,7 +173,7 @@ def export(store, filters):
     sql, args, order = query(filters)
     with store.transaction(snapshot=True) as conn:
         if filters.files:
-            found = conn.execute('SELECT count(*) AS n FROM result_files WHERE id=ANY(%s::uuid[])',
+            found = conn.execute('SELECT count(*) AS n FROM result_files WHERE deleted_at IS NULL AND id=ANY(%s::uuid[])',
                                  (filters.files,)).fetchone()
             if found['n'] != len(set(filters.files)):
                 raise HTTPException(409, 'A selected file was deleted. Refresh the list.')
@@ -189,6 +189,121 @@ def export(store, filters):
             data['Result Note'] = streams.append_note(data.get('Result Note',''), row['note'])
         records.append(data)
     content = csv_results.render(records, report=True)
+    history.audit(store,'Export',[row['file_id'] for row in rows],str(len(rows))+' records in export')
     return StreamingResponse((content[i:i+65536] for i in range(0,len(content),65536)),
                              media_type=XLSX_TYPE,
                              headers={'Content-Disposition':'attachment; filename="AL-results.xlsx"'})
+
+
+class Comparison(BaseModel):
+    start: int = Field(ge=1900,le=9998)
+    end: int = Field(ge=1901,le=9999)
+    direction: str = Field(default='',pattern='^(|Improved|Declined|Unchanged|Conflict|Missing)$')
+    search: str = Field(default='',max_length=160)
+    page: int = Field(1,ge=1)
+
+
+def comparison(store, options, download=False):
+    from collections import Counter,defaultdict
+    if options.end-options.start not in (1,2):
+        raise HTTPException(422,'Select two or three consecutive exam years.')
+    years=list(map(str,range(options.start,options.end+1)))
+    with store.transaction(snapshot=True) as conn:
+        records=conn.execute("""SELECT i.nic,i.data->>'Student Name' AS name,
+            upper(i.data->>'ICT Grade') AS grade,f.exam_year,f.id,f.name AS filename
+            FROM result_items i JOIN result_files f ON f.id=i.file_id
+            WHERE f.deleted_at IS NULL AND i.status<>'invalid' AND f.exam_year=ANY(%s::text[])
+            ORDER BY i.nic,f.exam_year,f.created_at,f.id""",(years,)).fetchall()
+    students=defaultdict(list)
+    for row in records:
+        students[row['nic']].append(row)
+    levels=['W','S','C','B','A']
+    results=[]
+    counts=Counter()
+    sources=set()
+    term=options.search.strip().casefold()
+    for nic,rows in students.items():
+        if len({r['exam_year'] for r in rows})<2:
+            continue
+        if term and term not in nic.casefold() and not any(term in (r['name'] or '').casefold() for r in rows):
+            continue
+        names=[r['name'] for r in rows if r['name']]
+        grades=[]
+        for year in years:
+            marks={r['grade'] for r in rows if r['exam_year']==year and r['grade'] in levels}
+            grades.append('Conflict' if len(marks)>1 else next(iter(marks),''))
+        def change(a,b):
+            return levels.index(b)-levels.index(a) if a in levels and b in levels else None
+        steps=[change(a,b) for a,b in zip(grades,grades[1:])]
+        net=change(grades[0],grades[-1])
+        if 'Conflict' in grades:
+            direction='Conflict'
+            net=None
+        elif net is None:
+            direction='Missing'
+        else:
+            direction='Improved' if net>0 else 'Declined' if net<0 else 'Unchanged'
+        counts[direction]+=1
+        if options.direction and direction!=options.direction:
+            continue
+        sources.update(r['id'] for r in rows)
+        results.append([nic,names[-1] if names else '',*grades,*steps,net,direction,
+                        ' | '.join(r['exam_year']+' '+r['filename'] for r in rows)])
+    headings=['NIC','Student',*years,*[a+' to '+b for a,b in zip(years,years[1:])],
+              'Net steps','Change','Source files']
+    results.sort(key=lambda row:(row[-3] is None,-abs(row[-3] or 0),row[0]))
+    if download:
+        from io import BytesIO
+        from openpyxl import Workbook
+        from openpyxl.cell import WriteOnlyCell
+        if not results:
+            raise HTTPException(404,'No matching students.')
+        book=Workbook(write_only=True)
+        sheet=book.create_sheet('ICT comparison')
+        sheet.freeze_panes='C2'
+        sheet.append(headings)
+        for row in results:
+            cells=[]
+            for value in row:
+                cell=WriteOnlyCell(sheet,value=value)
+                if isinstance(value,str):
+                    cell.data_type='s'
+                cells.append(cell)
+            sheet.append(cells)
+        output=BytesIO()
+        book.save(output)
+        output.seek(0)
+        history.audit(store,'ICT comparison export',sources,' to '.join([years[0],years[-1]]))
+        return StreamingResponse(output,media_type=XLSX_TYPE,
+            headers={'Content-Disposition':'attachment; filename="ICT-comparison.xlsx"'})
+    start=(options.page-1)*PAGE_SIZE
+    return {'headers':headings,'counts':counts,'total':len(results),
+            'rows':results[start:start+PAGE_SIZE],'page_size':PAGE_SIZE}
+
+
+def activity(store, section, page, search):
+    queries={
+        'bin':"""SELECT f.id,f.name,f.exam_year,f.deleted_at,
+            count(i.id) AS records FROM result_files f JOIN result_items i ON i.file_id=f.id
+            WHERE f.deleted_at IS NOT NULL AND strpos(lower(f.name),lower(%s))>0
+            GROUP BY f.id ORDER BY f.deleted_at DESC,f.id""",
+        'audit':"""SELECT id,occurred_at,actor,action,filename,file_id,detail FROM result_audit
+            WHERE strpos(lower(concat_ws(' ',actor,action,filename,file_id,detail)),lower(%s))>0
+            ORDER BY id DESC""",
+        'duplicates':"""SELECT nic,exam_year,count(*) AS files,
+            string_agg(filename,', ' ORDER BY filename) AS names,
+            string_agg(DISTINCT grade,', ' ORDER BY grade) AS grades,
+            count(reused_from) AS reused FROM (
+                SELECT i.nic,f.exam_year,f.name AS filename,i.reused_from,
+                       nullif(upper(i.data->>'ICT Grade'),'') AS grade,
+                       i.data->>'Student Name' AS student
+                FROM result_files f JOIN result_items i ON i.file_id=f.id
+                WHERE f.deleted_at IS NULL AND i.status<>'invalid') saved
+            GROUP BY nic,exam_year HAVING count(*)>1 AND
+            bool_or(strpos(lower(concat_ws(' ',nic,filename,student,exam_year)),lower(%s))>0)
+            ORDER BY files DESC,exam_year DESC,nic"""
+    }
+    with store.transaction(snapshot=True) as conn:
+        rows=conn.execute(queries[section]+' LIMIT %s OFFSET %s',
+                          (search,PAGE_SIZE+1,(page-1)*PAGE_SIZE)).fetchall()
+    return {'rows':rows[:PAGE_SIZE],'more':len(rows)>PAGE_SIZE}

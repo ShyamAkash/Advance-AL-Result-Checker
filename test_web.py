@@ -247,26 +247,21 @@ class AuthAndApiTests(unittest.TestCase):
         self.assertEqual(self.client.request('DELETE',url,json={'confirmed':'true'}).status_code,422)
         self.store.delete_file.assert_not_called();self.blobs.delete_file.assert_not_called()
 
-    def test_confirmed_admin_delete_cleans_storage_through_the_store_lock(self):
+    def test_confirmed_admin_delete_moves_to_bin_without_touching_blob(self):
         self.signin(True)
-        self.store.delete_file.side_effect=lambda id,remove:remove(id,['original','old-snapshot'])
-        response=self.client.request('DELETE',f'/api/admin/files/{self.file_id}',json={'confirmed':True})
-        self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.json(),{'ok':True})
-        self.assertEqual(self.store.delete_file.call_args.args[0],self.file_id)
-        self.blobs.delete_file.assert_called_once_with(self.file_id,['original','old-snapshot'])
+        with patch.object(server.history,'recycle') as recycle:
+            response=self.client.request('DELETE',f'/api/admin/files/{self.file_id}',json={'confirmed':True})
+            self.assertEqual(response.status_code,200)
+            recycle.assert_called_once_with(self.store,self.file_id)
+        self.blobs.delete_file.assert_not_called()
+        self.store.delete_file.assert_not_called()
 
     def test_delete_of_missing_file_returns_not_found(self):
-        self.signin(True);self.store.delete_file.side_effect=MissingFile()
-        response=self.client.request('DELETE',f'/api/admin/files/{self.file_id}',json={'confirmed':True})
-        self.assertEqual(response.status_code,404);self.blobs.delete_file.assert_not_called()
-
-    def test_blob_delete_failure_reports_retry_without_success(self):
         self.signin(True)
-        self.store.delete_file.side_effect=lambda id,remove:remove(id,['original'])
-        self.blobs.delete_file.side_effect=RuntimeError('private token details')
-        response=self.client.request('DELETE',f'/api/admin/files/{self.file_id}',json={'confirmed':True})
-        self.assertEqual(response.status_code,503);self.assertIn('Retry deletion',response.json()['detail'])
-        self.assertNotIn('private token details',response.text)
+        with patch.object(server.history,'recycle',side_effect=MissingFile()):
+            response=self.client.request('DELETE',f'/api/admin/files/{self.file_id}',json={'confirmed':True})
+            self.assertEqual(response.status_code,404)
+        self.blobs.delete_file.assert_not_called()
 
     def test_password_selects_role(self):
         self.assertEqual(self.signin().json()['redirect'],'/')

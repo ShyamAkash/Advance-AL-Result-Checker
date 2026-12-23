@@ -7,7 +7,7 @@ const columns=[
  ['rank','District Rank'],['z','Z-Score'],['subject1','Subject 1'],['mark1','Mark 1'],
  ['subject2','Subject 2'],['mark2','Mark 2'],['year','Year','exam_year'],
  ['status','Status','status'],['file','File','filename'],['staff','Staff','staff'],
- ['updated','Updated','updated_at'],[null,'Note','note']
+ [null,'Reused from','reused_from'],['updated','Updated','updated_at'],[null,'Note','note']
 ];
 let files=[],page=1,sort='updated',descending=true,revision=0,applied=null,target=null;
 function el(tag,text){
@@ -59,6 +59,8 @@ function renderFiles(){
 async function options(){
  const data=await(await request('/api/superadmin/data/options')).json();
  files=data.files;
+ populateYears();
+ if(view==='compare')showActivity(1);
  const choices={...data.choices,year:files.map(f=>f.exam_year),staff:files.flatMap(f=>f.names||[])};
  for(const [name,values] of Object.entries(choices)){
   const input=form.elements.namedItem(name),previous=input.value,first=input.options[0];
@@ -114,6 +116,7 @@ function render(data){
   const tr=el('tr');
   for(const [,label,prop] of columns){
    let value=prop?row[prop]:row.data[label];
+   if(prop==='reused_from'&&value)value=files.find(f=>f.id===value)?.name||value;
    if(prop==='updated_at')value=new Date(value).toLocaleString();
    if(prop==='note')value=[...new Set([row.data['Result Note'],row.note].filter(Boolean))].join(' | ');
    const td=el('td',value||'—');td.title=value||'';tr.append(td);
@@ -185,3 +188,112 @@ setInterval(pulse,30000);
 window.addEventListener('pagehide',()=>{
  navigator.sendBeacon('/api/presence',new Blob([JSON.stringify(presence(true))],{type:'application/json'}));
 });
+
+let view='results',historyPage=1,historyVersion=0;
+function populateYears(){
+ const years=[...new Set(files.map(f=>Number(f.exam_year)))].sort((a,b)=>b-a);
+ const latest=years[0]||new Date().getFullYear();
+ const starts=years.filter(y=>years.includes(y+1)||years.includes(y+2));
+ if(!starts.length)starts.push(latest-1);
+ $('first-year').replaceChildren(...starts.map(y=>new Option(y,y)));
+ function endings(){
+  const first=Number($('first-year').value);
+  $('last-year').replaceChildren(...[first+1,first+2].map(y=>new Option(y,y)));
+  if(years.includes(first+2))$('last-year').value=first+2;
+ }
+ $('first-year').onchange=endings;endings();
+}
+function drawActivity(headers,rows){
+ $('activity-head').replaceChildren(...headers.map(key=>el('th',key)));
+ $('activity-body').replaceChildren(...rows.map(values=>{
+  const tr=el('tr');
+  for(const v of values){
+   const td=el('td');
+   if(v instanceof Node)td.append(v);
+   else{
+    td.textContent=v==null||v===''?'—':String(v);td.title=td.textContent;
+    if(v==='Improved')td.className='gain';
+    if(v==='Declined')td.className='loss';
+   }
+   tr.append(td);
+  }
+  return tr;
+ }));
+}
+function restoreButton(file){
+ const button=el('button','Restore');
+ button.onclick=async()=>{
+  button.disabled=true;
+  try{
+   await request('/api/superadmin/files/'+file.id+'/restore',{});
+   if(view==='bin')await showActivity(1);
+   await load(1,true);
+  }catch(e){$('activity-status').textContent=e.message;button.disabled=false;}
+ };
+ return button;
+}
+function comparisonBody(page){
+ return {start:Number($('first-year').value),end:Number($('last-year').value),
+         search:$('query').value,direction:$('direction').value,page};
+}
+async function showActivity(next){
+ const current=++historyVersion;
+ const msg=$('activity-status');
+ msg.textContent='Loading…';drawActivity([],[]);
+ $('prev-history').disabled=$('next-history').disabled=$('compare-download').disabled=true;
+ try{
+  let more=false;
+  if(view==='compare'){
+   const data=await(await request('/api/superadmin/compare',comparisonBody(next))).json();
+   if(current!==historyVersion)return;
+   const rows=data.rows.map(row=>row.map(v=>typeof v==='number'&&v>0?'+'+v:v));
+   drawActivity(data.headers,rows);
+   msg.textContent=['Improved','Declined','Unchanged','Conflict','Missing'].map(k=>k+' '+(data.counts[k]||0)).join(' · ')+' · Showing '+data.total;
+   more=data.total>next*data.page_size;$('compare-download').disabled=!data.total;
+  }else{
+   const path='/api/superadmin/activity/'+view+'?page='+next+'&search='+encodeURIComponent($('query').value);
+   const data=await(await request(path)).json();
+   if(current!==historyVersion)return;
+   more=data.more;msg.textContent=data.rows.length?'':'No matching records.';
+   if(view==='bin')drawActivity(['File','Year','Records','Deleted',''],data.rows.map(r=>[r.name,r.exam_year,r.records,new Date(r.deleted_at).toLocaleString(),restoreButton(r)]));
+   if(view==='audit')drawActivity(['Time','Role / session','Action','File','File ID','Details'],data.rows.map(r=>[new Date(r.occurred_at).toLocaleString(),r.actor,r.action,r.filename,r.file_id,r.detail]));
+   if(view==='duplicates')drawActivity(['NIC','Year','Files','ICT grades','Reused','Source files'],data.rows.map(r=>[r.nic,r.exam_year,r.files,r.grades,r.reused,r.names]));
+  }
+  historyPage=next;$('activity-page').textContent='Page '+next;
+  $('prev-history').disabled=next===1;$('next-history').disabled=!more;
+ }catch(e){if(current===historyVersion)msg.textContent=e.message;}
+}
+for(const tab of $('views').children)tab.onclick=()=>{
+ view=tab.dataset.view;historyVersion++;
+ for(const t of $('views').children)t.classList.toggle('active',t===tab);
+ $('history').hidden=view==='results';$('browse').hidden=view!=='results';
+ if(view==='results')return;
+ $('report-heading').textContent=tab.textContent;
+ $('query').value='';$('direction').value='';
+ $('compare-options').hidden=$('compare-download').hidden=view!=='compare';
+ $('explain').textContent={
+  compare:'ICT only. W → S → C → B → A. Each move is one step. Net compares the first and last selected years. Counts cover all changes matching the search.',
+  duplicates:'Matching NICs in different files for the same exam year.',
+  audit:'Times are shown in your local time zone.',
+  bin:'Restoring a file brings back its records and staff assignments.'
+ }[view];
+ showActivity(1);
+};
+$('history-form').oninput=()=>{
+ historyVersion++;drawActivity([],[]);$('activity-status').textContent='Apply to update results.';
+ $('prev-history').disabled=$('next-history').disabled=$('compare-download').disabled=true;
+};
+$('history-form').onsubmit=e=>{e.preventDefault();showActivity(1);};
+$('prev-history').onclick=()=>showActivity(historyPage-1);
+$('next-history').onclick=()=>showActivity(historyPage+1);
+$('compare-download').onclick=async()=>{
+ const current=historyVersion;
+ $('compare-download').disabled=true;
+ try{
+  const response=await request('/api/superadmin/compare?download=true',comparisonBody(1));
+  const url=URL.createObjectURL(await response.blob()),link=el('a');
+  link.href=url;link.download='ICT-comparison.xlsx';link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),30000);
+ }catch(e){$('activity-status').textContent=e.message;}
+ finally{if(current===historyVersion)$('compare-download').disabled=false;}
+};

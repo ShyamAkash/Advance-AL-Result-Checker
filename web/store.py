@@ -14,7 +14,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from web import streams
+from web import streams, history
 from web.core import COLUMNS, TEMPLATE_RESULTS, valid_nic
 from web.monitoring import MonitoringStore
 
@@ -91,7 +91,13 @@ def data_status(data):
 
 
 FILE_SUMMARY = '''
-SELECT f.id,f.name,f.exam_year,f.has_title_row,f.revision,f.excel_revision,f.created_at,
+SELECT f.id,f.name,f.exam_year,f.blob_removed_at,
+    count(i.reused_from)::int AS reused,
+    count(*) FILTER (WHERE i.status<>'invalid' AND EXISTS (
+        SELECT 1 FROM result_items d JOIN result_files df ON df.id=d.file_id
+        WHERE d.nic=i.nic AND d.file_id<>f.id AND df.exam_year=f.exam_year
+        AND df.deleted_at IS NULL AND d.status<>'invalid'))::int AS duplicates,
+    f.has_title_row,f.revision,f.excel_revision,f.created_at,
     EXISTS(SELECT 1 FROM result_onedrive_files l WHERE l.file_id=f.id) AS onedrive_linked,
     EXISTS(SELECT 1 FROM result_onedrive_files l JOIN result_onedrive_connections c ON c.id=l.connection_id
         WHERE l.file_id=f.id AND c.provider='rclone') AS onedrive_connected,
@@ -105,7 +111,7 @@ SELECT f.id,f.name,f.exam_year,f.has_title_row,f.revision,f.excel_revision,f.cre
     count(*) FILTER (WHERE i.status='error')::int AS errors,
     count(*) FILTER (WHERE i.status IN ('pending','partial','error'))::int AS remaining,
     count(*) FILTER (WHERE i.lease_until>clock_timestamp())::int AS active
-FROM result_files f JOIN result_items i ON i.file_id=f.id
+FROM result_files f JOIN result_items i ON i.file_id=f.id WHERE f.deleted_at IS NULL
 '''
 
 
@@ -114,7 +120,7 @@ def public_file(row):
     row['id'] = str(row['id'])
     row['done'] = row['complete'] + row['invalid']
     row['status'] = 'complete' if not row['remaining'] else 'partial' if row['done'] or row['partial'] else 'incomplete'
-    row['excel_synced'] = row['excel_revision'] >= row['revision']
+    row['excel_synced'] = bool(row.get('blob_removed_at')) or row['excel_revision'] >= row['revision']
     return row
 
 
@@ -188,6 +194,7 @@ class PostgresStore(MonitoringStore):
         with self.transaction() as conn:
             conn.execute('INSERT INTO result_files(id,name,exam_year,source_url,source_path,has_title_row) VALUES (%s,%s,%s,%s,%s,%s)',
                          (file_id, name, year, source['url'], source['pathname'], has_title_row))
+            history.log(conn, 'Upload', file_id, year)
             self._add_staff(conn, file_id, staff_name)
             with conn.cursor() as cur:
                 cur.executemany('''INSERT INTO result_items(id,file_id,nic,position,data,status,note)
@@ -197,19 +204,20 @@ class PostgresStore(MonitoringStore):
                       'Invalid NIC.' if nic in invalid_ids else item['data'].get('Result Note', '')) for nic, item in items.items()])
                 cur.executemany('INSERT INTO result_file_rows(file_id,ordinal,nic) VALUES (%s,%s,%s)',
                                 [(file_id, i, key) for i, key in enumerate(row_keys)])
+            history.reuse(conn, file_id)
         return self.get_file(file_id)
 
     def delete_file(self, file_id, remove_blobs):
         # Use the same file lock as publishing. Remove Blob objects before
         # deleting the metadata so failed cleanup can be retried by an admin.
         with self.transaction() as conn:
-            file = conn.execute('SELECT * FROM result_files WHERE id=%s FOR UPDATE', (file_id,)).fetchone()
+            file = conn.execute('SELECT * FROM result_files WHERE deleted_at IS NULL AND id=%s FOR UPDATE', (file_id,)).fetchone()
             if not file:
                 raise MissingFile
             paths = list(dict.fromkeys(path for path in (file['source_path'], file['excel_path']) if path))
             remove_blobs(file_id, paths)
             # Foreign keys cascade to results, row mappings and active leases.
-            conn.execute('DELETE FROM result_files WHERE id=%s', (file_id,))
+            conn.execute('DELETE FROM result_files WHERE deleted_at IS NULL AND id=%s', (file_id,))
 
     def list_files(self, admin=False, completed=False):
         with self.transaction() as conn:
@@ -223,7 +231,7 @@ class PostgresStore(MonitoringStore):
 
     def get_file(self, file_id):
         with self.transaction() as conn:
-            row = conn.execute(FILE_SUMMARY + ' WHERE f.id=%s GROUP BY f.id', (file_id,)).fetchone()
+            row = conn.execute(FILE_SUMMARY + ' AND f.id=%s GROUP BY f.id', (file_id,)).fetchone()
         if not row:
             raise MissingFile
         return public_file(row)
@@ -252,12 +260,14 @@ class PostgresStore(MonitoringStore):
     @staticmethod
     def _add_staff(conn, file_id, name):
         if name:
-            conn.execute('''INSERT INTO result_file_staff(file_id,name) VALUES (%s,%s)
-                            ON CONFLICT DO NOTHING''', (file_id, name))
+            added = conn.execute('''INSERT INTO result_file_staff(file_id,name) VALUES (%s,%s)
+                            ON CONFLICT DO NOTHING RETURNING file_id''', (file_id, name)).fetchone()
+            if added:
+                history.log(conn, 'Staff assigned', file_id, name)
 
     def add_staff(self, file_id, name):
         with self.transaction() as conn:
-            if not conn.execute('SELECT id FROM result_files WHERE id=%s FOR KEY SHARE', (file_id,)).fetchone():
+            if not conn.execute('SELECT id FROM result_files WHERE deleted_at IS NULL AND id=%s FOR KEY SHARE', (file_id,)).fetchone():
                 raise MissingFile
             self._add_staff(conn, file_id, name)
 
@@ -291,7 +301,7 @@ class PostgresStore(MonitoringStore):
         # Serialize run reservations briefly so multi-file and per-key checks
         # never race or deadlock across application instances.
         conn.execute('SELECT pg_advisory_xact_lock(7639041202672)')
-        if not conn.execute('SELECT 1 FROM result_files WHERE id=%s', (file_id,)).fetchone():
+        if not conn.execute('SELECT 1 FROM result_files WHERE deleted_at IS NULL AND id=%s FOR UPDATE', (file_id,)).fetchone():
             raise MissingFile
         conn.execute('DELETE FROM result_active_run WHERE expires_at<=clock_timestamp()')
         conn.execute('''UPDATE result_items SET lease_owner=NULL,lease_token=NULL,lease_until=NULL
@@ -357,6 +367,8 @@ class PostgresStore(MonitoringStore):
     def claim(self, file_id, owner, *, key_hash=None, staff_name=None):
         with self.transaction() as conn:
             self._reserve_run(conn, file_id, owner, key_hash=key_hash)
+            if history.reuse(conn,file_id,owner=owner):
+                self._add_staff(conn,file_id,staff_name)
             current = conn.execute('''SELECT * FROM result_items WHERE file_id=%s AND lease_owner=%s
                 AND lease_until>clock_timestamp() FOR UPDATE''', (file_id, owner)).fetchone()
             if current:
@@ -399,6 +411,10 @@ class PostgresStore(MonitoringStore):
                     (LEASE_SECONDS, file_id, owner_prefix)).fetchone()
                 if current:
                     claimed.append({**public_item(current), 'lease_owner': current['lease_owner']})
+            reused=history.reuse(conn,file_id,owner=owner_prefix)
+            if reused:
+                self._add_staff(conn,file_id,staff_name)
+                claimed=[item for item in claimed if UUID(item['id']) not in reused]
             needed = count - len(claimed)
             if needed > 0:
                 candidates = conn.execute('''SELECT id FROM result_items
@@ -423,8 +439,13 @@ class PostgresStore(MonitoringStore):
                 self._add_staff(conn, file_id, staff_name)
             return claimed
 
-    def lease(self, file_id, item_id, owner, token, *, key_hash=None):
+    def lease(self, file_id, item_id, owner, token, *, key_hash=None, check_saved=False):
         with self.transaction() as conn:
+            if check_saved:
+                conn.execute('SELECT pg_advisory_xact_lock(7639041202672)')
+                if not conn.execute('SELECT 1 FROM result_files WHERE deleted_at IS NULL AND id=%s FOR UPDATE',
+                                    (file_id,)).fetchone():
+                    raise MissingFile
             self._renew_run(conn, file_id, owner, key_hash=key_hash)
             row = conn.execute('''UPDATE result_items SET lease_until=clock_timestamp()+(%s * interval '1 second')
                 WHERE id=%s AND file_id=%s AND lease_owner=%s AND lease_token=%s
@@ -432,6 +453,11 @@ class PostgresStore(MonitoringStore):
                 (LEASE_SECONDS, item_id, file_id, owner, token)).fetchone()
             if not row:
                 raise LeaseLost
+            if check_saved and history.reuse(conn,file_id,owner=owner,item_id=item_id):
+                row=conn.execute('SELECT * FROM result_items WHERE id=%s',(item_id,)).fetchone()
+                conn.execute("""DELETE FROM result_active_run WHERE file_id=%s AND NOT EXISTS
+                    (SELECT 1 FROM result_items WHERE file_id=%s AND status IN ('pending','partial','error'))""",
+                    (file_id,file_id))
             return public_item(row)
 
     def release(self, file_id, item_id, owner, token, defer=False):
@@ -452,7 +478,7 @@ class PostgresStore(MonitoringStore):
         with self.transaction() as conn:
             # File before item: match publishing/deletion and avoid deadlocks
             # with cascading deletes while a result is being saved.
-            if not conn.execute('SELECT id FROM result_files WHERE id=%s FOR UPDATE', (file_id,)).fetchone():
+            if not conn.execute('SELECT id FROM result_files WHERE deleted_at IS NULL AND id=%s FOR UPDATE', (file_id,)).fetchone():
                 raise MissingFile
             self._renew_run(conn, file_id, owner)
             row = conn.execute('''SELECT * FROM result_items WHERE id=%s AND file_id=%s AND lease_owner=%s
@@ -554,7 +580,7 @@ class PostgresStore(MonitoringStore):
 
     def snapshot(self, file_id):
         with self.transaction(snapshot=True) as conn:
-            file = conn.execute('SELECT * FROM result_files WHERE id=%s', (file_id,)).fetchone()
+            file = conn.execute('SELECT * FROM result_files WHERE deleted_at IS NULL AND id=%s', (file_id,)).fetchone()
             if not file:
                 raise MissingFile
             rows = conn.execute('''SELECT i.data, i.status FROM result_file_rows r JOIN result_items i
@@ -563,7 +589,7 @@ class PostgresStore(MonitoringStore):
 
     def metadata(self, file_id):
         with self.transaction() as conn:
-            row = conn.execute('SELECT * FROM result_files WHERE id=%s', (file_id,)).fetchone()
+            row = conn.execute('SELECT * FROM result_files WHERE deleted_at IS NULL AND id=%s', (file_id,)).fetchone()
         if not row:
             raise MissingFile
         return dict(row)
@@ -575,7 +601,7 @@ class PostgresStore(MonitoringStore):
         # never while a person is completing CAPTCHA. Plain MVCC reads below
         # do not acquire item locks. Saves and deletion lock the file first.
         with self.transaction() as conn:
-            file = conn.execute('SELECT * FROM result_files WHERE id=%s FOR UPDATE', (file_id,)).fetchone()
+            file = conn.execute('SELECT * FROM result_files WHERE deleted_at IS NULL AND id=%s FOR UPDATE', (file_id,)).fetchone()
             if not file:
                 raise MissingFile
             rows = conn.execute('''SELECT i.data, i.status FROM result_file_rows r JOIN result_items i
