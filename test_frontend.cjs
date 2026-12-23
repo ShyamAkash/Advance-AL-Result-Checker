@@ -376,13 +376,18 @@ test('key_busy during auto-solve-batch keeps the file open and restores current 
  assert.match(c.$('auto-solve-message').textContent,/API key is already running/);
 });
 
-test('key_busy during claim returns user to file list with error',async()=>{
+test('key_busy during claim stops the current tab before returning to the list',async()=>{
  const c=context();c.current=null;c.history={replaceState(){}};c.loadFiles=async()=>{};
- c.api=async()=>{throw Object.assign(new Error('This API key is already running another file.'),{kind:'key_busy',status:409});};
+ const stops=[];
+ c.api=async(path,opts)=>{
+  if(path.endsWith('/stop')){stops.push([path,JSON.parse(opts.body).worker_id,c.fileId]);return;}
+  throw Object.assign(new Error('This API key is already running another file.'),{kind:'key_busy',status:409});};
  c.notify=(message,error)=>{c.notice=message;c.isError=error;};
  vm.runInContext(extract('function leaveWorkView()','async function refresh()'),c);
  vm.runInContext(extract('async function claim()','async function renew()'),c);
+ vm.runInContext(extract('async function release()', 'async function openFile('),c);
  await c.claim();
+ assert.deepEqual(stops,[['/api/files/file/stop','worker','file']]);
  assert.equal(c.fileId,null);assert.equal(c.isError,true);assert.match(c.notice,/API key is already running/);
 });
 

@@ -260,6 +260,31 @@ class PostgresStore(MonitoringStore):
         return dict(row)
 
     @staticmethod
+    def _check_run_key(conn, file_id, worker, key_hash):
+        # Called under the same transaction lock as key changes. Recheck the
+        # session here in case its credential changed after request validation.
+        common = api_key_fingerprint(os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY'))
+        if not key_hash or key_hash == common:
+            key_hash = None
+        else:
+            saved = PostgresStore._read_key(conn, worker.partition(':')[0])
+            if api_key_fingerprint(saved) != key_hash:
+                raise RunBusy('Your API key changed. Reopen the file.', reason='key_busy')
+
+        # Treat common hashes written by an earlier deployment as exclusive too.
+        if conn.execute('''SELECT 1 FROM result_active_run WHERE file_id<>%s
+                AND (key_hash IS NULL OR %s::text IS NULL OR key_hash=%s OR key_hash=%s)
+                LIMIT 1''', (file_id, key_hash, key_hash, common)).fetchone():
+            raise RunBusy('Running multiple files requires a different personal API key for each file.',
+                          reason='key_busy')
+        if conn.execute('''SELECT 1 FROM result_items i WHERE i.file_id<>%s
+                AND i.lease_owner IS NOT NULL AND i.lease_until>clock_timestamp()
+                AND NOT EXISTS (SELECT 1 FROM result_active_run r WHERE r.file_id=i.file_id)
+                LIMIT 1''', (file_id,)).fetchone():
+            raise RunBusy('Another file still has an active assignment.')
+        return key_hash
+
+    @staticmethod
     def _reserve_run(conn, file_id, worker, key_hash=None):
         # Serialize run reservations briefly so multi-file and per-key checks
         # never race or deadlock across application instances.
@@ -275,14 +300,7 @@ class PostgresStore(MonitoringStore):
         if conn.execute('SELECT 1 FROM result_active_run WHERE worker=%s AND file_id<>%s',
                         (worker, file_id)).fetchone():
             raise RunBusy('This tab is already running another file. Stop it first.', reason='worker_busy')
-        if key_hash is not None and conn.execute(
-            'SELECT 1 FROM result_active_run WHERE key_hash=%s AND (file_id<>%s OR worker<>%s)',
-            (key_hash, file_id, worker),
-        ).fetchone():
-            raise RunBusy(
-                'This API key is already running another file. Use a different API key or wait for the other run to finish.',
-                reason='key_busy',
-            )
+        key_hash = PostgresStore._check_run_key(conn, file_id, worker, key_hash)
         # Respect outstanding assignments from before the migration. Also reject
         # a second start while this tab has a batch in flight.
         batch_prefix = worker + ':batch:'
@@ -301,7 +319,7 @@ class PostgresStore(MonitoringStore):
         conn.execute('''INSERT INTO result_active_run (file_id,worker,key_hash,expires_at)
             VALUES (%s,%s,%s,clock_timestamp()+(%s * interval '1 second'))
             ON CONFLICT (file_id) DO UPDATE SET worker=excluded.worker,
-                key_hash=COALESCE(excluded.key_hash,result_active_run.key_hash),
+                id=NULL, key_hash=excluded.key_hash,
                 expires_at=excluded.expires_at''',
             (file_id, worker, key_hash, LEASE_SECONDS))
 
@@ -311,16 +329,9 @@ class PostgresStore(MonitoringStore):
         if key_hash is not None:
             conn.execute('SELECT pg_advisory_xact_lock(7639041202672)')
             conn.execute('DELETE FROM result_active_run WHERE expires_at<=clock_timestamp()')
-            if conn.execute(
-                'SELECT 1 FROM result_active_run WHERE key_hash=%s AND (file_id<>%s OR worker<>%s)',
-                (key_hash, file_id, worker),
-            ).fetchone():
-                raise RunBusy(
-                    'This API key is already running another file. Use a different API key or wait for the other run to finish.',
-                    reason='key_busy',
-                )
+            key_hash = PostgresStore._check_run_key(conn, file_id, worker, key_hash)
             if not conn.execute('''UPDATE result_active_run
-                    SET key_hash=%s,expires_at=clock_timestamp()+(%s * interval '1 second')
+                    SET id=NULL,key_hash=%s,expires_at=clock_timestamp()+(%s * interval '1 second')
                     WHERE file_id=%s AND worker=%s AND expires_at>clock_timestamp()
                     RETURNING file_id''', (key_hash, LEASE_SECONDS, file_id, worker)).fetchone():
                 raise LeaseLost
@@ -490,9 +501,19 @@ class PostgresStore(MonitoringStore):
                     (enabled, user_keys_allowed, common_key_allowed)).fetchone()
         return dict(row)
 
+    @staticmethod
+    def _guard_key_change(conn, sid):
+        conn.execute('SELECT pg_advisory_xact_lock(7639041202672)')
+        if conn.execute('''SELECT 1 FROM result_active_run WHERE starts_with(worker,%s)
+                AND expires_at>clock_timestamp() LIMIT 1''', (sid + ':',)).fetchone():
+            raise RunBusy('Stop your active file before changing or removing your API key.')
+        conn.execute('''DELETE FROM result_active_run WHERE starts_with(worker,%s)
+                        AND expires_at<=clock_timestamp()''', (sid + ':',))
+
     def save_nonecap_key(self, sid, api_key):
         encrypted = _fernet().encrypt(api_key.encode()).decode()
         with self.transaction() as conn:
+            self._guard_key_change(conn, sid)
             # Serialize key creation against logout; never recreate a revoked credential.
             if not conn.execute('''SELECT 1 FROM result_sessions WHERE sid=%s
                 AND NOT signed_out AND expires_at>now() FOR UPDATE''',(sid,)).fetchone():
@@ -505,7 +526,11 @@ class PostgresStore(MonitoringStore):
 
     def get_nonecap_key(self, sid):
         with self.transaction() as conn:
-            row = conn.execute('''SELECT k.encrypted_key FROM result_nonecap_keys k
+            return self._read_key(conn, sid)
+
+    @staticmethod
+    def _read_key(conn, sid):
+        row = conn.execute('''SELECT k.encrypted_key FROM result_nonecap_keys k
                 JOIN result_sessions s ON s.sid=k.sid WHERE s.sid=%s
                 AND NOT s.signed_out AND s.expires_at>now()''', (sid,)).fetchone()
         if not row:
@@ -517,6 +542,7 @@ class PostgresStore(MonitoringStore):
 
     def delete_nonecap_key(self, sid):
         with self.transaction() as conn:
+            self._guard_key_change(conn, sid)
             conn.execute('DELETE FROM result_nonecap_keys WHERE sid=%s', (sid,))
 
     def snapshot(self, file_id):
