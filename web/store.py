@@ -92,6 +92,7 @@ def data_status(data):
 
 FILE_SUMMARY = '''
 SELECT f.id,f.name,f.exam_year,f.blob_removed_at,
+    COALESCE((SELECT array_agg(s.name ORDER BY s.name) FROM result_file_staff s WHERE s.file_id=f.id), ARRAY[]::text[]) AS staff,
     count(i.reused_from)::int AS reused,
     count(*) FILTER (WHERE i.status<>'invalid' AND EXISTS (
         SELECT 1 FROM result_items d JOIN result_files df ON df.id=d.file_id
@@ -236,12 +237,14 @@ class PostgresStore(MonitoringStore):
             raise MissingFile
         return public_file(row)
 
-    def rows(self, file_id, offset=0, limit=50, view='all'):
+    def rows(self, file_id, offset=0, limit=50, view='all', search=''):
         self.get_file(file_id)
         with self.transaction() as conn:
             filters = {
                 'all': '',
                 'complete': " AND status='complete'",
+                'invalid': " AND status='invalid'",
+                'error': " AND status='error'",
                 'saved': """ AND EXISTS (
                     SELECT 1 FROM jsonb_each_text(
                         CASE WHEN data ? 'Subject 1'
@@ -253,9 +256,49 @@ class PostgresStore(MonitoringStore):
                 )""",
             }
             condition = filters[view]
+            params = [file_id]
+            term = (search or '').strip()
+            if term:
+                escaped = term.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+                pattern = f'%{escaped}%'
+                condition += " AND (nic ILIKE %s ESCAPE '\\' OR COALESCE(data->>'Student Name','') ILIKE %s ESCAPE '\\')"
+                params.extend([pattern, pattern])
+            params.extend([limit, offset])
             rows = conn.execute('SELECT id,nic,data,status,note FROM result_items WHERE file_id=%s' +
-                                condition + ' ORDER BY position LIMIT %s OFFSET %s', (file_id, limit, offset)).fetchall()
+                                condition + ' ORDER BY position LIMIT %s OFFSET %s', params).fetchall()
         return [public_item(row) for row in rows]
+
+    def retry_items(self, file_id, item_id=None):
+        with self.transaction() as conn:
+            if not conn.execute('SELECT id FROM result_files WHERE deleted_at IS NULL AND id=%s FOR UPDATE', (file_id,)).fetchone():
+                raise MissingFile
+            if item_id is not None:
+                rows = conn.execute(
+                    "SELECT id, data FROM result_items WHERE file_id=%s AND id=%s AND status IN ('invalid','error') FOR UPDATE",
+                    (file_id, item_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, data FROM result_items WHERE file_id=%s AND status IN ('invalid','error') FOR UPDATE",
+                    (file_id,),
+                ).fetchall()
+            if not rows:
+                return 0
+            for row in rows:
+                next_status = data_status(row['data'])
+                if next_status == 'complete':
+                    next_status = 'partial'
+                conn.execute(
+                    """UPDATE result_items
+                       SET status=%s, note='', next_attempt_at=clock_timestamp(),
+                           lease_owner=NULL, lease_token=NULL, lease_until=NULL
+                       WHERE id=%s AND file_id=%s""",
+                    (next_status, row['id'], file_id),
+                )
+            conn.execute('UPDATE result_files SET revision=revision+1 WHERE id=%s', (file_id,))
+            label = f'Retried {len(rows)} invalid/error row' + ('' if len(rows) == 1 else 's')
+            history.log(conn, 'Retry', file_id, label)
+            return len(rows)
 
     @staticmethod
     def _add_staff(conn, file_id, name):

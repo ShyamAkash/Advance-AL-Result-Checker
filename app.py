@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 
 from web import csv_results, reports, history, cleanup
 from web.blobs import VercelBlobs, XLSX_TYPE, XLSM_TYPE
-from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_workbook
+from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbook, import_workbook, valid_nic, template_layout
 from web.official import OfficialError, OfficialTimeout, fetch_official
 from web.nonecap import solve_nonecap, NonecapError
 from web import rclone_drive as onedrive
@@ -269,6 +269,69 @@ def schedule_onedrive_sync(tasks, store, file_id, file):
         tasks.add_task(onedrive.sync, store, file_id)
 
 
+@app.post('/api/admin/files/preview')
+async def preview_upload(file: UploadFile=File(...), session=Depends(admin_session)):
+    name = (file.filename or 'input.xlsx').replace('\\', '/').split('/')[-1][:200]
+    extension = Path(name).suffix.lower()
+    if extension not in {'.csv', '.xlsx', '.xlsm'}:
+        raise HTTPException(400, 'Upload a CSV or Excel file.')
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    try:
+        if extension == '.csv':
+            imported = await run_in_threadpool(csv_results.read_ids, content)
+            fmt = 'CSV'
+        else:
+            imported = await run_in_threadpool(import_workbook, content)
+            def detect_format():
+                from openpyxl import load_workbook
+                from web import streams
+                book = load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+                try:
+                    if streams.sheets(book):
+                        return '2026 Template'
+                    sheet = book.worksheets[0]
+                    first = next(sheet.iter_rows(min_row=1, max_row=1, max_col=13, values_only=True))
+                    roster, _ = template_layout(first)
+                    return '6-Column Roster' if roster else 'Legacy Excel'
+                finally:
+                    book.close()
+            fmt = await run_in_threadpool(detect_format)
+    except Exception as exc:
+        raise HTTPException(400, str(exc) if isinstance(exc, ValueError) else 'Invalid Excel file.') from None
+
+    from web.store import data_status
+    complete = partial = pending = invalid = 0
+    invalid_preview = []
+    seen = set()
+    for record in imported.records:
+        nic = record.get('NIC', '')
+        if nic in seen and valid_nic(nic):
+            continue
+        seen.add(nic)
+        if record.get('_invalid') or not valid_nic(nic):
+            invalid += 1
+            if len(invalid_preview) < 10:
+                invalid_preview.append(nic or '(blank)')
+        else:
+            status = data_status(record)
+            if status == 'complete':
+                complete += 1
+            elif status == 'partial':
+                partial += 1
+            else:
+                pending += 1
+    return {
+        'filename': name,
+        'format': fmt,
+        'total': len(seen),
+        'complete': complete,
+        'partial': partial,
+        'pending': pending,
+        'invalid': invalid,
+        'invalid_preview': invalid_preview,
+    }
+
+
 @app.post('/api/admin/files')
 async def upload_file(tasks: BackgroundTasks, file: UploadFile=File(...), year: str | None = Form(None),
                       staff_name: str = Form('', max_length=100),
@@ -421,10 +484,25 @@ async def lookup(file_id: UUID,body: Verification,background_tasks: BackgroundTa
 
 @app.get('/api/files/{file_id}/rows')
 def saved_rows(file_id: UUID, offset: int=Query(0,ge=0,le=MAX_ROWS),
-               view: Literal['saved','complete','all']='saved',
+               view: Literal['saved','complete','all','invalid','error']='saved',
+               q: str = Query('', max_length=160),
                session=Depends(authenticated),store=Depends(get_store)):
-    rows=store.rows(file_id,offset,51,view=view)
+    rows=store.rows(file_id,offset,51,view=view,search=q)
     return {'rows':rows[:50], 'has_more':len(rows)>50, 'offset':offset}
+
+
+@app.post('/api/files/{file_id}/items/{item_id}/retry')
+def retry_item(file_id: UUID, item_id: UUID, session=Depends(authenticated), store=Depends(get_store)):
+    retried = store.retry_items(file_id, item_id=item_id)
+    if not retried:
+        raise HTTPException(409, 'Only invalid or error rows can be retried.')
+    return {'retried': retried, 'file': store.get_file(file_id)}
+
+
+@app.post('/api/admin/files/{file_id}/retry')
+def retry_all_items(file_id: UUID, session=Depends(admin_session), store=Depends(get_store)):
+    retried = store.retry_items(file_id)
+    return {'retried': retried, 'file': store.get_file(file_id)}
 
 
 @app.get('/api/admin/files/{file_id}/rows')
