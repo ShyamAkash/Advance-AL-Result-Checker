@@ -80,9 +80,28 @@ def required_fields(data):
     return TEMPLATE_RESULTS if 'Index Number' in data else COLUMNS[1:]
 
 
+def _is_empty_official_result(data):
+    """Official service returned candidate info with '-' placeholders and no subject results."""
+    return (
+        bool(data.get('Student Name'))
+        and bool(data.get('Index Number'))
+        and data.get('Subject Stream') == '-'
+        and data.get('District Rank') == '-'
+        and data.get('Island Rank') == '-'
+        and data.get('Z-Score') == '-'
+        and not data.get('ICT Grade')
+        and not data.get('Mark 1')
+        and not data.get('Mark 2')
+    )
+
+
 def data_status(data):
     fields = required_fields(data)
-    if (streams.no_ict(data) and data.get('Subject Stream')) or all(data.get(column) for column in fields):
+    if (
+        (streams.no_ict(data) and data.get('Subject Stream'))
+        or _is_empty_official_result(data)
+        or all(data.get(column) for column in fields)
+    ):
         return 'complete'
     progress = streams.RESULT_FIELDS if 'Subject 1' in data else fields
     # A supplied district is roster data, not a saved exam result.
@@ -160,6 +179,19 @@ class PostgresStore(MonitoringStore):
             with self.connect() as conn:
                 conn.execute('SELECT pg_advisory_xact_lock(7639041202671)')
                 conn.execute(SCHEMA, prepare=False)
+                conn.execute("""UPDATE result_items
+                    SET status='complete', note='No subjects returned',
+                        lease_owner=NULL, lease_token=NULL, lease_until=NULL
+                    WHERE status='partial'
+                      AND COALESCE(data->>'Student Name', '') <> ''
+                      AND COALESCE(data->>'Index Number', '') <> ''
+                      AND data->>'Subject Stream' = '-'
+                      AND data->>'District Rank' = '-'
+                      AND data->>'Island Rank' = '-'
+                      AND data->>'Z-Score' = '-'
+                      AND COALESCE(data->>'ICT Grade', '') = ''
+                      AND COALESCE(data->>'Mark 1', '') = ''
+                      AND COALESCE(data->>'Mark 2', '') = ''""")
             self._initialized = True
 
     @contextmanager
@@ -549,7 +581,7 @@ class PostgresStore(MonitoringStore):
             fields = required_fields(data)
             note = 'Invalid NIC.' if invalid else error or ('Missing: ' + ', '.join(c for c in fields if not data[c]) if status=='partial' else '')
             if status == 'complete':
-                note = data.get('Result Note', '')
+                note = data.get('Result Note', '') or ('No subjects returned' if _is_empty_official_result(data) else '')
             updated = conn.execute('''UPDATE result_items SET data=%s,status=%s,note=%s,attempts=attempts+1,
                 lease_owner=NULL,lease_token=NULL,lease_until=NULL,
                 next_attempt_at=clock_timestamp()+(%s * interval '1 second'),updated_at=clock_timestamp()
