@@ -4,7 +4,7 @@ const workerId=crypto.randomUUID();
 let config,role=null,fileId=null,fileInfo=null,current=null,token='',widgetId=null,widgetLoading=false;
 let busy=false,healthy=true,offset=0,polling=false,renewing=false,nextRenewAt=0,timer=null,noticeTimer;
 let listView='active',rowView='saved',dataOnly=false,rowsRequest=0,filesRequest=0;
-let filesKey='',rowsKey='',rowsQuery='',filesSearch='',filesYear='',cachedFiles=[],rowsSearchTimer=null;
+let filesKey='',rowsKey='',rowsQuery='',filesSearch='',filesYear='',cachedFiles=[],rowsSearchTimer=null,pendingContinueFileId=null;
 let staffName='';
 let superView=false,nextPresenceAt=0,presenceBusy=false,connectionsKey='';
 let nonecapConfig={enabled:false,user_keys_allowed:false,common_key_allowed:false,common_key_configured:false,has_own_key:false,nonecap_enabled:false,nonecap_user_keys_allowed:false,nonecap_common_key_allowed:false},autoSolving=false,autoSolveAll=false;
@@ -123,7 +123,12 @@ async function loadFiles(){
   }
   row.append(status);
   const actions=cell('');actions.className='file-actions';
-  if(file.remaining)actions.append(action('Continue',()=>openFile(file.id),true));
+  if(file.remaining){
+   actions.append(action('Continue',()=>openFile(file.id),true));
+   if(typeof nonecapConfig==='object'&&nonecapConfig?.enabled&&nonecapConfig?.user_keys_allowed){
+    actions.append(action('Key & Continue',()=>openNonecapKeyDialog(file.id,file.name)));
+   }
+  }
   actions.append(action('Data',()=>openFile(file.id,true)),action('Download Excel ↓',()=>download('/api/files/'+file.id+'/excel',file.name)));
   if(manager()&&((file.invalid||0)+(file.errors||0)>0))actions.append(action('Retry invalid',async()=>{try{const res=await(await api('/api/admin/files/'+file.id+'/retry',post({}))).json();filesKey='';await loadFiles();notify('Queued '+res.retried+' row'+(res.retried===1?'':'s')+' for retry.');}catch(error){notify(error.message,true);}}));
   if(manager()&&(!file.excel_synced||file.onedrive_synced===false))actions.append(action('Sync',async()=>{try{await api('/api/admin/files/'+file.id+'/sync',post({}));await loadFiles();}catch(error){notify(error.message,true);}}));
@@ -476,8 +481,19 @@ $('files-year').addEventListener('change',()=>{filesYear=$('files-year').value;f
 $('back').addEventListener('click',async()=>{if(busy)return;await release();fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;history.replaceState({},'',home());$('work-view').hidden=true;$('files-view').hidden=false;await refresh();sendPresence(true);});
 $('active-files').addEventListener('click',()=>setListView('active'));$('completed-files').addEventListener('click',()=>setListView('completed'));
 $('next').addEventListener('click',()=>claim());$('skip').addEventListener('click',skipItem);$('fetch-inline').addEventListener('click',()=>fetchResult(token));
-function openNonecapKeyDialog(){for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}const suffix=nonecapConfig.has_own_key&&nonecapConfig.key_suffix?' (current tab key ends in …'+nonecapConfig.key_suffix+')':'';const commonWarn=nonecapConfig.is_common_key?' Note: this matches the common key, so concurrent files are blocked.':'';$('nonecap-key-hint').textContent=(nonecapConfig.common_key_allowed?'Enter your API key for this tab, or remove it to use the common key.':'Enter your own NoneCap API key for this tab (common key is disabled).')+suffix+commonWarn;$('remove-nonecap-key').hidden=!nonecapConfig.has_own_key;$('nonecap-key-dialog').showModal();}
-$('auto-solve').addEventListener('click',()=>{autoSolveAll=false;doAutoSolve();});$('auto-solve-5').addEventListener('click',()=>{autoSolveAll=false;doAutoSolveBatch(false);});$('auto-solve-all').addEventListener('click',()=>{if(autoSolveAll){stopRequested=true;autoSolveAll=false;autoSolveMessage('Stopping after current batch finishes...');renderControls();return;}if(!window.confirm('Auto-solve all remaining NICs (5 at a time)? This will use API credits.'))return;doAutoSolveBatch(true);});$('nonecap-key-btn').addEventListener('click',openNonecapKeyDialog);$('nav-nonecap-key-btn').addEventListener('click',openNonecapKeyDialog);
+function openNonecapKeyDialog(targetFileId=null,targetFileName=''){
+ pendingContinueFileId=(typeof targetFileId==='string'&&targetFileId)?targetFileId:null;
+ for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}
+ const suffix=nonecapConfig.has_own_key&&nonecapConfig.key_suffix?' (current tab key ends in …'+nonecapConfig.key_suffix+')':'';
+ const commonWarn=nonecapConfig.is_common_key?' Note: this matches the common key, so concurrent files are blocked.':'';
+ const prefix=pendingContinueFileId?'Set a dedicated API key for "'+(targetFileName||'this file')+'" in this tab and continue. ':'';
+ $('nonecap-key-hint').textContent=prefix+(nonecapConfig.common_key_allowed?'Enter your API key for this tab, or remove it to use the common key.':'Enter your own NoneCap API key for this tab (common key is disabled).')+suffix+commonWarn;
+ const submitBtn=$('nonecap-key-form')?.querySelector('button[type=submit]');
+ if(submitBtn)submitBtn.textContent=pendingContinueFileId?'Save & Continue':'Save';
+ $('remove-nonecap-key').hidden=!nonecapConfig.has_own_key;
+ $('nonecap-key-dialog').showModal();
+}
+$('auto-solve').addEventListener('click',()=>{autoSolveAll=false;doAutoSolve();});$('auto-solve-5').addEventListener('click',()=>{autoSolveAll=false;doAutoSolveBatch(false);});$('auto-solve-all').addEventListener('click',()=>{if(autoSolveAll){stopRequested=true;autoSolveAll=false;autoSolveMessage('Stopping after current batch finishes...');renderControls();return;}if(!window.confirm('Auto-solve all remaining NICs (5 at a time)? This will use API credits.'))return;doAutoSolveBatch(true);});$('nonecap-key-btn').addEventListener('click',()=>openNonecapKeyDialog());$('nav-nonecap-key-btn').addEventListener('click',()=>openNonecapKeyDialog());
 $('download-results').addEventListener('click',()=>download('/api/files/'+fileId+'/excel',fileInfo.name));
 $('rows-view').addEventListener('change',()=>{rowView=$('rows-view').value;offset=0;loadRows().catch(error=>notify(error.message,true));});
 $('previous-page').addEventListener('click',()=>{offset=Math.max(0,offset-50);loadRows().catch(error=>notify(error.message,true));});$('next-page').addEventListener('click',()=>{offset+=50;loadRows().catch(error=>notify(error.message,true));});
@@ -566,7 +582,7 @@ $('drive-connect-form').addEventListener('submit',async event=>{
  finally{driveConnecting=false;renderDriveSetup(driveSetup);}
 });
 $('onedrive-form').addEventListener('submit',async event=>{event.preventDefault();const button=$('link-workbook');button.disabled=true;try{await api('/api/superadmin/onedrive/files',post({connection_id:$('microsoft-account').value,url:$('onedrive-link').value,year:$('onedrive-year').value}));$('onedrive-link').value='';await loadDashboard();notify('Workbook added.');}catch(error){notify(error.message,true);}finally{button.disabled=false;}});
-$('close-nonecap-key').addEventListener('click',()=>$('nonecap-key-dialog').close());
-$('nonecap-key-form').addEventListener('submit',async event=>{event.preventDefault();const key=$('nonecap-key-input').value.trim();if(!key){notify('Enter an API key.',true);return;}try{const res=await(await api('/api/nonecap/key',{...post({api_key:key,worker_id:workerId}),method:'PUT'})).json();$('nonecap-key-input').value='';$('nonecap-key-dialog').close();nonecapConfig.has_own_key=true;nonecapConfig.is_common_key=!!res.is_common_key;nonecapConfig.key_suffix=res.key_suffix||'';notify(res.is_common_key?'Saved, but this matches the common key (concurrent files need a different personal key).':'API key saved for this tab'+(res.key_suffix?' (…'+res.key_suffix+')':'')+'.',!!res.is_common_key);renderNonecap();}catch(error){$('nonecap-key-hint').textContent=error.message;}});
+$('close-nonecap-key').addEventListener('click',()=>{pendingContinueFileId=null;$('nonecap-key-dialog').close();});
+$('nonecap-key-form').addEventListener('submit',async event=>{event.preventDefault();const key=$('nonecap-key-input').value.trim();if(!key){notify('Enter an API key.',true);return;}try{const res=await(await api('/api/nonecap/key',{...post({api_key:key,worker_id:workerId}),method:'PUT'})).json();$('nonecap-key-input').value='';$('nonecap-key-dialog').close();nonecapConfig.has_own_key=true;nonecapConfig.is_common_key=!!res.is_common_key;nonecapConfig.key_suffix=res.key_suffix||'';const nextFile=pendingContinueFileId;pendingContinueFileId=null;notify(res.is_common_key?'Saved, but this matches the common key (concurrent files need a different personal key).':'API key saved for this tab'+(res.key_suffix?' (…'+res.key_suffix+')':'')+'.',!!res.is_common_key);renderNonecap();if(nextFile)await openFile(nextFile);}catch(error){$('nonecap-key-hint').textContent=error.message;}});
 $('remove-nonecap-key').addEventListener('click',async()=>{try{await api('/api/nonecap/key?worker_id='+encodeURIComponent(workerId),{method:'DELETE'});clearSavedApiKey();$('nonecap-key-input').value='';$('nonecap-key-dialog').close();nonecapConfig.has_own_key=false;nonecapConfig.is_common_key=false;nonecapConfig.key_suffix='';notify(nonecapConfig.common_key_allowed?'Using common API key.':'API key removed for this tab.');renderNonecap();}catch(error){$('nonecap-key-hint').textContent=error.message;}});
 (async()=>{clearSavedApiKey();try{config=await(await fetch('/api/config')).json();if(config.role)await startApp();else{showLogin();if(!config.auth_configured)$('login-error').textContent='Set APP_PASSWORD and ADMIN_PASSWORD.';}}catch(error){showLogin();$('login-error').textContent=error.message||'Unavailable.';}})();
