@@ -15,13 +15,50 @@ CREATE TABLE IF NOT EXISTS result_files (
 -- Adding the column backfills TRUE once; reruns preserve headerless uploads.
 ALTER TABLE result_files ADD COLUMN IF NOT EXISTS has_title_row BOOLEAN NOT NULL DEFAULT TRUE;
 
--- A single expiring reservation covers the gaps between row assignments.
+-- Each file can have one active run, and each API key can run only one file at a time.
 CREATE TABLE IF NOT EXISTS result_active_run (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    file_id UUID NOT NULL REFERENCES result_files(id) ON DELETE CASCADE,
+    file_id UUID PRIMARY KEY REFERENCES result_files(id) ON DELETE CASCADE,
     worker TEXT NOT NULL,
+    key_hash TEXT,
     expires_at TIMESTAMPTZ NOT NULL
 );
+-- Legacy writers use ON CONFLICT (id). New reservations leave id null.
+-- Restore the column too if a previous preview already removed it.
+ALTER TABLE result_active_run ADD COLUMN IF NOT EXISTS id INTEGER CHECK (id = 1);
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'result_active_run'
+          AND column_name = 'id'
+          AND is_nullable = 'NO'
+    ) THEN
+        ALTER TABLE result_active_run DROP CONSTRAINT result_active_run_pkey;
+        ALTER TABLE result_active_run ALTER COLUMN id DROP NOT NULL;
+        ALTER TABLE result_active_run ADD PRIMARY KEY (file_id);
+    END IF;
+END $$;
+ALTER TABLE result_active_run ADD COLUMN IF NOT EXISTS key_hash TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS result_active_run_legacy_id ON result_active_run(id);
+CREATE UNIQUE INDEX IF NOT EXISTS result_active_run_worker ON result_active_run(worker);
+CREATE UNIQUE INDEX IF NOT EXISTS result_active_run_key_hash
+    ON result_active_run(key_hash) WHERE key_hash IS NOT NULL;
+
+-- During rollback a legacy INSERT must return no row (busy) while newer
+-- reservations exist, even between assignments. Serialize with _reserve_run.
+CREATE OR REPLACE FUNCTION guard_legacy_result_run() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(7639041202672);
+    DELETE FROM result_active_run WHERE id IS NULL AND expires_at <= clock_timestamp();
+    IF EXISTS (SELECT 1 FROM result_active_run WHERE id IS NULL) THEN
+        RETURN NULL;
+    END IF;
+    RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS guard_legacy_result_run ON result_active_run;
+CREATE TRIGGER guard_legacy_result_run BEFORE INSERT ON result_active_run
+    FOR EACH ROW WHEN (NEW.id = 1) EXECUTE FUNCTION guard_legacy_result_run();
 
 CREATE TABLE IF NOT EXISTS result_items (
     id UUID PRIMARY KEY,

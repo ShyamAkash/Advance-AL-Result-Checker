@@ -28,7 +28,7 @@ from web.core import COLUMNS, MAX_ROWS, MAX_UPLOAD_BYTES, SUBJECT, update_workbo
 from web.official import OfficialError, OfficialTimeout, fetch_official
 from web.nonecap import solve_nonecap, NonecapError
 from web import rclone_drive as onedrive
-from web.store import LeaseLost, MissingFile, PostgresStore, RunBusy, StorageNotConfigured
+from web.store import LeaseLost, MissingFile, PostgresStore, RunBusy, StorageNotConfigured, api_key_fingerprint
 
 ROOT = Path(__file__).parent
 MANUAL_LOOKUP_TIMEOUT_SECONDS = 25
@@ -129,9 +129,10 @@ async def missing_file(request, exc):
 
 @app.exception_handler(RunBusy)
 async def run_busy(request, exc):
+    error_kind = 'key_busy' if getattr(exc, 'reason', None) == 'key_busy' else 'run_busy'
     return JSONResponse(status_code=409, content={
-        'error_kind': 'run_busy',
-        'detail': 'A file is already running. Wait for it to finish or stop before starting another run.',
+        'error_kind': error_kind,
+        'detail': getattr(exc, 'message', None) or 'This file is already running. Wait for it to finish or stop before starting another run.',
     })
 
 
@@ -349,8 +350,10 @@ class Verification(Assignment):
 
 
 @app.post('/api/files/{file_id}/claim')
-def claim(file_id: UUID, body: Worker, session=Depends(authenticated),store=Depends(get_store)):
-    return {'item':store.claim(file_id,owner(session,body.worker_id))}
+def claim(file_id: UUID, body: Worker, session=Depends(authenticated), store=Depends(get_store)):
+    key_hash = resolve_own_key_hash(session, store)
+    kwargs = {'key_hash': key_hash} if key_hash else {}
+    return {'item': store.claim(file_id, owner(session, body.worker_id), **kwargs)}
 
 
 @app.post('/api/files/{file_id}/stop')
@@ -518,6 +521,19 @@ def delete_nonecap_key(session=Depends(authenticated), store=Depends(get_store))
     return {'ok': True}
 
 
+def resolve_own_key_hash(session, store):
+    settings = store.get_nonecap_settings()
+    if not isinstance(settings, dict):
+        return None
+    is_superadmin = session['role'] == 'superadmin'
+    if not is_superadmin and (not settings.get('nonecap_enabled') or not settings.get('nonecap_user_keys_allowed')):
+        return None
+    api_key = store.get_nonecap_key(session['sid'])
+    if not isinstance(api_key, str) or not api_key.strip():
+        return None
+    return api_key_fingerprint(api_key)
+
+
 def resolve_nonecap_api_key(session, settings, store):
     is_superadmin = session['role'] == 'superadmin'
     if not is_superadmin and not settings.get('nonecap_enabled'):
@@ -552,8 +568,9 @@ async def auto_solve(file_id: UUID, body: AutoSolve, background_tasks: Backgroun
                      store=Depends(get_store), blobs=Depends(get_blobs)):
     settings = await run_in_threadpool(store.get_nonecap_settings)
     api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store)
+    key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
-    assigned = await run_in_threadpool(store.lease, file_id, body.item_id, actor, body.lease_token)
+    assigned = await run_in_threadpool(store.lease, file_id, body.item_id, actor, body.lease_token, key_hash=key_hash)
     file = await run_in_threadpool(store.get_file, file_id)
     try:
         result = await solve_nonecap(assigned['nic'], api_key, file['exam_year'])
@@ -592,10 +609,11 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
         raise HTTPException(422, 'Provide both item_id and lease_token.')
     settings = await run_in_threadpool(store.get_nonecap_settings)
     api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store)
+    key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
     items = await run_in_threadpool(
         store.claim_batch, file_id, actor, body.count,
-        item_id=body.item_id, lease_token=body.lease_token,
+        item_id=body.item_id, lease_token=body.lease_token, key_hash=key_hash,
     )
     file = await run_in_threadpool(store.get_file, file_id)
     if not items:
