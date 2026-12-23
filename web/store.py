@@ -329,11 +329,18 @@ class PostgresStore(MonitoringStore):
             if api_key_fingerprint(saved) != key_hash:
                 raise RunBusy('Your API key changed. Reopen the file.', reason='key_busy')
 
-        # Treat common hashes written by an earlier deployment as exclusive too.
-        if conn.execute('''SELECT 1 FROM result_active_run WHERE file_id<>%s
-                AND (key_hash IS NULL OR %s::text IS NULL OR key_hash=%s OR key_hash=%s)
-                LIMIT 1''', (file_id, key_hash, key_hash, common)).fetchone():
-            raise RunBusy('Running multiple files requires a different personal API key for each file.',
+        # Allow the common key alongside distinct personal keys, while blocking
+        # two files from using the same key (including two common-key runs).
+        if key_hash is None:
+            conflict = conn.execute('''SELECT 1 FROM result_active_run WHERE file_id<>%s
+                    AND (key_hash IS NULL OR key_hash=%s)
+                    LIMIT 1''', (file_id, common)).fetchone()
+        else:
+            conflict = conn.execute('''SELECT 1 FROM result_active_run WHERE file_id<>%s
+                    AND key_hash=%s
+                    LIMIT 1''', (file_id, key_hash)).fetchone()
+        if conflict:
+            raise RunBusy('This API key is already running another file. Use a different API key.',
                           reason='key_busy')
         if conn.execute('''SELECT 1 FROM result_items i WHERE i.file_id<>%s
                 AND i.lease_owner IS NOT NULL AND i.lease_until>clock_timestamp()
