@@ -74,7 +74,7 @@ function renderProgress(){
  if(!fileInfo)return;
  $('file-name').textContent=fileInfo.name;$('progress').textContent=fileInfo.done+' / '+fileInfo.total;
  $('progress-bar').style.width=(fileInfo.total?100*fileInfo.done/fileInfo.total:0)+'%';
- $('data-progress').textContent='Completed '+(fileInfo.complete||0)+' · Partial '+(fileInfo.partial||0)+' · Invalid '+(fileInfo.invalid||0)+' · Remaining '+fileInfo.remaining;
+ $('data-progress').textContent='Completed '+(fileInfo.complete||0)+' · Partial '+(fileInfo.partial||0)+' · Invalid '+(fileInfo.invalid||0)+(fileInfo.errors?' · Errors '+fileInfo.errors:'')+' · Remaining '+fileInfo.remaining;
  $('check-panel').hidden=dataOnly||fileInfo.remaining===0;$('data-title').textContent=dataOnly?'Results':'Current data';
  $('rows-view').value=rowView;const retryCount=(fileInfo.invalid||0)+(fileInfo.errors||0);$('retry-all-invalid').hidden=!manager()||retryCount===0;$('retry-all-invalid').textContent='Retry invalid/errors ('+retryCount+')';renderControls();
 }
@@ -107,6 +107,14 @@ async function loadFiles(){
  $('files-body').replaceChildren(...files.map(file=>{
   const row=document.createElement('tr'),name=cell(file.name);name.title=file.name;row.append(name,cell(file.done+' / '+file.total));
   const status=cell(''),label=document.createElement('span');label.className='status '+file.status;label.textContent=statusLabel(file.status);status.append(label);
+  if(file.remaining>0&&((file.partial||0)+(file.errors||0)>0)){
+   const parts=[];
+   if(file.partial)parts.push(file.partial+' partial');
+   if(file.errors)parts.push(file.errors+' error'+(file.errors===1?'':'s'));
+   const detail=document.createElement('span');detail.className='sync-pending';
+   detail.textContent=parts.join(' · ');
+   status.append(detail);
+  }
   if(manager()&&(!file.excel_synced||file.onedrive_synced===false)){
    const pending=document.createElement('span');pending.className='sync-pending';
    if(file.onedrive_retry_at)pending.textContent='OneDrive locked · Close workbook in Excel';

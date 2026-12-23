@@ -243,6 +243,8 @@ class PostgresStore(MonitoringStore):
             filters = {
                 'all': '',
                 'complete': " AND status='complete'",
+                'partial': " AND status='partial'",
+                'pending': " AND status='pending'",
                 'invalid': " AND status='invalid'",
                 'error': " AND status='error'",
                 'saved': """ AND EXISTS (

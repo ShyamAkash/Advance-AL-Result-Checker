@@ -486,7 +486,7 @@ async def lookup(file_id: UUID,body: Verification,background_tasks: BackgroundTa
 
 @app.get('/api/files/{file_id}/rows')
 def saved_rows(file_id: UUID, offset: int=Query(0,ge=0,le=MAX_ROWS),
-               view: Literal['saved','complete','all','invalid','error']='saved',
+               view: Literal['saved','complete','partial','pending','all','invalid','error']='saved',
                q: str = Query('', max_length=160),
                session=Depends(authenticated),store=Depends(get_store)):
     rows=store.rows(file_id,offset,51,view=view,search=q)
