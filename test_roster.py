@@ -48,7 +48,7 @@ class RosterTests(unittest.TestCase):
     def test_missing_nics_keep_separate_database_records(self):
         records = import_workbook(workbook([HEADERS, DETAILS, ['Second', *DETAILS[1:]]])).records
         store = PostgresStore()
-        with patch.object(store, 'transaction') as txn, patch.object(store, 'get_file'):
+        with patch.object(store, 'transaction') as txn, patch('web.store.public_file'):
             conn = txn.return_value.__enter__.return_value
             store.create_file('file', 'roster.xlsx', '2025', {'url':'url', 'pathname':'path'}, records)
         calls = conn.cursor.return_value.__enter__.return_value.executemany.call_args_list

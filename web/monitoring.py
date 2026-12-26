@@ -12,14 +12,20 @@ class MonitoringStore:
             conn.execute('DELETE FROM result_microsoft_flows WHERE expires_at<now()')
             conn.execute('''DELETE FROM result_nonecap_keys k USING result_sessions s
                 WHERE k.sid=s.sid AND (s.signed_out OR s.expires_at<=now())''')
+            conn.execute('''DELETE FROM result_nonecap_worker_keys k USING result_sessions s
+                WHERE k.sid=s.sid AND (s.signed_out OR s.expires_at<=now())''')
 
     def presence(self, sid, role, expiry, worker_id, file_id, page, visible, agent='', leaving=False):
-        self.record_session(sid,role,expiry,agent)
+        # Refresh presence without opening another connection and running
+        # global credential/session cleanup on every heartbeat.
         with self.transaction() as conn:
-            session=conn.execute('SELECT signed_out FROM result_sessions WHERE sid=%s FOR UPDATE',(sid,)).fetchone()
-            if session['signed_out']:
+            session = conn.execute('''INSERT INTO result_sessions(sid,role,expires_at,agent)
+                VALUES (%s,%s,to_timestamp(%s),%s)
+                ON CONFLICT(sid) DO UPDATE SET last_seen=now()
+                WHERE NOT result_sessions.signed_out AND result_sessions.expires_at>now()
+                RETURNING sid''',(sid,role,expiry,agent[:300])).fetchone()
+            if not session:
                 return False
-            conn.execute('UPDATE result_sessions SET last_seen=now() WHERE sid=%s',(sid,))
             if leaving:
                 conn.execute('DELETE FROM result_presence WHERE sid=%s AND worker_id=%s',(sid,worker_id))
                 return True
@@ -41,6 +47,7 @@ class MonitoringStore:
             conn.execute('DELETE FROM result_presence WHERE sid=%s',(sid,))
             conn.execute('DELETE FROM result_microsoft_flows WHERE sid=%s',(sid,))
             conn.execute('DELETE FROM result_nonecap_keys WHERE sid=%s',(sid,))
+            conn.execute('DELETE FROM result_nonecap_worker_keys WHERE sid=%s',(sid,))
 
     def dashboard(self):
         with self.transaction(snapshot=True) as conn:

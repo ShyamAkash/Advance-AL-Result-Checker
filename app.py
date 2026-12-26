@@ -18,7 +18,7 @@ import psycopg
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictBool, field_validator
+from pydantic import BaseModel, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from web import csv_results, reports, history, cleanup
@@ -235,7 +235,7 @@ def workbook_type(name):
 
 
 def publish_snapshot(store, blobs, file_id):
-    with store.workbook_update(file_id) as (file, records, conn):
+    with store.workbook_update(file_id, for_blob=True) as (file, records, conn):
         if file.get('blob_removed_at'):
             return True
         # Existing deployments may still point at a generated result snapshot.
@@ -305,9 +305,10 @@ async def preview_upload(file: UploadFile=File(...), session=Depends(admin_sessi
     seen = set()
     for record in imported.records:
         nic = record.get('NIC', '')
-        if nic in seen and valid_nic(nic):
+        if nic and nic in seen:
             continue
-        seen.add(nic)
+        if nic:
+            seen.add(nic)
         if record.get('_invalid') or not valid_nic(nic):
             invalid += 1
             if len(invalid_preview) < 10:
@@ -323,18 +324,18 @@ async def preview_upload(file: UploadFile=File(...), session=Depends(admin_sessi
     return {
         'filename': name,
         'format': fmt,
-        'total': len(seen),
+        'total': complete + partial + pending + invalid,
         'complete': complete,
         'partial': partial,
         'pending': pending,
         'invalid': invalid,
         'invalid_preview': invalid_preview,
+        'missing_rows': imported.missing_rows,
     }
 
 
 @app.post('/api/admin/files')
 async def upload_file(tasks: BackgroundTasks, file: UploadFile=File(...), year: str | None = Form(None),
-                      staff_name: str = Form('', max_length=100),
                       session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
     name=(file.filename or 'input.xlsx').replace('\\','/').split('/')[-1][:200]
     extension=Path(name).suffix.lower()
@@ -346,7 +347,6 @@ async def upload_file(tasks: BackgroundTasks, file: UploadFile=File(...), year: 
         raise HTTPException(400, 'Invalid year.')
     content=await file.read(MAX_UPLOAD_BYTES+1)
     try:
-        staff_name = reports.staff_name(staff_name) if staff_name.strip() else None
         if extension == '.csv':
             imported = await run_in_threadpool(csv_results.read_ids, content)
             name = name[:-4] + '.xlsx'
@@ -366,15 +366,14 @@ async def upload_file(tasks: BackgroundTasks, file: UploadFile=File(...), year: 
     except Exception:
         raise HTTPException(503,'Could not save upload to Blob.') from None
     try:
-        result=await run_in_threadpool(store.create_file,file_id,name,year,source,imported.records,has_title_row=imported.has_title_row,
-                                         **({'staff_name':staff_name} if staff_name else {}))
+        result=await run_in_threadpool(store.create_file,file_id,name,year,source,imported.records,has_title_row=imported.has_title_row)
     except Exception:
         try: await run_in_threadpool(blobs.delete,source['pathname'])
         except Exception: pass
         raise
     tasks.add_task(cleanup.schedule,file_id)
     synced=await run_in_threadpool(try_snapshot,store,blobs,file_id)
-    return {**result,'excel_synced':synced}
+    return {**result,'excel_synced':synced,'missing_rows':imported.missing_rows}
 
 
 class DeleteFile(BaseModel):
@@ -396,19 +395,20 @@ def restore_file(file_id: UUID,session=Depends(superadmin_session),store=Depends
     return {'ok':True}
 
 
+@app.delete('/api/superadmin/files/{file_id}/permanent')
+def purge_file(file_id: UUID, body: DeleteFile, session=Depends(superadmin_session),
+               store=Depends(get_store), blobs=Depends(get_blobs)):
+    if not body.confirmed:
+        raise HTTPException(400, 'Confirm permanent deletion.')
+    try:
+        history.purge(store, blobs, file_id)
+    except history.CleanupFailed:
+        raise HTTPException(503, 'Storage cleanup failed. File kept in the recycle bin.') from None
+    return {'ok': True}
+
+
 class Worker(BaseModel):
     worker_id: UUID
-
-
-class RunStart(Worker):
-    staff_name: str | None = Field(default=None, max_length=100)
-
-    @field_validator('staff_name')
-    @classmethod
-    def validate_name(cls, value):
-        if value is None or not value.strip():
-            return None
-        return reports.staff_name(value)
 
 
 class Assignment(Worker):
@@ -421,11 +421,11 @@ class Verification(Assignment):
 
 
 @app.post('/api/files/{file_id}/claim')
-def claim(file_id: UUID, body: RunStart, tasks: BackgroundTasks, session=Depends(authenticated),
+def claim(file_id: UUID, body: Worker, tasks: BackgroundTasks, session=Depends(authenticated),
           store=Depends(get_store), blobs=Depends(get_blobs)):
     key_hash = resolve_own_key_hash(session, store, worker_id=str(body.worker_id))
     kwargs = {'key_hash': key_hash} if key_hash else {}
-    item=store.claim(file_id, owner(session, body.worker_id), staff_name=body.staff_name, **kwargs)
+    item=store.claim(file_id, owner(session, body.worker_id), **kwargs)
     if item is None:
         file=store.get_file(file_id)
         if file.get('reused'):
@@ -486,7 +486,7 @@ async def lookup(file_id: UUID,body: Verification,background_tasks: BackgroundTa
 
 @app.get('/api/files/{file_id}/rows')
 def saved_rows(file_id: UUID, offset: int=Query(0,ge=0,le=MAX_ROWS),
-               view: Literal['saved','complete','partial','pending','all','invalid','error']='saved',
+               view: Literal['saved','complete','partial','pending','all','invalid','error','review']='saved',
                q: str = Query('', max_length=160),
                session=Depends(authenticated),store=Depends(get_store)):
     rows=store.rows(file_id,offset,51,view=view,search=q)
@@ -497,7 +497,7 @@ def saved_rows(file_id: UUID, offset: int=Query(0,ge=0,le=MAX_ROWS),
 def retry_item(file_id: UUID, item_id: UUID, session=Depends(authenticated), store=Depends(get_store)):
     retried = store.retry_items(file_id, item_id=item_id)
     if not retried:
-        raise HTTPException(409, 'Only invalid or error rows can be retried.')
+        raise HTTPException(409, 'Retry requires an idle invalid or review row with a correctly formatted NIC.')
     return {'retried': retried, 'file': store.get_file(file_id)}
 
 
@@ -512,14 +512,14 @@ def file_rows(file_id: UUID,offset:int=0,session=Depends(admin_session),store=De
     return {'rows':store.rows(file_id,max(0,offset),50)}
 
 
-def reconstructed(store,file_id):
-    file,records=store.snapshot(file_id)
+def reconstructed(store,file_id, snapshot=None):
+    file,records=snapshot or store.snapshot(file_id)
     content=csv_results.render(records,report=True)
     name=Path(file['name']).stem+'.xlsx'
     history.audit(store,'Download rebuilt',[file_id])
     return StreamingResponse(io.BytesIO(content),media_type=XLSX_TYPE,
         headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(name,safe=''),
-                 'X-Excel-Synced':'true','X-Reconstructed':'true'})
+                 'X-Excel-Synced':str(bool(file.get('blob_removed_at'))).lower(),'X-Reconstructed':'true'})
 
 
 @app.get('/api/files/{file_id}/excel')
@@ -539,8 +539,11 @@ def download_excel(file_id: UUID,session=Depends(authenticated),store=Depends(ge
                 _, records = store.snapshot(file_id)
                 content = update_workbook(content, records, has_title_row=file['has_title_row'])
     except Exception:
-        if store.metadata(file_id).get('blob_removed_at'):
-            return reconstructed(store,file_id)
+        # A Blob can disappear before its expiry transaction commits. Keep
+        # the saved report downloadable even when the original is offline.
+        snapshot = store.snapshot(file_id)
+        if snapshot[1]:
+            return reconstructed(store, file_id, snapshot)
         raise HTTPException(503,'Workbook unavailable.') from None
     history.audit(store,'Download',[file_id])
     return StreamingResponse(io.BytesIO(content),media_type=workbook_type(file['name']),
@@ -688,7 +691,7 @@ class AutoSolve(Assignment):
     pass
 
 
-class AutoSolveBatch(RunStart):
+class AutoSolveBatch(Worker):
     count: int = Field(default=5, ge=1, le=5)
     item_id: UUID | None = None
     lease_token: UUID | None = None
@@ -748,7 +751,7 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
     actor = owner(session, body.worker_id)
     items = await run_in_threadpool(
         store.claim_batch, file_id, actor, body.count,
-        item_id=body.item_id, lease_token=body.lease_token, key_hash=key_hash, staff_name=body.staff_name,
+        item_id=body.item_id, lease_token=body.lease_token, key_hash=key_hash,
     )
     file = await run_in_threadpool(store.get_file, file_id)
     if not items:
@@ -964,7 +967,7 @@ def link_onedrive_file(body: OneDriveFile,background_tasks: BackgroundTasks,sess
     background_tasks.add_task(cleanup.schedule,file_id)
     synced=try_snapshot(store,blobs,file_id)
     background_tasks.add_task(onedrive.sync, store, file_id)
-    return {**result,'excel_synced':synced}
+    return {**result,'excel_synced':synced,'missing_rows':imported.missing_rows}
 
 
 @app.get('/superadmin/data')
@@ -985,12 +988,6 @@ def data_search(body: reports.Filters, session=Depends(superadmin_session), stor
 @app.post('/api/superadmin/data/export')
 def data_export(body: reports.Filters, session=Depends(superadmin_session), store=Depends(get_store)):
     return reports.export(store, body)
-
-
-@app.post('/api/superadmin/files/{file_id}/staff')
-def assign_staff(file_id: UUID, body: reports.Staff, session=Depends(superadmin_session), store=Depends(get_store)):
-    store.add_staff(file_id, body.name)
-    return {'ok': True}
 
 
 @app.post('/api/superadmin/compare')

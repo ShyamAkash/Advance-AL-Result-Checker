@@ -1,6 +1,6 @@
 # Results
 
-A minimal FastAPI app for shared Sri Lankan A/L ICT result checking. Admins upload files; users complete unfinished files.
+A FastAPI app for Sri Lankan A/L ICT results. One operator can manage files and review saved records. User, admin and superadmin access remain separate.
 
 ## setup
 
@@ -31,6 +31,8 @@ The required Neon and Blob credentials were not available in the implementation 
 
 ## Input and migration
 
+Select or drop one or more CSV, XLSX or XLSM files. The selected exam year applies to the entire selection. Each file has its own preview and upload request. The summary identifies failures and any nonempty rows with missing IDs in CSV or column A lists. Check the file list before repeating an unconfirmed upload.
+
 For a roster CSV, keep the header row. The importer reads only `id_number` and `district`, even if the columns move. It ignores the internal `id`, names, contact details and all other fields. Student names come from exam results and appear in title case in column B. The supplied district goes in column L, including on invalid ID rows. If the district is blank, the result can supply it.
 
 Simple UTF-8 CSV lists also work with a NIC in column A and an optional district in column B. An ID or NIC heading is optional. Keep leading zeros and avoid scientific notation. Blank IDs are skipped. Repeated NICs use the first nonblank district. The limits are 3 MB and 10,000 student rows.
@@ -50,22 +52,22 @@ An existing completed or partially completed workbook can also be uploaded to ca
 
 Uploads immediately show counts of complete and partial records. Complete records are not offered for checking again; partial records retain every existing nonempty field. A fully processed upload opens in the Completed tab. For a NIC-only workbook, the result fields start blank. The subject is always `INFORMATION & COMMUNICATION TECHNOLOGY` and cannot be edited.
 
-## Shared assignments and progress
+## Files and progress
 
 - Files and results are stored in PostgreSQL. Progress refreshes from the server every two seconds while the page is visible.
-- Each file allows one active tab. Concurrent files require distinct personal API keys saved to the respective sessions. A missing key or the configured common key makes a run exclusive, even if someone pastes the common key into the personal key field. Conflicts return HTTP 409 with `key_busy` or `run_busy`. Downloads remain available.
+- Only one tab can work on a file at a time. A credential cannot be reserved by two files. Server-side checks reject conflicting reservations. Downloads remain available.
 - Stop active work in all tabs of the same login before replacing or removing its key. Back, logout, file deletion and completion release reservations. Stop releases the reservation after the current batch finishes. Disconnected runs expire after five minutes without renewal.
 - PostgreSQL migrates `result_active_run` on startup. The nullable `id` column and unique index preserve compatibility with the previous single-run version. After a rollback, that version can start a file once all newer reservations finish or expire. No manual migration is required.
 - Within that run a transaction claims each NIC with `FOR UPDATE SKIP LOCKED`.
 - Duplicate NIC rows share one work item. Workbook updates preserve the original row positions and duplicate rows; file progress counts distinct NICs.
 - Claims last five minutes and renew every thirty seconds while the client is available. Disconnects eventually free the claim. Expired or replaced lease tokens cannot save results, even if the old client submits late.
-- Skipping releases the assignment and defers it for thirty seconds. Partial results and service errors are deferred for two minutes before retrying. If all remaining NICs are leased or deferred, the page shows `No available NICs.`
+- Skip defers a row for thirty seconds. Imported partial rows remain eligible. Saved partial responses and errors now appear under **Needs review**. Inspect them before confirming a retry. An attempted lookup that times out before its outcome reaches the database cannot be guaranteed to have run exactly once.
 - A partial response merges nonempty fields with previously saved fields; it does not erase values already collected. All six requested result fields must be present for a complete record.
-- Invalid NICs are terminal and remain labelled `Invalid NIC`. File progress counts completed and invalid records as processed. Admins can inspect the invalid rows and upload corrected source data if needed.
+- A malformed ID or explicit NIC rejection counts as invalid. A generic missing result, rate limit or outage does not. Fix malformed IDs in the input before uploading them again.
 - **In progress** lists files that still need work. **Completed** lists fully processed files for all roles. Each file has **Data** and **Download Excel** actions; partial files also have **Continue**.
-- Confirming **Delete** moves the file into the superadmin recycle bin. Its records, mappings and staff history remain in Neon. Active assignments end immediately. Restore makes the file available again. There is no automatic permanent purge of database records.
+- **Delete** moves a file into the recycle bin. A superadmin can restore it or confirm **Delete permanently** in the Database page. Permanent deletion removes the workbook objects, saved rows and file associations. The audit trail and independent copies in other files remain. The original OneDrive workbook is untouched.
 - The Database page lists same-year duplicate NICs and the files containing them. Imports and work assignments reuse compatible completed results from active files in the same year. Existing values and roster districts are preserved. A reused copy records its source file ID. Reused copies do not become independent sources.
-- The audit log records uploads, downloads, exports, staff assignments, deletions, restores, reuse and Blob expiry from deployment onward. A short session label and role identify the login. Shared passwords cannot verify the identity behind a staff name.
+- The audit log records uploads, downloads, exports, deletions, restores, reuse and Blob expiry. A short session label and role identify the login.
 - ICT comparison groups by NIC over two or three consecutive exam years. F, S, C, B and A each advance one step. Net steps compare the first and last selected years. Missing grades and conflicting grades are flagged separately. The comparison export includes all matching pages.
 - **Data** opens a results view without claiming a NIC. Use **Filled**, **Completed** or **All NICs** to filter the table, with pagination for larger files.
 - The CAPTCHA page shows **Current data** below the controls: live completed/partial/invalid/remaining counts plus the file's saved rows. It refreshes every two seconds and immediately after a save. Downloads remain available before the file is complete.
@@ -74,7 +76,7 @@ Uploads immediately show counts of complete and partial records. Complete record
 
 Production uploads use a private Vercel Blob for four hours. A delayed Vercel Queue message requests cleanup. A background sweep on the file list and overview also handles older uploads and retries, including files in the recycle bin. Previews never initiate Blob expiry. Older uploads become eligible based on their original creation time. Delivery or storage failures can delay removal.
 
-Neon retains the file ID, filename, year, staff, original row order, per-file NICs and saved result data. After Blob expiry, downloads rebuild a standard .xlsx report, including the Unassigned sheet when needed. Custom layouts, unrelated columns, macros and embedded objects are not reconstructed. Keep independent originals when those matter. Expiry never removes OneDrive originals.
+Neon retains the file ID, filename, year, original row order, per-file NICs and saved result data. After Blob expiry, downloads rebuild a standard .xlsx report, including the Unassigned sheet when needed. Custom layouts, unrelated columns, macros and embedded objects are not reconstructed. Keep independent originals when those matter. Expiry never removes OneDrive originals.
 
 Until Blob expiry, the app updates the uploaded workbook in place.
 
@@ -82,19 +84,19 @@ In the student roster, the app preserves A through F and patches results in G th
 
 A PostgreSQL per-file row lock serializes Blob updates and their revision bookkeeping so concurrent saves cannot overwrite newer results. The lock covers only saving, never manual CAPTCHA completion. Private Blob reads use Vercel's documented `cache=0` option to read the latest overwrite rather than a stale CDN copy.
 
-A Blob failure does not roll back a saved database result. Admins see `Excel pending` and can select **Sync**. Excel downloads first attempt to sync the stored workbook and retain its uploaded filename and formatting. If the Blob write fails but the workbook can still be read, the download patches that workbook with the latest consistent database results in memory and returns it with `X-Excel-Synced: false`. The stored Blob remains pending for a later retry. If the workbook cannot be read, the app reports that error. All completed data stays in Neon.
+A Blob failure does not roll back a saved database result. Admins see `Excel pending` and can select **Sync**. Excel downloads first attempt to sync the stored workbook and retain its uploaded filename and formatting. If the Blob write fails but the workbook can still be read, the download patches that workbook with the latest consistent database results in memory and returns it with `X-Excel-Synced: false`. The stored Blob remains pending for a later retry. If the original cannot be read, the app builds a standard report from saved rows. All completed data stays in Neon.
 
-## Staff and results database
+## Results database
 
-Continue prompts for a staff member name. Starting work requires a name, including batch starts. Opening Data or downloading a workbook does not. Names are self-reported. The database records each name once per file, ignoring case and extra spaces. New contributors keep earlier names intact. Admins can supply an optional name when uploading completed workbooks.
+Open a file with **Continue** to use manual checking or the existing **Solve all** option when available. **Data** and **Download Excel** do not reserve a student.
 
-Superadmins can open **Database** at `/superadmin/data`. Expand **All files** to select workbooks or add staff to an existing file. Choose any combination of staff, year, stream, district, ICT grade, status, rank limits and search text. Apply updates the table and statistics. Click a column heading to sort. Refresh loads new results.
+Superadmins can open **Database** at `/superadmin/data`. Expand **All files** to select workbooks. Choose any combination of year, stream, district, ICT grade, status, rank limits and search text. Apply updates the table and statistics. Click a column heading to sort. Refresh loads new results.
 
-**Export Excel** uses all matching records across every page. To export whole files, reset the filters, select a staff member or several files, then apply. A staff match includes the entire file. Selecting files and a staff member together returns their intersection. Each file contributes one record per saved NIC. The same NIC in two files counts twice, while the distinct ID metric excludes invalid records and counts each ID once. ICT pass rate uses A, B, C and S over A, B, C, S and F. Invalid records are excluded from grade, rank and Z-score statistics.
+**Export Excel** uses all matching records across every page. To export whole files, reset the filters, select one or more files, then apply. Each file contributes one record per saved NIC. The same NIC in two files counts twice, while the distinct ID metric excludes invalid records and counts each ID once. ICT pass rate uses A, B, C and S over A, B, C, S and F. Invalid records are excluded from grade, rank and Z-score statistics.
 
-The combined workbook retains the five stream sheets, TOP RANK and SETTINGS. Invalid IDs are highlighted on Maths. Records without a recognized stream appear on an extra Unassigned sheet when needed. File and staff details stay in the database. Uploading a completed template imports the results from each stream into PostgreSQL. Fully resolved files go directly to Completed. Partly filled files retain saved values.
+The combined workbook retains the five stream sheets, TOP RANK and SETTINGS. Invalid IDs are highlighted on Maths. Records without a recognized stream appear on an extra Unassigned sheet when needed. File associations stay in the database. Uploading a completed template imports the results from each stream into PostgreSQL. Fully resolved files go directly to Completed. Partly filled files retain saved values.
 
-Startup creates the staff table and indexes automatically. The old display preference is unused on existing databases. No manual SQL or new secrets are needed. Reload open tabs after deploying to use the updated start form.
+Database initialization automatically retires the old assignment table and its name-bearing audit events. This removal is irreversible and skipped on Vercel previews. The new review flag is added automatically. Reload open tabs after deployment.
 
 ## Manual CAPTCHA
 
@@ -189,6 +191,6 @@ The actual pinned rclone executable and local transfers, malformed-config reject
 
 ## Session privacy and upgrade fixes
 
-The database schema initializes cleanly on an empty database and upgrades existing deployments automatically; no manual SQL is needed. Personal API keys are kept only in the encrypted server-side record for the active login session. They are not saved or restored through browser storage. Older browser-stored keys are removed when the updated page loads or the session changes. Signing out deletes that session's encrypted key; expired/revoked keys are also cleaned up on subsequent session activity. Enter a key again after signing in with a new session.
+The database schema initializes cleanly on an empty database and upgrades existing deployments automatically; no manual SQL is needed. Personal API keys are kept only in the encrypted server-side record for the active login session. They are not saved or restored through browser storage. Older browser-stored keys are removed when the updated page loads or the session changes. Signing out deletes the encrypted session and tab keys. Expired/revoked keys are also cleaned up on subsequent session activity. Enter a key again after signing in with a new session.
 
 Superadmin permission switches use the settings returned by the server after saving. They are temporarily disabled while a save is pending, stale polls cannot overwrite a newer save, and the overview refreshes their state. These changes do not modify the provider's solving or request logic.
