@@ -6,7 +6,7 @@ let busy=false,healthy=true,offset=0,polling=false,renewing=false,nextRenewAt=0,
 let listView='active',rowView='saved',dataOnly=false,rowsRequest=0,filesRequest=0;
 let filesKey='',rowsKey='',rowsQuery='',filesSearch='',filesYear='',cachedFiles=[],rowsSearchTimer=null,pendingContinueFileId=null;
 let superView=false,nextPresenceAt=0,presenceBusy=false,connectionsKey='';
-let nonecapConfig={enabled:false,user_keys_allowed:false,common_key_allowed:false,common_key_configured:false,has_own_key:false,nonecap_enabled:false,nonecap_user_keys_allowed:false,nonecap_common_key_allowed:false},autoSolving=false,autoSolveAll=false;
+let nonecapConfig={enabled:false,user_keys_allowed:false,common_key_allowed:false,common_key_configured:false,has_own_key:false,nonecap_enabled:false,nonecap_user_keys_allowed:false,nonecap_common_key_allowed:false},autoSolving=false,autoSolveAll=false,autoSolveSize=5;
 let accessSettingsSaving=false,accessSettingsVersion=0;
 let driveReady=false,driveConnecting=false;let driveSetup={ready:false,issues:[]};
 let driveSyncing=false;const driveRetryAt=new Map();
@@ -42,11 +42,17 @@ function renderNonecap(){
  if(show){
   const hasKey=!!(nonecapConfig.has_own_key||nonecapConfig.common_key_allowed||(nonecapConfig.pool_count||0)>0);
   const batchAvailable=healthy&&!busy&&!autoSolving&&!!fileInfo&&fileInfo.remaining>0&&hasKey;
-  if($('auto-solve-50'))$('auto-solve-50').disabled=!batchAvailable;
-  if($('auto-solve-150'))$('auto-solve-150').disabled=!batchAvailable;
-  $('auto-solve-all').disabled=(!batchAvailable&&!autoSolveAll)||!fileInfo||fileInfo.remaining===0;
-  $('auto-solve-all').textContent=autoSolveAll?'Stop':'Solve all';
-  $('auto-solve-all').className=autoSolveAll?'plain danger':'outline';
+  const canStop=!!fileInfo&&fileInfo.remaining>0;
+  const setSolveBtn=(el,size,label)=>{
+   if(!el)return;
+   const isActive=autoSolveAll&&(typeof autoSolveSize==='number'?autoSolveSize:5)===size;
+   el.disabled=(!batchAvailable&&!isActive)||!canStop;
+   el.textContent=isActive?'Stop':label;
+   el.className=isActive?'plain danger':'outline';
+  };
+  setSolveBtn($('auto-solve-all'),5,'Solve all (5)');
+  setSolveBtn($('auto-solve-50'),50,'Solve all (50)');
+  setSolveBtn($('auto-solve-150'),150,'Solve all (150)');
   $('nonecap-key-btn').hidden=!nonecapConfig.user_keys_allowed;
   $('nonecap-key-btn').disabled=autoSolving||autoSolveAll;
   const msgEl=$('auto-solve-message');
@@ -304,7 +310,7 @@ async function doAutoSolveBatch(loop=false,batchSize=5){
   autoSolveMessage(nonecapConfig.user_keys_allowed?'Enter your API key to use auto-solve.':'Common API key is disabled by superadmin.',true);
   return;
  }
- const id=fileId;stopRequested=false;autoSolving=true;busy=true;autoSolveAll=!!loop;renderControls();
+ const id=fileId;stopRequested=false;autoSolving=true;busy=true;autoSolveAll=!!loop;autoSolveSize=batchSize;renderControls();
  let totalSaved=0,totalInvalid=0,totalErrors=0,emptyBatches=0,previous=null,keyBusy=false,batchStartMs=Date.now(),batchEta='';
  try{
   do{
@@ -732,8 +738,13 @@ async function solveAllFiles(){
   if(btn){btn.textContent='Solve all files';btn.className='outline';}
  }
 }
-if($('auto-solve-50'))$('auto-solve-50').addEventListener('click',()=>{autoSolveAll=false;doAutoSolveBatch(false,50);});
-if($('auto-solve-150'))$('auto-solve-150').addEventListener('click',()=>{autoSolveAll=false;doAutoSolveBatch(false,150);});
+function toggleSolveAll(size){
+ if(autoSolveAll&&autoSolveSize===size){stopRequested=true;autoSolveAll=false;autoSolveMessage('Stopping after current batch finishes...');renderControls();return;}
+ if(!window.confirm('Solve all remaining NICs ('+size+' at a time)? This will use API credits.'))return;
+ doAutoSolveBatch(true,size);
+}
+if($('auto-solve-50'))$('auto-solve-50').addEventListener('click',()=>toggleSolveAll(50));
+if($('auto-solve-150'))$('auto-solve-150').addEventListener('click',()=>toggleSolveAll(150));
 if($('solve-all-files-btn'))$('solve-all-files-btn').addEventListener('click',()=>solveAllFiles());
 if($('pool-key-form'))$('pool-key-form').addEventListener('submit',async event=>{
  event.preventDefault();
