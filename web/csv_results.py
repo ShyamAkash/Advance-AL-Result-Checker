@@ -58,11 +58,13 @@ def read_ids(content):
     first = next((line for line in StringIO(text, newline='') if line.strip()), '')
     separator = re.search(r'[,;\t]', first)
     delimiter = separator.group() if separator else ','
+    scientific = []
     ids = {}
     id_col = district_col = None
     count = 0
     try:
-        for row in csv.reader(StringIO(text, newline=''), delimiter=delimiter, strict=True):
+        reader = csv.reader(StringIO(text, newline=''), delimiter=delimiter, strict=True)
+        for row in reader:
             if not row or not any(cell.strip() for cell in row):
                 continue
             if id_col is None:
@@ -73,6 +75,9 @@ def read_ids(content):
                 continue
             nic = core.normalize_nic(row[id_col])
             if not nic:
+                continue
+            if core.scientific_nic(row[id_col]):
+                scientific.append(f'CSV line {reader.line_num}')
                 continue
             if len(nic) > 128:
                 raise ValueError('Check the ID column. An ID is longer than 128 characters.')
@@ -86,6 +91,7 @@ def read_ids(content):
             ids[nic] = ids.get(nic) or district
     except csv.Error:
         raise ValueError('Check the CSV formatting and quotation marks.') from None
+    core.reject_scientific_nics(scientific)
     if not ids:
         raise ValueError('Enter NICs in the id_number column or upload a NIC list.')
     records = [{**dict.fromkeys(streams.FIELDS, ''), 'NIC': nic, 'Subject Stream': '',
