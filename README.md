@@ -1,10 +1,10 @@
 # Results
 
-A minimal FastAPI app for shared Sri Lankan A/L ICT result checking. Admins upload files; users complete unfinished files. The interface follows Quiz Helper’s dark palette: charcoal surfaces, muted grey borders, white text and orange-red rounded buttons.
+A minimal FastAPI app for shared Sri Lankan A/L ICT result checking. Admins upload files; users complete unfinished files.
 
-## Vercel setup
+## setup
 
-Import this repository with the **FastAPI** framework and `app.py` entrypoint. Set these environment variables, then deploy or redeploy:
+Set these environment variables, then deploy or redeploy:
 
 | Variable | Required value |
 | --- | --- |
