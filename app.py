@@ -583,16 +583,24 @@ def sync_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_st
     return {'ok':True}
 
 
+def shared_pool_allowed(session, settings):
+    # Pooled keys are shared credentials and must obey the common-key permission.
+    return session['role'] == 'superadmin' or bool(
+        settings.get('nonecap_enabled') and settings.get('nonecap_common_key_allowed'))
+
+
 @app.get('/api/nonecap/settings')
 def nonecap_settings(worker_id: str | None = Query(None, max_length=128),
                      session=Depends(authenticated), store=Depends(get_store)):
     settings = store.get_nonecap_settings()
-    own_key = store.get_nonecap_key(session['sid'], worker_id=worker_id) if worker_id else store.get_nonecap_key(session['sid'])
+    is_superadmin = session['role'] == 'superadmin'
+    own_key = None
+    if is_superadmin or (settings.get('nonecap_enabled') and settings.get('nonecap_user_keys_allowed')):
+        own_key = store.get_nonecap_key(session['sid'], worker_id=worker_id) if worker_id else store.get_nonecap_key(session['sid'])
     has_own_key = bool(own_key)
     common_key = os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY')
     is_common_key = bool(has_own_key and common_key and api_key_fingerprint(own_key) == api_key_fingerprint(common_key))
     key_suffix = own_key[-4:] if isinstance(own_key, str) and len(own_key) >= 4 else ''
-    is_superadmin = session['role'] == 'superadmin'
     common_configured = bool(common_key)
     enabled = is_superadmin or bool(settings.get('nonecap_enabled'))
     user_keys_allowed = is_superadmin or bool(settings.get('nonecap_user_keys_allowed'))
@@ -604,7 +612,7 @@ def nonecap_settings(worker_id: str | None = Query(None, max_length=128),
             'has_own_key': has_own_key,
             'is_common_key': is_common_key,
             'key_suffix': key_suffix,
-            'pool_count': len(store.active_pool_keys()) if hasattr(store, 'active_pool_keys') and isinstance(store.get_nonecap_settings(), dict) else 0,
+            'pool_count': int(store.pool_key_count()) if shared_pool_allowed(session, settings) else 0,
             'nonecap_enabled': bool(settings.get('nonecap_enabled')),
             'nonecap_user_keys_allowed': bool(settings.get('nonecap_user_keys_allowed')),
             'nonecap_common_key_allowed': bool(settings.get('nonecap_common_key_allowed'))}
@@ -785,7 +793,7 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
         raise HTTPException(422, 'Provide both item_id and lease_token.')
     settings = await run_in_threadpool(store.get_nonecap_settings)
     pool_keys = []
-    if (session['role'] == 'superadmin' or settings.get('nonecap_enabled')) and hasattr(store, 'active_pool_keys'):
+    if shared_pool_allowed(session, settings) and hasattr(store, 'active_pool_keys'):
         maybe_pool = await run_in_threadpool(store.active_pool_keys)
         if isinstance(maybe_pool, list):
             pool_keys = maybe_pool

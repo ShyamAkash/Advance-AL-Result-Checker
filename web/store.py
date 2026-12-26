@@ -786,6 +786,13 @@ class PostgresStore(MonitoringStore):
             ).fetchone()
         return bool(row)
 
+    def pool_key_count(self):
+        # Settings polling requires metadata only, never decrypted credentials.
+        with self.transaction() as conn:
+            row = conn.execute("""SELECT count(*) AS n FROM result_nonecap_key_pool
+                WHERE enabled=TRUE AND (cooldown_until IS NULL OR cooldown_until<=clock_timestamp())""").fetchone()
+        return int(row['n']) if row else 0
+
     def active_pool_keys(self):
         with self.transaction() as conn:
             rows = conn.execute(

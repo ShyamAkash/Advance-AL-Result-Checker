@@ -36,7 +36,7 @@ async function saveAccessSettings(){
 function renderNonecap(){
  const canUseOwnKey=!!(nonecapConfig.enabled&&nonecapConfig.user_keys_allowed);
  $('nav-nonecap-key-btn').hidden=!canUseOwnKey;
- $('nav-nonecap-key-btn').disabled=autoSolving||autoSolveAll;
+ $('nav-nonecap-key-btn').disabled=busy||autoSolving||autoSolveAll;
  const show=nonecapConfig.enabled&&!dataOnly&&(!!current||autoSolving||autoSolveAll);
  $('nonecap-panel').hidden=!show;
  if(show){
@@ -67,7 +67,7 @@ function renderNonecap(){
  const multiBar=$('solve-all-files-bar');
  if(multiBar){
   const hasAnyKey=!!(nonecapConfig.has_own_key||nonecapConfig.common_key_allowed||(nonecapConfig.pool_count||0)>0);
-  multiBar.hidden=!(manager()&&nonecapConfig.enabled&&listView==='active'&&hasAnyKey);
+  multiBar.hidden=!(manager()&&(typeof multiFileRunning!=='undefined'&&multiFileRunning||nonecapConfig.enabled&&listView==='active'&&hasAnyKey));
  }
  if(role==='superadmin'){
   $('nonecap-enabled').checked=!!nonecapConfig.nonecap_enabled;
@@ -78,7 +78,7 @@ function renderNonecap(){
   $('nonecap-common-status').textContent=missingCommon?'Set NONECAP_API in environment variables to enable the common key.':'';
  }
 }
-function renderControls(){const available=!!current&&healthy&&!busy&&!dataOnly;$('fetch-inline').disabled=!available||!token;$('skip').disabled=!available;$('next').disabled=busy||!!current||!fileInfo||fileInfo.remaining===0||dataOnly;$('back').disabled=busy;$('logout').disabled=busy;$('data-tab').disabled=busy;$('nic').textContent=current?.nic||'—';$('copy-nic').hidden=!current?.nic;$('item-status').textContent=current?.status==='partial'?'Partial':'';$('previous-result').textContent=current?[current.values?.['Student Name'],current.values?.['ICT Grade']].filter(Boolean).join(' · '):'';if(typeof renderNonecap==='function')renderNonecap();}
+function renderControls(){const available=!!current&&healthy&&!busy&&!dataOnly;$('fetch-inline').disabled=!available||!token;$('skip').disabled=!available;$('next').disabled=busy||!!current||!fileInfo||fileInfo.remaining===0||dataOnly;$('back').disabled=busy;$('logout').disabled=busy;$('data-tab').disabled=busy;$('overview-tab').disabled=busy;$('files-tab').disabled=busy;$('active-files').disabled=busy;$('completed-files').disabled=busy;$('nic').textContent=current?.nic||'—';$('copy-nic').hidden=!current?.nic;$('item-status').textContent=current?.status==='partial'?'Partial':'';$('previous-result').textContent=current?[current.values?.['Student Name'],current.values?.['ICT Grade']].filter(Boolean).join(' · '):'';if(typeof renderNonecap==='function')renderNonecap();}
 function renderProgress(){
  if(!fileInfo)return;
  $('file-name').textContent=fileInfo.name;$('progress').textContent=fileInfo.done+' / '+fileInfo.total;
@@ -311,7 +311,7 @@ async function doAutoSolveBatch(loop=false,batchSize=5){
   return;
  }
  const id=fileId;stopRequested=false;autoSolving=true;busy=true;autoSolveAll=!!loop;autoSolveSize=batchSize;renderControls();
- let totalSaved=0,totalInvalid=0,totalErrors=0,emptyBatches=0,previous=null,keyBusy=false,batchStartMs=Date.now(),batchEta='';
+ let totalSaved=0,totalInvalid=0,totalErrors=0,previous=null,haltOnError=false,batchStartMs=Date.now(),batchEta='';
  try{
   do{
    const tally=(totalSaved||totalInvalid)?' ('+totalSaved+' saved'+(totalInvalid?', '+totalInvalid+' invalid':'')+(batchEta?' · '+batchEta:'')+')':'';
@@ -338,34 +338,16 @@ async function doAutoSolveBatch(loop=false,batchSize=5){
     break;
    }
    if(data.stop_reason==='key'){
-    autoSolveAll=false;
+    autoSolveAll=false;haltOnError=true;
     const prefixMsg=totalSaved||totalInvalid?totalSaved+' saved'+(totalInvalid?', '+totalInvalid+' invalid':'')+'. Stopped: ':'';
     const keyMsg=prefixMsg+(data.error||'Invalid or depleted NoneCap API key.');autoSolveMessage(keyMsg,true);notify(keyMsg,true);playAlertTone('error');
     break;
    }
-   if(data.stop_reason==='rate_limit'){
-    if(!autoSolveAll){
-     autoSolveMessage(data.error||'NoneCap rate limit reached. Retry shortly.',true);
-     break;
-    }
-    emptyBatches++;
-    const waitSec=Math.min(Math.max(data.retry_after||Math.min(3*emptyBatches,15),2),30);
-    autoSolveMessage('Rate/concurrency limit reached. Auto-retrying in '+waitSec+'s (attempt '+emptyBatches+')...',true);
-    await new Promise(resolve=>setTimeout(resolve,waitSec*1000));
-    if(!autoSolveAll||fileId!==id)break;
-    continue;
-   }
-   if(batchSaved===0&&(data.invalid||0)===0){
-    emptyBatches++;
-    if(autoSolveAll){
-     const waitSec=Math.min(2*emptyBatches,20);
-     autoSolveMessage((data.error||'Temporary provider error.')+' Auto-retrying in '+waitSec+'s (attempt '+emptyBatches+')...',true);
-     await new Promise(resolve=>setTimeout(resolve,waitSec*1000));
-     if(!autoSolveAll||fileId!==id)break;
-     continue;
-    }
-   }else{
-    emptyBatches=0;
+   if(data.stop_reason||data.error||(data.errors||0)>0||(!batchSaved&&!data.invalid)){
+    autoSolveAll=false;haltOnError=true;
+    const message=(data.error||'Batch stopped without a confirmed successful outcome.')+' Check saved data before restarting.';
+    autoSolveMessage(message,true);notify(message,true);playAlertTone('error');
+    break;
    }
    if(!fileInfo.remaining){
     autoSolveAll=false;
@@ -388,9 +370,8 @@ async function doAutoSolveBatch(loop=false,batchSize=5){
    }
   }while(autoSolveAll&&fileId===id);
  }catch(error){
-  autoSolveAll=false;
+  autoSolveAll=false;haltOnError=true;
   if(error.kind==='key_busy'){
-   keyBusy=true;
    if(previous)current=previous;
    autoSolveMessage(error.message,true);
   }else if(error.kind==='run_busy'){
@@ -399,7 +380,7 @@ async function doAutoSolveBatch(loop=false,batchSize=5){
  }finally{
   if(stopRequested&&fileId===id)await release();
   autoSolving=false;autoSolveAll=false;busy=false;renderControls();
-  if(!stopRequested&&!keyBusy&&fileId===id&&!current&&!dataOnly&&fileInfo&&fileInfo.remaining>0)await claim();
+  if(!stopRequested&&!haltOnError&&fileId===id&&!current&&!dataOnly&&fileInfo&&fileInfo.remaining>0)await claim();
  }
 }
 async function startApp(){
@@ -542,9 +523,10 @@ $('rows-search').addEventListener('input',()=>{
 $('files-search').addEventListener('input',()=>{filesSearch=$('files-search').value;filesKey='';loadFiles().catch(error=>notify(error.message,true));});
 $('files-year').addEventListener('change',()=>{filesYear=$('files-year').value;filesKey='';loadFiles().catch(error=>notify(error.message,true));});
 $('back').addEventListener('click',async()=>{if(busy)return;await release();fileId=null;fileInfo=null;dataOnly=false;rowsRequest++;history.replaceState({},'',home());$('work-view').hidden=true;$('files-view').hidden=false;await refresh();sendPresence(true);});
-$('active-files').addEventListener('click',()=>setListView('active'));$('completed-files').addEventListener('click',()=>setListView('completed'));
+$('active-files').addEventListener('click',()=>{if(!busy)setListView('active');});$('completed-files').addEventListener('click',()=>{if(!busy)setListView('completed');});
 $('next').addEventListener('click',()=>claim());$('skip').addEventListener('click',skipItem);$('fetch-inline').addEventListener('click',()=>fetchResult(token));
 function openNonecapKeyDialog(targetFileId=null,targetFileName=''){
+ if(busy)return;
  pendingContinueFileId=(typeof targetFileId==='string'&&targetFileId)?targetFileId:null;
  for(const id of ['nonecap-key-input','drive-connection-file']){const input=$(id);if(input)input.value='';}
  const suffix=nonecapConfig.has_own_key&&nonecapConfig.key_suffix?' (current tab key ends in …'+nonecapConfig.key_suffix+')':'';
@@ -685,57 +667,59 @@ async function solveAllFiles(){
   const st=$('solve-all-files-status');if(st){st.hidden=false;st.textContent='Stopping after current batch...';}
   return;
  }
+ if(busy||!manager()||fileId||superView)return;
  const btn=$('solve-all-files-btn'),st=$('solve-all-files-status'),sel=$('solve-all-concurrency');
  const batchSize=Math.max(1,Math.min(150,parseInt(sel?.value||'5',10)||5));
- let targets=[];
+ let targets=[],totalSaved=0,totalInvalid=0,stopMessage='';
+ busy=true;if(btn)btn.disabled=true;renderControls();
  try{
   const data=await(await api('/api/files')).json();
   targets=(data.files||[]).filter(f=>f.remaining>0);
- }catch(e){notify(e.message,true);return;}
- if(!targets.length){notify('No in-progress files.');return;}
- if(!window.confirm('Solve all '+targets.length+' in-progress files ('+batchSize+' workers per batch)?'))return;
- multiFileRunning=true;multiFileStop=false;
- if(btn){btn.textContent='Stop all files';btn.className='plain danger';}
- if(st)st.hidden=false;
- let totalSaved=0,totalInvalid=0;
- try{
+  if(!manager()||fileId||superView)return;
+  if(!targets.length){notify('No in-progress files.');return;}
+  if(!window.confirm('Solve all '+targets.length+' in-progress files ('+batchSize+' workers per batch)?'))return;
+  multiFileRunning=true;multiFileStop=false;
+  if(btn){btn.disabled=false;btn.textContent='Stop all files';btn.className='plain danger';}
+  if(st)st.hidden=false;
   for(let i=0;i<targets.length;i++){
    if(multiFileStop)break;
    const file=targets[i];
-   let retries=0;
    while(!multiFileStop){
-    if(st)st.textContent='File '+(i+1)+'/'+targets.length+': '+file.name+' ('+batchSize+' workers) · '+totalSaved+' saved, '+totalInvalid+' invalid'+(retries?' · retry '+retries:'');
+    if(st)st.textContent='File '+(i+1)+'/'+targets.length+': '+file.name+' ('+batchSize+' workers) · '+totalSaved+' saved, '+totalInvalid+' invalid';
     let res;
     try{
      res=await(await api('/api/files/'+file.id+'/auto-solve-batch',post({worker_id:workerId,count:batchSize}))).json();
     }catch(e){
-     if(e.kind==='key_busy'){retries++;await new Promise(r=>setTimeout(r,3000));continue;}
-     retries++;
-     if(st)st.textContent='File '+(i+1)+'/'+targets.length+': '+e.message+' · retrying...';
-     await new Promise(r=>setTimeout(r,Math.min(2000*retries,15000)));
-     continue;
+     stopMessage=e.message||'Request failed.';
+     multiFileStop=true;break;
     }
     totalSaved+=(res.solved||0)+(res.partial||0);
     totalInvalid+=res.invalid||0;
-    if(res.stop_reason==='key'){
-     notify(res.error||'All API keys failed or ran out of credits.',true);
+    if(res.stop_reason||res.error||(res.errors||0)>0){
+     stopMessage=res.error||'A batch failed.';
      multiFileStop=true;break;
     }
-    if(!res.file||res.file.remaining===0||res.claimed===0)break;
-    if(res.stop_reason==='rate_limit'||((res.solved||0)+(res.partial||0)+(res.invalid||0))===0){
-     retries++;
-     const waitSec=Math.min(Math.max(res.retry_after||Math.min(3*retries,15),2),30);
-     await new Promise(r=>setTimeout(r,waitSec*1000));
-    }else{retries=0;}
+    if(res.file&&res.file.remaining===0)break;
+    if(!res.file||res.claimed===0||!((res.solved||0)+(res.partial||0)+(res.invalid||0))){
+     stopMessage='The file still has unresolved records.';
+     multiFileStop=true;break;
+    }
    }
   }
   const doneText=multiFileStop?'Stopped. '+totalSaved+' saved, '+totalInvalid+' invalid.':'All files finished! '+totalSaved+' saved, '+totalInvalid+' invalid.';
-  if(st)st.textContent=doneText;
-  notify(doneText);playAlertTone('done');
-  filesKey='';await loadFiles();
+  const message=stopMessage?doneText+' '+stopMessage+' Check saved data before restarting.':doneText;
+  if(st)st.textContent=message;
+  notify(message,!!stopMessage);playAlertTone(stopMessage?'error':'done');
+  filesKey='';
+  if(role)await loadFiles().catch(e=>notify(e.message,true));
+ }catch(e){
+  const message=e.message||'Request failed.';
+  if(st){st.hidden=false;st.textContent=message;}
+  notify(message,true);
  }finally{
-  multiFileRunning=false;multiFileStop=false;
-  if(btn){btn.textContent='Solve all files';btn.className='outline';}
+  multiFileRunning=false;multiFileStop=false;busy=false;
+  if(btn){btn.disabled=false;btn.textContent='Solve all files';btn.className='outline';}
+  renderControls();
  }
 }
 function toggleSolveAll(size){
