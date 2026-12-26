@@ -811,17 +811,19 @@ class PostgresStore(MonitoringStore):
                 keys.append({'id': str(row['id']), 'label': row['label'], 'api_key': raw})
         return keys
 
-    def record_pool_key_outcome(self, key_id, *, used=False, error='', cooldown_seconds=0, disable=False):
+    def record_pool_key_outcome(self, key_id, *, used=False, usage_inc=None, error='', cooldown_seconds=0, disable=False):
+        inc = int(usage_inc) if usage_inc is not None else (1 if used else 0)
+        mark_used = inc > 0
         with self.transaction() as conn:
             conn.execute(
                 '''UPDATE result_nonecap_key_pool
-                   SET usage_count = usage_count + CASE WHEN %s THEN 1 ELSE 0 END,
+                   SET usage_count = usage_count + %s,
                        last_used_at = CASE WHEN %s THEN clock_timestamp() ELSE last_used_at END,
                        last_error = CASE WHEN %s <> '' THEN %s ELSE last_error END,
                        cooldown_until = CASE WHEN %s > 0 THEN clock_timestamp() + (%s * interval '1 second') ELSE cooldown_until END,
                        enabled = CASE WHEN %s THEN FALSE ELSE enabled END
                    WHERE id=%s''',
-                (bool(used), bool(used), error, error[:200], int(cooldown_seconds), int(cooldown_seconds), bool(disable), key_id),
+                (inc, mark_used, error, error[:200], int(cooldown_seconds), int(cooldown_seconds), bool(disable), key_id),
             )
 
     def snapshot(self, file_id):

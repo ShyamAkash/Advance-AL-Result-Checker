@@ -747,8 +747,19 @@ class AutoSolveBatch(Worker):
 async def auto_solve(file_id: UUID, body: AutoSolve, background_tasks: BackgroundTasks, session=Depends(authenticated),
                      store=Depends(get_store), blobs=Depends(get_blobs)):
     settings = await run_in_threadpool(store.get_nonecap_settings)
-    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=str(body.worker_id))
-    key_hash = api_key_fingerprint(api_key)
+    pool_keys = []
+    if shared_pool_allowed(session, settings) and hasattr(store, 'active_pool_keys'):
+        maybe_pool = await run_in_threadpool(store.active_pool_keys)
+        if isinstance(maybe_pool, list):
+            pool_keys = maybe_pool
+    pool_id = None
+    if pool_keys:
+        api_key = pool_keys[0]['api_key']
+        pool_id = pool_keys[0].get('id')
+        key_hash = None
+    else:
+        api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=str(body.worker_id))
+        key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
     assigned = await run_in_threadpool(store.lease, file_id, body.item_id, actor, body.lease_token, key_hash=key_hash, check_saved=True)
     file = await run_in_threadpool(store.get_file, file_id)
@@ -759,6 +770,12 @@ async def auto_solve(file_id: UUID, body: AutoSolve, background_tasks: Backgroun
     try:
         result = await solve_nonecap(assigned['nic'], api_key, file['exam_year'])
     except NonecapError as exc:
+        if pool_id and hasattr(store, 'record_pool_key_outcome'):
+            if exc.kind == 'key':
+                await run_in_threadpool(store.record_pool_key_outcome, pool_id, error=exc.message, cooldown_seconds=300)
+            elif exc.kind == 'rate_limit':
+                wait = max(int(getattr(exc, 'retry_after', None) or 15), 5)
+                await run_in_threadpool(store.record_pool_key_outcome, pool_id, error=exc.message, cooldown_seconds=wait)
         if exc.kind == 'invalid':
             saved = await run_in_threadpool(store.finish, file_id, body.item_id, actor, body.lease_token,
                                             None, None, True)
@@ -781,6 +798,8 @@ async def auto_solve(file_id: UUID, body: AutoSolve, background_tasks: Backgroun
             content['retry_after'] = exc.retry_after
         return JSONResponse(status_code=status_map.get(exc.kind, 502), content=content)
     saved = await run_in_threadpool(store.finish, file_id, body.item_id, actor, body.lease_token, result['values'])
+    if pool_id and hasattr(store, 'record_pool_key_outcome'):
+        await run_in_threadpool(store.record_pool_key_outcome, pool_id, used=True)
     synced = await run_in_threadpool(try_snapshot, store, blobs, file_id)
     schedule_onedrive_sync(background_tasks, store, file_id, file)
     return {'item': saved, 'message': 'Saved.' if saved['status'] == 'complete' else 'Partially saved.', 'excel_synced': synced}
@@ -799,9 +818,12 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
             pool_keys = maybe_pool
     if pool_keys:
         api_key = pool_keys[0]['api_key']
+        # Pool keys are shared credentials; keep key_hash=None so _check_run_key
+        # treats them consistently with the common key instead of requiring a personal key.
+        key_hash = None
     else:
         api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=str(body.worker_id))
-    key_hash = api_key_fingerprint(api_key)
+        key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
     items = await run_in_threadpool(
         store.claim_batch, file_id, actor, body.count,
@@ -851,6 +873,17 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
         rate_error_msg = None
         retry_after = None
         results = []
+        pool_updates = {}
+        def note_pool(pid, *, used=False, error='', cooldown_seconds=0):
+            if not pid:
+                return
+            entry = pool_updates.setdefault(pid, {'usage_inc': 0, 'error': '', 'cooldown_seconds': 0})
+            if used:
+                entry['usage_inc'] += 1
+            if error:
+                entry['error'] = error
+            if cooldown_seconds > entry['cooldown_seconds']:
+                entry['cooldown_seconds'] = int(cooldown_seconds)
         for outcome in outcomes:
             item = outcome['item']
             item_owner = item.get('lease_owner') or actor
@@ -859,8 +892,7 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
             if outcome['ok']:
                 try:
                     saved = store.finish(file_id, item_uuid, item_owner, item_token, outcome['values'])
-                    if outcome.get('pool_id') and hasattr(store, 'record_pool_key_outcome'):
-                        store.record_pool_key_outcome(outcome['pool_id'], used=True)
+                    note_pool(outcome.get('pool_id'), used=True)
                     changed = True
                     if saved['status'] == 'complete':
                         solved += 1
@@ -896,15 +928,13 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
                 errors += 1
                 kind = outcome['kind']
                 if kind == 'key':
-                    if outcome.get('pool_id') and hasattr(store, 'record_pool_key_outcome'):
-                        store.record_pool_key_outcome(outcome['pool_id'], error=outcome['message'], cooldown_seconds=300)
+                    note_pool(outcome.get('pool_id'), error=outcome['message'], cooldown_seconds=300)
                     has_key_error = True
                     if not key_error_msg:
                         key_error_msg = outcome['message']
                 elif kind == 'rate_limit':
-                    if outcome.get('pool_id') and hasattr(store, 'record_pool_key_outcome'):
-                        wait = max(int(outcome.get('retry_after') or 15), 5)
-                        store.record_pool_key_outcome(outcome['pool_id'], error=outcome['message'], cooldown_seconds=wait)
+                    wait = max(int(outcome.get('retry_after') or 15), 5)
+                    note_pool(outcome.get('pool_id'), error=outcome['message'], cooldown_seconds=wait)
                     has_rate_limit = True
                     if not rate_error_msg:
                         rate_error_msg = outcome['message']
@@ -915,11 +945,20 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
                 store.release(file_id, item_uuid, item_owner, item_token, defer=False)
                 results.append({'id': item['id'], 'nic': item['nic'], 'status': 'released',
                                 'error_kind': kind, 'message': outcome['message']})
+        if pool_updates and hasattr(store, 'record_pool_key_outcome'):
+            for pid, upd in pool_updates.items():
+                store.record_pool_key_outcome(
+                    pid,
+                    used=upd['usage_inc'] > 0,
+                    usage_inc=upd['usage_inc'],
+                    error=upd['error'],
+                    cooldown_seconds=upd['cooldown_seconds'],
+                )
         synced = try_snapshot(store, blobs, file_id) if changed else file['excel_synced']
         updated_file = store.get_file(file_id)
         stop_reason = None
         if has_key_error:
-            still_healthy = bool(pool_keys and hasattr(store, 'active_pool_keys') and len(store.active_pool_keys()) > 0 and (solved + partial + invalid) > 0)
+            still_healthy = bool(pool_keys and hasattr(store, 'active_pool_keys') and len(store.active_pool_keys()) > 0)
             if not still_healthy:
                 stop_reason = 'key'
                 first_error = key_error_msg
