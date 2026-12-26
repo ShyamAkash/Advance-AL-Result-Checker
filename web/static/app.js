@@ -443,7 +443,13 @@ async function previewSelectedFile(file){
    parts.push(line2);
   }
   prev.replaceChildren(...parts);
- }catch(error){if(prev)prev.textContent=error.message||'Could not preview file.';}
+ }catch(error){
+  if(!prev)return;
+  const warning=document.createElement('div');
+  warning.className='invalid-sample';
+  warning.textContent=error.message||'Could not preview file.';
+  prev.replaceChildren(warning);
+ }
 }
 const dropZone=$('drop-zone'),fileInput=$('file');
 if(dropZone&&fileInput){
