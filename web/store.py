@@ -207,6 +207,8 @@ class PostgresStore(MonitoringStore):
             with self.connect() as conn:
                 conn.execute('SELECT pg_advisory_xact_lock(7639041202671)')
                 conn.execute(SCHEMA, prepare=False)
+                conn.execute("DELETE FROM result_microsoft_flows WHERE expires_at<=now()")
+                conn.execute("DELETE FROM result_sessions WHERE (signed_out OR expires_at<=now()) AND last_seen<now()-interval '7 days'")
                 if os.getenv('VERCEL_ENV') != 'preview':
                     conn.execute(RETIRE_ASSIGNMENTS, prepare=False)
                 conn.execute("""UPDATE result_items
@@ -502,7 +504,7 @@ class PostgresStore(MonitoringStore):
 
     def claim_batch(self, file_id, owner_prefix, count=5, *, item_id=None, lease_token=None, key_hash=None):
         """Claim up to ``count`` available NICs for concurrent processing."""
-        count = max(1, min(int(count), 5))
+        count = max(1, min(int(count), 150))
         with self.transaction() as conn:
             self._reserve_run(conn, file_id, owner_prefix, key_hash=key_hash)
             claimed = []
@@ -716,6 +718,104 @@ class PostgresStore(MonitoringStore):
                 conn.execute('DELETE FROM result_nonecap_worker_keys WHERE sid=%s AND worker_id=%s', (sid, str(worker_id)))
             else:
                 conn.execute('DELETE FROM result_nonecap_keys WHERE sid=%s', (sid,))
+
+    def list_key_pool(self):
+        with self.transaction() as conn:
+            rows = conn.execute(
+                '''SELECT id, label, encrypted_key, enabled, last_error, cooldown_until, usage_count, last_used_at, created_at
+                   FROM result_nonecap_key_pool ORDER BY created_at ASC'''
+            ).fetchall()
+        out = []
+        fernet = _fernet()
+        for row in rows:
+            suffix = ''
+            try:
+                raw = fernet.decrypt(row['encrypted_key'].encode()).decode()
+                suffix = raw[-4:] if len(raw) >= 4 else ''
+            except (InvalidToken, Exception):
+                suffix = ''
+            out.append({
+                'id': str(row['id']),
+                'label': row['label'],
+                'enabled': bool(row['enabled']),
+                'last_error': row['last_error'],
+                'cooldown_until': row['cooldown_until'].isoformat() if row['cooldown_until'] else None,
+                'usage_count': int(row['usage_count'] or 0),
+                'last_used_at': row['last_used_at'].isoformat() if row['last_used_at'] else None,
+                'key_suffix': suffix,
+            })
+        return out
+
+    def add_pool_key(self, api_key, label=''):
+        key_id = uuid4()
+        encrypted = _fernet().encrypt(api_key.encode()).decode()
+        clean_label = str(label or '').strip()[:80]
+        with self.transaction() as conn:
+            conn.execute(
+                '''INSERT INTO result_nonecap_key_pool(id, label, encrypted_key, enabled)
+                   VALUES (%s, %s, %s, TRUE)''',
+                (key_id, clean_label, encrypted),
+            )
+        return {
+            'id': str(key_id),
+            'label': clean_label,
+            'enabled': True,
+            'last_error': '',
+            'cooldown_until': None,
+            'usage_count': 0,
+            'last_used_at': None,
+            'key_suffix': api_key[-4:] if len(api_key) >= 4 else '',
+        }
+
+    def update_pool_key(self, key_id, enabled):
+        with self.transaction() as conn:
+            row = conn.execute(
+                '''UPDATE result_nonecap_key_pool
+                   SET enabled=%s,
+                       last_error=CASE WHEN %s THEN '' ELSE last_error END,
+                       cooldown_until=CASE WHEN %s THEN NULL ELSE cooldown_until END
+                   WHERE id=%s RETURNING id, label, enabled''',
+                (bool(enabled), bool(enabled), bool(enabled), key_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_pool_key(self, key_id):
+        with self.transaction() as conn:
+            row = conn.execute(
+                'DELETE FROM result_nonecap_key_pool WHERE id=%s RETURNING id', (key_id,)
+            ).fetchone()
+        return bool(row)
+
+    def active_pool_keys(self):
+        with self.transaction() as conn:
+            rows = conn.execute(
+                '''SELECT id, label, encrypted_key FROM result_nonecap_key_pool
+                   WHERE enabled=TRUE AND (cooldown_until IS NULL OR cooldown_until<=clock_timestamp())
+                   ORDER BY COALESCE(last_used_at, to_timestamp(0)) ASC, usage_count ASC'''
+            ).fetchall()
+        fernet = _fernet()
+        keys = []
+        for row in rows:
+            try:
+                raw = fernet.decrypt(row['encrypted_key'].encode()).decode().strip()
+            except (InvalidToken, Exception):
+                continue
+            if raw:
+                keys.append({'id': str(row['id']), 'label': row['label'], 'api_key': raw})
+        return keys
+
+    def record_pool_key_outcome(self, key_id, *, used=False, error='', cooldown_seconds=0, disable=False):
+        with self.transaction() as conn:
+            conn.execute(
+                '''UPDATE result_nonecap_key_pool
+                   SET usage_count = usage_count + CASE WHEN %s THEN 1 ELSE 0 END,
+                       last_used_at = CASE WHEN %s THEN clock_timestamp() ELSE last_used_at END,
+                       last_error = CASE WHEN %s <> '' THEN %s ELSE last_error END,
+                       cooldown_until = CASE WHEN %s > 0 THEN clock_timestamp() + (%s * interval '1 second') ELSE cooldown_until END,
+                       enabled = CASE WHEN %s THEN FALSE ELSE enabled END
+                   WHERE id=%s''',
+                (bool(used), bool(used), error, error[:200], int(cooldown_seconds), int(cooldown_seconds), bool(disable), key_id),
+            )
 
     def snapshot(self, file_id):
         with self.transaction(snapshot=True) as conn:

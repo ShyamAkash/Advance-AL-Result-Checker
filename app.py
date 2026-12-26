@@ -604,6 +604,7 @@ def nonecap_settings(worker_id: str | None = Query(None, max_length=128),
             'has_own_key': has_own_key,
             'is_common_key': is_common_key,
             'key_suffix': key_suffix,
+            'pool_count': len(store.active_pool_keys()) if hasattr(store, 'active_pool_keys') and isinstance(store.get_nonecap_settings(), dict) else 0,
             'nonecap_enabled': bool(settings.get('nonecap_enabled')),
             'nonecap_user_keys_allowed': bool(settings.get('nonecap_user_keys_allowed')),
             'nonecap_common_key_allowed': bool(settings.get('nonecap_common_key_allowed'))}
@@ -654,6 +655,43 @@ def delete_nonecap_key(worker_id: str | None = Query(None, max_length=128),
         store.delete_nonecap_key(session['sid'])
     return {'ok': True}
 
+class PoolKeyCreate(BaseModel):
+    api_key: str = Field(min_length=1, max_length=512)
+    label: str = Field(default='', max_length=80)
+
+
+class PoolKeyUpdate(BaseModel):
+    enabled: StrictBool
+
+
+@app.get('/api/superadmin/nonecap/keys')
+def list_pool_keys(session=Depends(superadmin_session), store=Depends(get_store)):
+    return {'keys': store.list_key_pool()}
+
+
+@app.post('/api/superadmin/nonecap/keys')
+def create_pool_key(body: PoolKeyCreate, session=Depends(superadmin_session), store=Depends(get_store)):
+    key = body.api_key.strip()
+    if not key:
+        raise HTTPException(400, 'Enter an API key.')
+    return {'key': store.add_pool_key(key, label=body.label)}
+
+
+@app.patch('/api/superadmin/nonecap/keys/{key_id}')
+def patch_pool_key(key_id: UUID, body: PoolKeyUpdate, session=Depends(superadmin_session), store=Depends(get_store)):
+    updated = store.update_pool_key(key_id, body.enabled)
+    if not updated:
+        raise HTTPException(404, 'API key not found.')
+    return {'key': updated}
+
+
+@app.delete('/api/superadmin/nonecap/keys/{key_id}')
+def remove_pool_key(key_id: UUID, session=Depends(superadmin_session), store=Depends(get_store)):
+    if not store.delete_pool_key(key_id):
+        raise HTTPException(404, 'API key not found.')
+    return {'ok': True}
+
+
 
 def resolve_own_key_hash(session, store, worker_id=None):
     settings = store.get_nonecap_settings()
@@ -692,7 +730,7 @@ class AutoSolve(Assignment):
 
 
 class AutoSolveBatch(Worker):
-    count: int = Field(default=5, ge=1, le=5)
+    count: int = Field(default=5, ge=1, le=150)
     item_id: UUID | None = None
     lease_token: UUID | None = None
 
@@ -746,7 +784,15 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
     if (body.item_id is None) != (body.lease_token is None):
         raise HTTPException(422, 'Provide both item_id and lease_token.')
     settings = await run_in_threadpool(store.get_nonecap_settings)
-    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=str(body.worker_id))
+    pool_keys = []
+    if (session['role'] == 'superadmin' or settings.get('nonecap_enabled')) and hasattr(store, 'active_pool_keys'):
+        maybe_pool = await run_in_threadpool(store.active_pool_keys)
+        if isinstance(maybe_pool, list):
+            pool_keys = maybe_pool
+    if pool_keys:
+        api_key = pool_keys[0]['api_key']
+    else:
+        api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=str(body.worker_id))
     key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
     items = await run_in_threadpool(
@@ -764,22 +810,28 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
             'excel_synced': file['excel_synced'], 'file': file,
         }
 
-    async def solve_one(item):
-        try:
-            result = await solve_nonecap(item['nic'], api_key, file['exam_year'])
-            return {'item': item, 'ok': True, 'values': result['values']}
-        except NonecapError as exc:
-            return {
-                'item': item, 'ok': False, 'kind': exc.kind,
-                'message': exc.message, 'retry_after': getattr(exc, 'retry_after', None),
-            }
-        except Exception as exc:
-            return {
-                'item': item, 'ok': False, 'kind': 'captcha_unavailable',
-                'message': f'CAPTCHA service error: {str(exc)[:150]}', 'retry_after': None,
-            }
+    sem = asyncio.Semaphore(max(1, min(len(items), body.count, 150)))
 
-    outcomes = await asyncio.gather(*(solve_one(item) for item in items))
+    async def solve_one(idx, item):
+        chosen = pool_keys[idx % len(pool_keys)] if pool_keys else None
+        key_to_use = chosen['api_key'] if chosen else api_key
+        pool_id = chosen['id'] if chosen else None
+        async with sem:
+            try:
+                result = await solve_nonecap(item['nic'], key_to_use, file['exam_year'])
+                return {'item': item, 'ok': True, 'values': result['values'], 'pool_id': pool_id}
+            except NonecapError as exc:
+                return {
+                    'item': item, 'ok': False, 'kind': exc.kind, 'pool_id': pool_id,
+                    'message': exc.message, 'retry_after': getattr(exc, 'retry_after', None),
+                }
+            except Exception as exc:
+                return {
+                    'item': item, 'ok': False, 'kind': 'captcha_unavailable', 'pool_id': pool_id,
+                    'message': f'CAPTCHA service error: {str(exc)[:150]}', 'retry_after': None,
+                }
+
+    outcomes = await asyncio.gather(*(solve_one(idx, item) for idx, item in enumerate(items)))
 
     def commit_outcomes():
         solved = partial = invalid = errors = released = 0
@@ -799,6 +851,8 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
             if outcome['ok']:
                 try:
                     saved = store.finish(file_id, item_uuid, item_owner, item_token, outcome['values'])
+                    if outcome.get('pool_id') and hasattr(store, 'record_pool_key_outcome'):
+                        store.record_pool_key_outcome(outcome['pool_id'], used=True)
                     changed = True
                     if saved['status'] == 'complete':
                         solved += 1
@@ -834,10 +888,15 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
                 errors += 1
                 kind = outcome['kind']
                 if kind == 'key':
+                    if outcome.get('pool_id') and hasattr(store, 'record_pool_key_outcome'):
+                        store.record_pool_key_outcome(outcome['pool_id'], error=outcome['message'], cooldown_seconds=300)
                     has_key_error = True
                     if not key_error_msg:
                         key_error_msg = outcome['message']
                 elif kind == 'rate_limit':
+                    if outcome.get('pool_id') and hasattr(store, 'record_pool_key_outcome'):
+                        wait = max(int(outcome.get('retry_after') or 15), 5)
+                        store.record_pool_key_outcome(outcome['pool_id'], error=outcome['message'], cooldown_seconds=wait)
                     has_rate_limit = True
                     if not rate_error_msg:
                         rate_error_msg = outcome['message']
@@ -852,8 +911,10 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
         updated_file = store.get_file(file_id)
         stop_reason = None
         if has_key_error:
-            stop_reason = 'key'
-            first_error = key_error_msg
+            still_healthy = bool(pool_keys and hasattr(store, 'active_pool_keys') and len(store.active_pool_keys()) > 0 and (solved + partial + invalid) > 0)
+            if not still_healthy:
+                stop_reason = 'key'
+                first_error = key_error_msg
         elif has_rate_limit and (solved + partial + invalid) == 0:
             stop_reason = 'rate_limit'
             first_error = rate_error_msg

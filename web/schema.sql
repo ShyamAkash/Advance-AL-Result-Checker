@@ -196,3 +196,19 @@ CREATE TABLE IF NOT EXISTS result_nonecap_worker_keys (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY(sid, worker_id)
 );
+
+CREATE TABLE IF NOT EXISTS result_nonecap_key_pool (
+    id UUID PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    encrypted_key TEXT NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    last_error TEXT NOT NULL DEFAULT '',
+    cooldown_until TIMESTAMPTZ,
+    usage_count BIGINT NOT NULL DEFAULT 0,
+    last_used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS result_items_available_idx
+    ON result_items(file_id, status, position)
+    WHERE status IN ('pending','partial','error');
