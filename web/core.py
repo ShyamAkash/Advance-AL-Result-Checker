@@ -25,7 +25,10 @@ def template_layout(first):
     roster = bool(labels[0] and labels[1] and not valid_nic(normalize_nic(first[0]))
                   and (valid_nic(normalize_nic(first[5])) or
                        re.fullmatch(r'[+()0-9 .-]{7,}', labels[2])))
-    return roster, not roster and not valid_nic(normalize_nic(first[0]))
+    # A short/mistyped number in A1 is still a row, not a heading.
+    looks_like_id = bool(re.fullmatch(r'[0-9]{5,}[a-zA-Z]?|[0-9]+[.][0-9]+E[+][0-9]+',
+                                      normalize_nic(first[0])))
+    return roster, not roster and not looks_like_id
 
 
 MAX_ROWS = 10000
@@ -68,6 +71,11 @@ def _merged_ranges(sheet):
 class WorkbookImport:
     records: list[dict]
     has_title_row: bool
+    missing_rows: tuple[int, ...] = ()
+
+
+def without_invalid_note(note):
+    return ' | '.join(part for part in note.split(' | ') if part.casefold() != INVALID_ID.casefold())
 
 
 def _stream_record(row, stream, defaults, formula_slots):
@@ -152,6 +160,7 @@ def import_workbook(content: bytes) -> WorkbookImport:
         if stream_sheets:
             return _import_streams(book, stream_sheets, content)
         records = []
+        missing_rows = []
         sheet = book.worksheets[0]
         first = next(sheet.iter_rows(min_row=1, max_row=1, max_col=13, values_only=True))
         roster, has_title_row = template_layout(first)
@@ -159,6 +168,8 @@ def import_workbook(content: bytes) -> WorkbookImport:
         for index, row in enumerate(sheet.iter_rows(min_row=start_row, max_col=13, values_only=True), start_row):
             nic = normalize_nic(row[5 if roster else 0])
             if not nic and not (roster and any(text(v) for v in row[:5])):
+                if any(text(v) for v in row):
+                    missing_rows.append(index)
                 continue
             first_output, last_output = (7, 13) if roster else (2, 7)
             if any(left <= last_output and right >= first_output and top <= index <= bottom
@@ -177,7 +188,7 @@ def import_workbook(content: bytes) -> WorkbookImport:
                 raise ValueError(f'Import up to {MAX_ROWS:,} NICs at a time.')
         if not records:
             raise ValueError('No student rows in the workbook.' if roster else 'No NICs in column A.')
-        return WorkbookImport(records=records, has_title_row=has_title_row)
+        return WorkbookImport(records=records, has_title_row=has_title_row, missing_rows=tuple(missing_rows))
     finally:
         book.close()
 
@@ -346,12 +357,12 @@ def _update_streams(content, sheets, values, defaults):
                         if str(slot) in original.get('_defaults', '') and filled[field] != original[field]:
                             replace_defaults.add(col)
                     changes = [(col, filled[key]) for col, key in enumerate(streams.FIELDS, 2) if col != 3]
-                    changes.append((14, filled['Result Note']))
+                    changes.append((14, without_invalid_note(filled['Result Note'])))
                     if unassigned:
                         changes.append((15, filled['Subject Stream']))
                 for col, value in changes:
                     previous = text(row[col-1])
-                    if not value or previous == value or (previous and col != 14 and col not in replace_defaults):
+                    if (not value and col != 14) or previous == value or (previous and col != 14 and col not in replace_defaults):
                         continue
                     address = get_column_letter(col) + str(number)
                     if merged(col, number):
@@ -427,6 +438,9 @@ def update_workbook(content: bytes, records: list[dict], *, has_title_row: bool=
                 if merged(13, index):
                     raise ValueError('Unmerge the invalid ID note cell in column M.')
                 write(index, 13, INVALID_ID)
+            elif not invalid and text(original[12]).casefold() == INVALID_ID.casefold():
+                if not merged(13, index) and rows[index].find(f"s:c[@r='M{index}']/s:f", ns) is None:
+                    write(index, 13, '')
             if roster:
                 if not invalid:
                     for column, label in enumerate(TEMPLATE_RESULTS, 7):

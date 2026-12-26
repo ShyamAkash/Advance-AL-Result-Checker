@@ -15,11 +15,25 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from web import streams, history
-from web.core import COLUMNS, TEMPLATE_RESULTS, valid_nic
+from web.core import COLUMNS, TEMPLATE_RESULTS, valid_nic, without_invalid_note
 from web.monitoring import MonitoringStore
 
 LEASE_SECONDS = 300
 SCHEMA = Path(__file__).with_name('schema.sql').read_text()
+
+
+# Do not erase legacy names from a production database shared with a preview.
+RETIRE_ASSIGNMENTS = """
+DO $migration$
+BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.tables
+               WHERE table_schema=current_schema() AND table_name='result_file_staff') THEN
+        DELETE FROM result_audit WHERE action='Staff assigned';
+        DROP TABLE result_file_staff;
+    END IF;
+END
+$migration$;
+"""
 
 
 def _fernet():
@@ -106,9 +120,25 @@ def data_status(data):
                             if column != 'District' or not data.get('_csv_district')) else 'pending'
 
 
+# Both claim paths run under the reservation advisory lock. A duplicate
+# stays pending until the other file releases it or supplies a saved result.
+AVAILABLE_ITEM = """
+    file_id=%s AND status IN ('pending','partial','error')
+    AND NOT needs_review AND next_attempt_at<=clock_timestamp()
+    AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+    AND NOT EXISTS (
+        SELECT 1 FROM result_items other
+        JOIN result_files source ON source.id=other.file_id
+        JOIN result_files target ON target.id=result_items.file_id
+        WHERE other.nic=result_items.nic AND other.file_id<>result_items.file_id
+          AND source.exam_year=target.exam_year AND source.deleted_at IS NULL
+          AND other.lease_until>clock_timestamp()
+    )
+"""
+
+
 FILE_SUMMARY = '''
 SELECT f.id,f.name,f.exam_year,f.blob_removed_at,
-    COALESCE((SELECT array_agg(s.name ORDER BY s.name) FROM result_file_staff s WHERE s.file_id=f.id), ARRAY[]::text[]) AS staff,
     count(i.reused_from)::int AS reused,
     count(*) FILTER (WHERE i.status<>'invalid' AND EXISTS (
         SELECT 1 FROM result_items d JOIN result_files df ON df.id=d.file_id
@@ -121,6 +151,7 @@ SELECT f.id,f.name,f.exam_year,f.blob_removed_at,
     NOT EXISTS(SELECT 1 FROM result_onedrive_files l WHERE l.file_id=f.id AND
        (l.connection_id IS NULL OR l.synced_revision<f.revision OR l.sync_error<>'')) AS onedrive_synced,
     (SELECT l.sync_retry_at FROM result_onedrive_files l WHERE l.file_id=f.id) AS onedrive_retry_at,
+    count(*) FILTER (WHERE i.needs_review)::int AS review,
     count(i.id)::int AS total,
     count(*) FILTER (WHERE i.status='complete')::int AS complete,
     count(*) FILTER (WHERE i.status='invalid')::int AS invalid,
@@ -145,7 +176,7 @@ def public_item(row):
     if row is None:
         return None
     return {'id': str(row['id']), 'nic': row['data'].get('NIC', row['nic']), 'values': row['data'],
-            'status': row['status'], 'note': row['note'],
+            'status': row['status'], 'note': row['note'], 'needs_review': row.get('needs_review', False),
             'lease_token': str(row['lease_token']) if row.get('lease_token') else None,
             'lease_until': row.get('lease_until')}
 
@@ -176,8 +207,12 @@ class PostgresStore(MonitoringStore):
             with self.connect() as conn:
                 conn.execute('SELECT pg_advisory_xact_lock(7639041202671)')
                 conn.execute(SCHEMA, prepare=False)
+                conn.execute("DELETE FROM result_microsoft_flows WHERE expires_at<=now()")
+                conn.execute("DELETE FROM result_sessions WHERE (signed_out OR expires_at<=now()) AND last_seen<now()-interval '7 days'")
+                if os.getenv('VERCEL_ENV') != 'preview':
+                    conn.execute(RETIRE_ASSIGNMENTS, prepare=False)
                 conn.execute("""UPDATE result_items
-                    SET status='complete',
+                    SET status='complete', needs_review=FALSE,
                         note=CASE
                             WHEN COALESCE(data->>'ICT Grade', '') = ''
                              AND COALESCE(data->>'Mark 1', '') = ''
@@ -186,7 +221,7 @@ class PostgresStore(MonitoringStore):
                             ELSE COALESCE(NULLIF(data->>'Result Note', ''), 'Incomplete official result')
                         END,
                         lease_owner=NULL, lease_token=NULL, lease_until=NULL
-                    WHERE status='partial'
+                    WHERE status='partial' AND lease_owner IS NULL
                       AND COALESCE(data->>'Student Name', '') <> ''
                       AND COALESCE(data->>'Index Number', '') <> ''
                       AND data->>'Subject Stream' = '-'
@@ -203,7 +238,7 @@ class PostgresStore(MonitoringStore):
                 conn.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY')
             yield conn
 
-    def create_file(self, file_id, name, year, source, records, *, has_title_row=True, staff_name=None):
+    def create_file(self, file_id, name, year, source, records, *, has_title_row=True):
         # A unique item for each NIC prevents duplicate rows being handed to
         # different workers. The original row order is retained separately.
         items = {}
@@ -229,7 +264,6 @@ class PostgresStore(MonitoringStore):
             conn.execute('INSERT INTO result_files(id,name,exam_year,source_url,source_path,has_title_row) VALUES (%s,%s,%s,%s,%s,%s)',
                          (file_id, name, year, source['url'], source['pathname'], has_title_row))
             history.log(conn, 'Upload', file_id, year)
-            self._add_staff(conn, file_id, staff_name)
             with conn.cursor() as cur:
                 cur.executemany('''INSERT INTO result_items(id,file_id,nic,position,data,status,note)
                     VALUES (%s,%s,%s,%s,%s,%s,%s)''',
@@ -239,7 +273,9 @@ class PostgresStore(MonitoringStore):
                 cur.executemany('INSERT INTO result_file_rows(file_id,ordinal,nic) VALUES (%s,%s,%s)',
                                 [(file_id, i, key) for i, key in enumerate(row_keys)])
             history.reuse(conn, file_id)
-        return self.get_file(file_id)
+            # A failed summary read must roll back the upload before the caller
+            # removes its Blob. Never report a committed import as failed.
+            return public_file(conn.execute(FILE_SUMMARY + ' AND f.id=%s GROUP BY f.id', (file_id,)).fetchone())
 
     def delete_file(self, file_id, remove_blobs):
         # Use the same file lock as publishing. Remove Blob objects before
@@ -271,8 +307,9 @@ class PostgresStore(MonitoringStore):
         return public_file(row)
 
     def rows(self, file_id, offset=0, limit=50, view='all', search=''):
-        self.get_file(file_id)
-        with self.transaction() as conn:
+        with self.transaction(snapshot=True) as conn:
+            if not conn.execute('SELECT 1 FROM result_files WHERE id=%s AND deleted_at IS NULL', (file_id,)).fetchone():
+                raise MissingFile
             filters = {
                 'all': '',
                 'complete': " AND status='complete'",
@@ -280,6 +317,7 @@ class PostgresStore(MonitoringStore):
                 'pending': " AND status='pending'",
                 'invalid': " AND status='invalid'",
                 'error': " AND status='error'",
+                'review': " AND needs_review",
                 'saved': """ AND EXISTS (
                     SELECT 1 FROM jsonb_each_text(
                         CASE WHEN data ? 'Subject 1'
@@ -299,7 +337,7 @@ class PostgresStore(MonitoringStore):
                 condition += " AND (nic ILIKE %s ESCAPE '\\' OR COALESCE(data->>'Student Name','') ILIKE %s ESCAPE '\\')"
                 params.extend([pattern, pattern])
             params.extend([limit, offset])
-            rows = conn.execute('SELECT id,nic,data,status,note FROM result_items WHERE file_id=%s' +
+            rows = conn.execute('SELECT id,nic,data,status,note,needs_review FROM result_items WHERE file_id=%s' +
                                 condition + ' ORDER BY position LIMIT %s OFFSET %s', params).fetchall()
         return [public_item(row) for row in rows]
 
@@ -307,47 +345,35 @@ class PostgresStore(MonitoringStore):
         with self.transaction() as conn:
             if not conn.execute('SELECT id FROM result_files WHERE deleted_at IS NULL AND id=%s FOR UPDATE', (file_id,)).fetchone():
                 raise MissingFile
+            # Never revoke a live assignment or queue a blank/malformed ID.
+            query = '''SELECT id, data FROM result_items WHERE file_id=%s
+                AND status<>'complete' AND (status IN ('invalid','error') OR needs_review)
+                AND (lease_until IS NULL OR lease_until<=clock_timestamp())'''
+            params = [file_id]
             if item_id is not None:
-                rows = conn.execute(
-                    "SELECT id, data FROM result_items WHERE file_id=%s AND id=%s AND status IN ('invalid','error') FOR UPDATE",
-                    (file_id, item_id),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT id, data FROM result_items WHERE file_id=%s AND status IN ('invalid','error') FOR UPDATE",
-                    (file_id,),
-                ).fetchall()
+                query += ' AND id=%s'
+                params.append(item_id)
+            rows = [r for r in conn.execute(query + ' FOR UPDATE', params)
+                    if valid_nic(r['data'].get('NIC', ''))]
             if not rows:
                 return 0
             for row in rows:
+                if 'Result Note' in row['data']:
+                    row['data']['Result Note'] = without_invalid_note(row['data']['Result Note'])
                 next_status = data_status(row['data'])
                 if next_status == 'complete':
                     next_status = 'partial'
                 conn.execute(
                     """UPDATE result_items
-                       SET status=%s, note='', next_attempt_at=clock_timestamp(),
+                       SET data=%s, status=%s, note='', needs_review=FALSE, next_attempt_at=clock_timestamp(),
                            lease_owner=NULL, lease_token=NULL, lease_until=NULL
                        WHERE id=%s AND file_id=%s""",
-                    (next_status, row['id'], file_id),
+                    (Jsonb(row['data']), next_status, row['id'], file_id),
                 )
             conn.execute('UPDATE result_files SET revision=revision+1 WHERE id=%s', (file_id,))
-            label = f'Retried {len(rows)} invalid/error row' + ('' if len(rows) == 1 else 's')
+            label = f'Retried {len(rows)} review or invalid row' + ('' if len(rows) == 1 else 's')
             history.log(conn, 'Retry', file_id, label)
             return len(rows)
-
-    @staticmethod
-    def _add_staff(conn, file_id, name):
-        if name:
-            added = conn.execute('''INSERT INTO result_file_staff(file_id,name) VALUES (%s,%s)
-                            ON CONFLICT DO NOTHING RETURNING file_id''', (file_id, name)).fetchone()
-            if added:
-                history.log(conn, 'Staff assigned', file_id, name)
-
-    def add_staff(self, file_id, name):
-        with self.transaction() as conn:
-            if not conn.execute('SELECT id FROM result_files WHERE deleted_at IS NULL AND id=%s FOR KEY SHARE', (file_id,)).fetchone():
-                raise MissingFile
-            self._add_staff(conn, file_id, name)
 
     @staticmethod
     def _check_run_key(conn, file_id, worker, key_hash):
@@ -355,6 +381,11 @@ class PostgresStore(MonitoringStore):
         # session here in case its credential changed after request validation.
         common = api_key_fingerprint(os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY'))
         if not key_hash or key_hash == common:
+            # Do not silently move an active personal run to a shared credential.
+            if conn.execute('''SELECT 1 FROM result_active_run
+                    WHERE file_id=%s AND worker=%s AND key_hash IS NOT NULL
+                    AND key_hash IS DISTINCT FROM %s''', (file_id, worker, common)).fetchone():
+                raise RunBusy('Stop the current run before changing keys.', reason='key_busy')
             key_hash = None
         else:
             sid, _, tab_worker = worker.partition(':')
@@ -450,21 +481,17 @@ class PostgresStore(MonitoringStore):
                     (file_id, worker, worker + ':batch:'))
             return bool(stopped)
 
-    def claim(self, file_id, owner, *, key_hash=None, staff_name=None):
+    def claim(self, file_id, owner, *, key_hash=None):
         with self.transaction() as conn:
             self._reserve_run(conn, file_id, owner, key_hash=key_hash)
-            if history.reuse(conn,file_id,owner=owner):
-                self._add_staff(conn,file_id,staff_name)
+            history.reuse(conn,file_id,owner=owner)
             current = conn.execute('''SELECT * FROM result_items WHERE file_id=%s AND lease_owner=%s
                 AND lease_until>clock_timestamp() FOR UPDATE''', (file_id, owner)).fetchone()
             if current:
-                self._add_staff(conn, file_id, staff_name)
                 return public_item(current)
             token = uuid4()
-            row = conn.execute('''WITH next_item AS (
-                SELECT id FROM result_items WHERE file_id=%s
-                  AND status IN ('pending','partial','error') AND next_attempt_at<=clock_timestamp()
-                  AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+            row = conn.execute(f'''WITH next_item AS (
+                SELECT id FROM result_items WHERE {AVAILABLE_ITEM}
                 ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'error' THEN 1 ELSE 2 END,position
                 FOR UPDATE SKIP LOCKED LIMIT 1
             ) UPDATE result_items i SET lease_owner=%s,lease_token=%s,
@@ -473,13 +500,11 @@ class PostgresStore(MonitoringStore):
               (file_id, owner, token, LEASE_SECONDS)).fetchone()
             if not row:
                 conn.execute('DELETE FROM result_active_run WHERE file_id=%s AND worker=%s', (file_id, owner))
-            else:
-                self._add_staff(conn, file_id, staff_name)
             return public_item(row)
 
-    def claim_batch(self, file_id, owner_prefix, count=5, *, item_id=None, lease_token=None, key_hash=None, staff_name=None):
+    def claim_batch(self, file_id, owner_prefix, count=5, *, item_id=None, lease_token=None, key_hash=None):
         """Claim up to ``count`` available NICs for concurrent processing."""
-        count = max(1, min(int(count), 5))
+        count = max(1, min(int(count), 150))
         with self.transaction() as conn:
             self._reserve_run(conn, file_id, owner_prefix, key_hash=key_hash)
             claimed = []
@@ -499,15 +524,11 @@ class PostgresStore(MonitoringStore):
                     claimed.append({**public_item(current), 'lease_owner': current['lease_owner']})
             reused=history.reuse(conn,file_id,owner=owner_prefix)
             if reused:
-                self._add_staff(conn,file_id,staff_name)
                 claimed=[item for item in claimed if UUID(item['id']) not in reused]
             needed = count - len(claimed)
             if needed > 0:
-                candidates = conn.execute('''SELECT id FROM result_items
-                    WHERE file_id=%s
-                      AND status IN ('pending','partial','error')
-                      AND next_attempt_at<=clock_timestamp()
-                      AND (lease_until IS NULL OR lease_until<=clock_timestamp())
+                candidates = conn.execute(f'''SELECT id FROM result_items
+                    WHERE {AVAILABLE_ITEM}
                     ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'error' THEN 1 ELSE 2 END, position
                     FOR UPDATE SKIP LOCKED LIMIT %s''', (file_id, needed)).fetchall()
                 for candidate in candidates:
@@ -521,8 +542,6 @@ class PostgresStore(MonitoringStore):
                         claimed.append({**public_item(row), 'lease_owner': row['lease_owner']})
             if not claimed:
                 conn.execute('DELETE FROM result_active_run WHERE file_id=%s AND worker=%s', (file_id, owner_prefix))
-            else:
-                self._add_staff(conn, file_id, staff_name)
             return claimed
 
     def lease(self, file_id, item_id, owner, token, *, key_hash=None, check_saved=False):
@@ -562,6 +581,10 @@ class PostgresStore(MonitoringStore):
 
     def finish(self, file_id, item_id, owner, token, result=None, error=None, invalid=False):
         with self.transaction() as conn:
+            # A claim must not see a lease disappear between checking for
+            # saved results and reserving a duplicate in a different file.
+            # Shared mode lets independent saves commit concurrently.
+            conn.execute('SELECT pg_advisory_xact_lock_shared(7639041202672)')
             # File before item: match publishing/deletion and avoid deadlocks
             # with cascading deletes while a result is being saved.
             if not conn.execute('SELECT id FROM result_files WHERE deleted_at IS NULL AND id=%s FOR UPDATE', (file_id,)).fetchone():
@@ -579,6 +602,8 @@ class PostgresStore(MonitoringStore):
                 data.update({key: str(value).strip()[:32000] for key, value in result.items()
                              if key in data and key != 'NIC' and value is not None and str(value).strip()})
             status = 'invalid' if invalid else 'error' if error else data_status(data)
+            if status == 'pending' and result:
+                status = 'partial'
             fields = required_fields(data)
             note = 'Invalid NIC.' if invalid else error or ('Missing: ' + ', '.join(c for c in fields if not data[c]) if status=='partial' else '')
             if status == 'complete':
@@ -589,9 +614,9 @@ class PostgresStore(MonitoringStore):
                     note = data.get('Result Note', '')
             updated = conn.execute('''UPDATE result_items SET data=%s,status=%s,note=%s,attempts=attempts+1,
                 lease_owner=NULL,lease_token=NULL,lease_until=NULL,
-                next_attempt_at=clock_timestamp()+(%s * interval '1 second'),updated_at=clock_timestamp()
+                needs_review=%s,next_attempt_at=clock_timestamp(),updated_at=clock_timestamp()
                 WHERE id=%s RETURNING *''',
-                (Jsonb(data), status, note, 120 if status in ('partial','error') else 0, item_id)).fetchone()
+                (Jsonb(data), status, note, status in ('partial','error','pending'), item_id)).fetchone()
             conn.execute('UPDATE result_files SET revision=revision+1 WHERE id=%s', (file_id,))
             conn.execute('''DELETE FROM result_active_run WHERE file_id=%s AND NOT EXISTS (
                 SELECT 1 FROM result_items WHERE file_id=%s AND status IN ('pending','partial','error')
@@ -694,6 +719,111 @@ class PostgresStore(MonitoringStore):
             else:
                 conn.execute('DELETE FROM result_nonecap_keys WHERE sid=%s', (sid,))
 
+    def list_key_pool(self):
+        with self.transaction() as conn:
+            rows = conn.execute(
+                '''SELECT id, label, encrypted_key, enabled, last_error, cooldown_until, usage_count, last_used_at, created_at
+                   FROM result_nonecap_key_pool ORDER BY created_at ASC'''
+            ).fetchall()
+        out = []
+        fernet = _fernet()
+        for row in rows:
+            suffix = ''
+            try:
+                raw = fernet.decrypt(row['encrypted_key'].encode()).decode()
+                suffix = raw[-4:] if len(raw) >= 4 else ''
+            except (InvalidToken, Exception):
+                suffix = ''
+            out.append({
+                'id': str(row['id']),
+                'label': row['label'],
+                'enabled': bool(row['enabled']),
+                'last_error': row['last_error'],
+                'cooldown_until': row['cooldown_until'].isoformat() if row['cooldown_until'] else None,
+                'usage_count': int(row['usage_count'] or 0),
+                'last_used_at': row['last_used_at'].isoformat() if row['last_used_at'] else None,
+                'key_suffix': suffix,
+            })
+        return out
+
+    def add_pool_key(self, api_key, label=''):
+        key_id = uuid4()
+        encrypted = _fernet().encrypt(api_key.encode()).decode()
+        clean_label = str(label or '').strip()[:80]
+        with self.transaction() as conn:
+            conn.execute(
+                '''INSERT INTO result_nonecap_key_pool(id, label, encrypted_key, enabled)
+                   VALUES (%s, %s, %s, TRUE)''',
+                (key_id, clean_label, encrypted),
+            )
+        return {
+            'id': str(key_id),
+            'label': clean_label,
+            'enabled': True,
+            'last_error': '',
+            'cooldown_until': None,
+            'usage_count': 0,
+            'last_used_at': None,
+            'key_suffix': api_key[-4:] if len(api_key) >= 4 else '',
+        }
+
+    def update_pool_key(self, key_id, enabled):
+        with self.transaction() as conn:
+            row = conn.execute(
+                '''UPDATE result_nonecap_key_pool
+                   SET enabled=%s,
+                       last_error=CASE WHEN %s THEN '' ELSE last_error END,
+                       cooldown_until=CASE WHEN %s THEN NULL ELSE cooldown_until END
+                   WHERE id=%s RETURNING id, label, enabled''',
+                (bool(enabled), bool(enabled), bool(enabled), key_id),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_pool_key(self, key_id):
+        with self.transaction() as conn:
+            row = conn.execute(
+                'DELETE FROM result_nonecap_key_pool WHERE id=%s RETURNING id', (key_id,)
+            ).fetchone()
+        return bool(row)
+
+    def pool_key_count(self):
+        # Settings polling requires metadata only, never decrypted credentials.
+        with self.transaction() as conn:
+            row = conn.execute("""SELECT count(*) AS n FROM result_nonecap_key_pool
+                WHERE enabled=TRUE AND (cooldown_until IS NULL OR cooldown_until<=clock_timestamp())""").fetchone()
+        return int(row['n']) if row else 0
+
+    def active_pool_keys(self):
+        with self.transaction() as conn:
+            rows = conn.execute(
+                '''SELECT id, label, encrypted_key FROM result_nonecap_key_pool
+                   WHERE enabled=TRUE AND (cooldown_until IS NULL OR cooldown_until<=clock_timestamp())
+                   ORDER BY COALESCE(last_used_at, to_timestamp(0)) ASC, usage_count ASC'''
+            ).fetchall()
+        fernet = _fernet()
+        keys = []
+        for row in rows:
+            try:
+                raw = fernet.decrypt(row['encrypted_key'].encode()).decode().strip()
+            except (InvalidToken, Exception):
+                continue
+            if raw:
+                keys.append({'id': str(row['id']), 'label': row['label'], 'api_key': raw})
+        return keys
+
+    def record_pool_key_outcome(self, key_id, *, used=False, error='', cooldown_seconds=0, disable=False):
+        with self.transaction() as conn:
+            conn.execute(
+                '''UPDATE result_nonecap_key_pool
+                   SET usage_count = usage_count + CASE WHEN %s THEN 1 ELSE 0 END,
+                       last_used_at = CASE WHEN %s THEN clock_timestamp() ELSE last_used_at END,
+                       last_error = CASE WHEN %s <> '' THEN %s ELSE last_error END,
+                       cooldown_until = CASE WHEN %s > 0 THEN clock_timestamp() + (%s * interval '1 second') ELSE cooldown_until END,
+                       enabled = CASE WHEN %s THEN FALSE ELSE enabled END
+                   WHERE id=%s''',
+                (bool(used), bool(used), error, error[:200], int(cooldown_seconds), int(cooldown_seconds), bool(disable), key_id),
+            )
+
     def snapshot(self, file_id):
         with self.transaction(snapshot=True) as conn:
             file = conn.execute('SELECT * FROM result_files WHERE deleted_at IS NULL AND id=%s', (file_id,)).fetchone()
@@ -711,7 +841,7 @@ class PostgresStore(MonitoringStore):
         return dict(row)
 
     @contextmanager
-    def workbook_update(self, file_id):
+    def workbook_update(self, file_id, *, for_blob=False):
         # Keep the per-file lock until the Blob overwrite and metadata commit.
         # Other publishers wait here; result commits wait only during this save,
         # never while a person is completing CAPTCHA. Plain MVCC reads below
@@ -720,6 +850,10 @@ class PostgresStore(MonitoringStore):
             file = conn.execute('SELECT * FROM result_files WHERE deleted_at IS NULL AND id=%s FOR UPDATE', (file_id,)).fetchone()
             if not file:
                 raise MissingFile
+            if for_blob and file.get('blob_removed_at'):
+                # OneDrive may still need rows after Blob expiry.
+                yield dict(file), [], conn
+                return
             rows = conn.execute('''SELECT i.data, i.status FROM result_file_rows r JOIN result_items i
                 ON i.file_id=r.file_id AND i.nic=r.nic WHERE r.file_id=%s ORDER BY r.ordinal''', (file_id,)).fetchall()
             yield dict(file), [dict(row['data'], _invalid=True) if row['status']=='invalid' else row['data'] for row in rows], conn

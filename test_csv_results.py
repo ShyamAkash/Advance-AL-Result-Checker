@@ -21,12 +21,24 @@ def saved(nic, title, subjects=('PHYSICS', 'COMBINED MATHEMATICS')):
 
 
 class CSVResultsTests(unittest.TestCase):
+    def test_recovered_row_does_not_import_as_invalid_again(self):
+        record=saved('200012345678','Maths')
+        original=csv_results.render([dict(record,_invalid=True)])
+        self.assertTrue(core.import_records(original)[0]['_invalid'])
+        record['Result Note']='Keep this note'
+        recovered=core.import_records(core.update_workbook(original,[record]))[0]
+        self.assertNotIn('_invalid',recovered)
+        self.assertEqual(recovered['Result Note'],'Keep this note')
+        self.assertEqual(recovered['ICT Grade'],'A')
+
     def test_roster_imports_only_nic_and_district(self):
         raw = (b'source_code,id,first_name,last_name,id_number,phone_number,whatsapp_number,telegram_number,district,school\n'
                b'123,12345,Ignored,Names,012345678901,111,222,333, Galle ,Unused\n'
                b'123,12346,Ignored,Names,,444,555,666,Kandy,Unused\n'
                b',12347,Ignored,Names,123456789V,777,888,999,Matara,Unused\n')
-        rows = csv_results.read_ids(raw).records
+        imported = csv_results.read_ids(raw)
+        self.assertEqual(imported.missing_rows, (3,))
+        rows = imported.records
         self.assertEqual([r['NIC'] for r in rows], ['012345678901', '123456789V'])
         self.assertEqual([r['District'] for r in rows], ['Galle', 'Matara'])
         for row in rows:

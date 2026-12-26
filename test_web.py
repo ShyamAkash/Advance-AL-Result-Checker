@@ -58,6 +58,11 @@ class CoreTests(unittest.TestCase):
         imported=core.import_workbook(workbook([[None],[NIC]]))
         self.assertTrue(imported.has_title_row);self.assertEqual(imported.records[0]['NIC'],NIC)
 
+    def test_mistyped_first_number_is_not_treated_as_a_heading(self):
+        imported=core.import_workbook(workbook([['20001234567'],[NIC]]))
+        self.assertFalse(imported.has_title_row)
+        self.assertEqual([r['NIC'] for r in imported.records],['20001234567',NIC])
+
     def test_headerless_first_row_counts_toward_import_limit(self):
         with patch.object(core,'MAX_ROWS',1),self.assertRaises(ValueError):
             core.import_workbook(workbook([[NIC],['912345678V']]))
@@ -388,6 +393,17 @@ class AuthAndApiTests(unittest.TestCase):
         self.assertEqual(response.status_code,200,response.text);self.assertEqual(response.content,data)
         self.assertIn('partial.xlsx',response.headers['content-disposition'])
 
+    def test_missing_blob_rebuilds_saved_rows(self):
+        self.signin()
+        file={'has_title_row':True,'name':'partial.xlsx','source_url':'https://test/private'}
+        self.store.metadata.return_value=file
+        self.store.snapshot.return_value=(file,[{'NIC':NIC}])
+        self.blobs.get.side_effect=RuntimeError('offline')
+        response=self.client.get(f'/api/files/{self.file_id}/excel')
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.headers['X-Reconstructed'],'true')
+        self.assertEqual(core.import_nics(response.content),[NIC])
+
     def test_download_still_reports_a_missing_blob(self):
         self.signin();self.store.metadata.return_value={'has_title_row':True,'name':'partial.xlsx','source_url':'https://test/private'}
         self.blobs.get.side_effect=RuntimeError('offline')
@@ -402,11 +418,11 @@ class AuthAndApiTests(unittest.TestCase):
         response=self.client.get(f'/api/files/{self.file_id}/rows?view=complete')
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(len(response.json()['rows']),50);self.assertTrue(response.json()['has_more'])
-        self.store.rows.assert_called_with(self.file_id,0,51,view='complete')
+        self.store.rows.assert_called_with(self.file_id,0,51,view='complete',search='')
         self.store.rows.return_value=[self.item]
         response=self.client.get(f'/api/files/{self.file_id}/rows?offset=50&view=saved')
         self.assertEqual(len(response.json()['rows']),1);self.assertFalse(response.json()['has_more'])
-        self.store.rows.assert_called_with(self.file_id,50,51,view='saved')
+        self.store.rows.assert_called_with(self.file_id,50,51,view='saved',search='')
 
     def test_rows_reject_invalid_filters_and_offsets(self):
         self.signin()
@@ -424,17 +440,12 @@ class AuthAndApiTests(unittest.TestCase):
         self.assertEqual(self.client.put('/api/admin/settings',json={}).status_code,404)
         self.assertEqual(self.client.get('/api/helper-extension.zip').status_code,404)
 
-    def test_staff_required_even_for_direct_starts(self):
+    def test_claim_only_requires_worker(self):
         self.signin()
-        for path in ('claim','auto-solve-batch'):
-            for name in (None,'  ','x'*101):
-                payload={'worker_id':str(self.worker)}
-                if name is not None:
-                    payload['staff_name']=name
-                response=self.client.post(f'/api/files/{self.file_id}/{path}',json=payload)
-                self.assertEqual(response.status_code,422)
-        self.store.claim.assert_not_called()
-        self.store.claim_batch.assert_not_called()
+        self.store.claim.return_value=self.item
+        response=self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker)})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertNotIn('staff_name',self.store.claim.call_args.kwargs)
 
     def test_missing_workbook_download_returns_not_found(self):
         self.signin(True);self.store.metadata.side_effect=MissingFile()
@@ -442,8 +453,8 @@ class AuthAndApiTests(unittest.TestCase):
         self.blobs.get.assert_not_called()
 
     def test_separate_logins_have_separate_worker_owners(self):
-        self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker),'staff_name':'Sam'});first=self.store.claim.call_args.args[1]
-        self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker),'staff_name':'Sam'});second=self.store.claim.call_args.args[1]
+        self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker)});first=self.store.claim.call_args.args[1]
+        self.signin();self.client.post(f'/api/files/{self.file_id}/claim',json={'worker_id':str(self.worker)});second=self.store.claim.call_args.args[1]
         self.assertNotEqual(first,second)
 
     def test_busy_file_returns_conflict_and_stop_is_session_scoped(self):
@@ -451,7 +462,7 @@ class AuthAndApiTests(unittest.TestCase):
         self.store.claim.side_effect=RunBusy()
         url=f'/api/files/{self.file_id}'
         payload={'worker_id':str(self.worker)}
-        response=self.client.post(url+'/claim',json={**payload,'staff_name':'Sam'})
+        response=self.client.post(url+'/claim',json=payload)
         self.assertEqual(response.status_code,409)
         self.assertEqual(response.json()['error_kind'],'run_busy')
         self.assertIn('already running',response.json()['detail'])
@@ -598,10 +609,13 @@ class OfficialTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OfficialError) as error:await self.request(500,{'errMsge':'Invalid NIC Number'})
         self.assertEqual(error.exception.kind,'invalid')
 
-    async def test_not_found_payload_variants(self):
-        for message in ['Candidate details not found','No results found for this NIC','No matching records found','The NIC is incorrect','Cannot find results for given NIC']:
-            with self.subTest(message=message),self.assertRaises(OfficialError) as error:await self.request(500,{'message':message})
-            self.assertEqual(error.exception.kind,'invalid')
+    async def test_ambiguous_errors_and_outages_are_not_terminal(self):
+        for code,message in [(500,'Candidate details not found'),(200,'No results found for this NIC'),
+                             (500,'No matching records found'),(429,'Invalid NIC'),(503,'Invalid NIC'),
+                             (500,'Invalid result format'),(403,'Invalid NIC'),(200,'Invalid NIC service')]:
+            with self.subTest(code=code,message=message),self.assertRaises(OfficialError) as error:
+                await self.request(code,{'message':message})
+            self.assertEqual(error.exception.kind,'unavailable')
 
     async def test_captcha_error_is_not_invalid_nic(self):
         with self.assertRaises(OfficialError) as error:await self.request(403,{'errMsge':'Invalid CAPTCHA token for NIC'})

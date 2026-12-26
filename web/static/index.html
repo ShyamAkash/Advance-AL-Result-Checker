@@ -21,6 +21,7 @@
 <section class="dashboard-section"><div class="section-head"><h2>Auto-Solve (NoneCap)</h2></div>
 <div class="nonecap-settings"><label class="setting"><input id="nonecap-enabled" type="checkbox">Enable auto-solve</label><label class="setting"><input id="nonecap-common-key" type="checkbox">Allow users to use common API key</label><label class="setting"><input id="nonecap-user-keys" type="checkbox">Allow users to use their own API key</label></div>
 <p id="nonecap-common-status" class="muted small" hidden></p>
+<div class="key-pool-panel"><h3>API Key Pool</h3><p class="muted small">Requests automatically distribute across enabled keys. Cooled-down or failing keys are skipped.</p><form id="pool-key-form" class="onedrive-form"><label>Label<input id="pool-key-label" type="text" maxlength="80" placeholder="Key 1"></label><label class="link-input">API key<input id="pool-key-input" type="password" placeholder="NoneCap API key" autocomplete="off" required></label><button id="add-pool-key" type="submit">Add key</button></form><div id="pool-keys-list" class="connection-list"></div></div>
 </section>
 <section class="dashboard-section"><div class="section-head"><h2>OneDrive</h2><button id="connect-microsoft">Connect OneDrive</button></div>
 <p id="microsoft-setup" class="muted" hidden>OneDrive needs deployment setup.</p>
@@ -36,14 +37,15 @@
 <header class="section-head"><h1 id="page-title">Files</h1></header>
 <div class="file-tabs"><button id="active-files" class="plain active" aria-pressed="true">In progress</button><button id="completed-files" class="plain" aria-pressed="false">Completed</button></div>
 <form id="upload-form" class="upload" hidden>
-<div id="drop-zone" class="drop-zone" role="button" tabindex="0" aria-label="Drop CSV or Excel file here or click to browse">
-<input id="file" type="file" accept=".csv,.xlsx,.xlsm" required aria-label="CSV or Excel file" hidden>
-<div id="drop-zone-label"><strong>Drop CSV / Excel file here</strong><span class="muted"> or click to browse (.csv, .xlsx, .xlsm · max 3 MB)</span></div>
+<div id="drop-zone" class="drop-zone" role="button" tabindex="0" aria-label="Drop CSV or Excel files here or click to browse">
+<input id="file" type="file" accept=".csv,.xlsx,.xlsm" multiple aria-label="CSV or Excel files" hidden>
+<div id="drop-zone-label"><strong>Drop CSV / Excel files here</strong><span class="muted"> or click to browse (.csv, .xlsx, .xlsm · 3 MB each)</span></div>
 <div id="upload-preview" class="upload-preview" hidden></div>
 </div>
-<div class="upload-controls"><input id="year" type="number" min="1900" max="2099" aria-label="Exam year" required><input id="upload-staff" maxlength="100" placeholder="Staff (optional)" aria-label="Upload staff name"><button id="upload" type="submit">Upload</button></div>
+<div class="upload-controls"><label for="year">Exam year</label><input id="year" type="number" min="1900" max="2099" aria-label="Exam year" required><button id="upload" type="submit">Upload</button></div>
 </form>
-<div id="files-filter" class="files-filter"><input id="files-search" type="search" placeholder="Search files or staff..." aria-label="Search files or staff"><select id="files-year" aria-label="Filter by year"><option value="">All years</option></select></div>
+<div id="upload-report" role="status" hidden></div>
+<div id="files-filter" class="files-filter"><input id="files-search" type="search" placeholder="Search files or year..." aria-label="Search files or year"><select id="files-year" aria-label="Filter by year"><option value="">All years</option></select><div id="solve-all-files-bar" class="actions" hidden><select id="solve-all-concurrency" aria-label="Workers per batch"><option value="5">5 workers</option><option value="50">50 workers</option><option value="150">150 workers</option></select><button id="solve-all-files-btn" type="button" class="outline">Solve all files</button></div></div><p id="solve-all-files-status" class="muted small" role="status" hidden></p>
 <div class="table-wrap"><table class="file-table"><thead><tr><th>File</th><th>Progress</th><th>Status</th><th></th></tr></thead><tbody id="files-body"></tbody></table><p id="empty" hidden>No files.</p></div>
 </section>
 <section id="work-view" hidden>
@@ -53,24 +55,17 @@
 <section id="check-panel" class="check-panel"><div class="nic-line"><div class="nic-group"><h2 id="nic">—</h2><button id="copy-nic" type="button" class="plain copy-btn" aria-label="Copy current NIC" hidden>Copy</button></div><span id="item-status"></span></div><div id="previous-result"></div>
 <div id="inline-panel"><div id="captcha"></div><button id="fetch-inline" disabled>Fetch</button></div>
 <p id="work-message" role="status"></p>
-<div id="nonecap-panel" class="nonecap-user-panel" hidden><div class="actions"><button id="auto-solve" disabled>Auto-solve</button><button id="auto-solve-5" class="outline" disabled>Auto-solve 5</button><button id="auto-solve-all" class="outline" disabled>Auto-solve all</button><button id="nonecap-key-btn" class="plain" hidden>API Key</button><label class="setting sound-toggle"><input id="auto-solve-sound" type="checkbox" checked>Alert sound</label></div><p id="auto-solve-message" role="status"></p></div>
+<div id="nonecap-panel" class="nonecap-user-panel" hidden><div class="actions"><button id="auto-solve-all" class="outline" disabled>Solve all (5)</button><button id="auto-solve-50" class="outline" disabled>Solve all (50)</button><button id="auto-solve-150" class="outline" disabled>Solve all (150)</button><button id="nonecap-key-btn" class="plain" hidden>API Key</button><label class="setting sound-toggle"><input id="auto-solve-sound" type="checkbox" checked>Alert sound</label></div><p id="auto-solve-message" role="status"></p></div>
 <div class="actions bottom-actions"><button id="next" class="outline">Next NIC →</button><button id="skip" class="plain" disabled>Skip</button></div>
 </section>
 <section id="file-results"><div class="section-head"><h2 id="data-title">Current data</h2><button id="download-results" class="plain">Download Excel ↓</button></div>
 <p id="data-progress" class="data-progress" aria-live="polite"></p>
-<div class="results-tools"><label for="rows-view">Show</label><select id="rows-view"><option value="saved">Filled</option><option value="complete">Completed</option><option value="partial">Partial</option><option value="pending">Pending</option><option value="all">All NICs</option><option value="invalid">Invalid</option><option value="error">Error</option></select><input id="rows-search" type="search" placeholder="Search NIC or name..." aria-label="Search current data"><button id="retry-all-invalid" type="button" class="plain" hidden>Retry invalid/errors</button></div>
+<div class="results-tools"><label for="rows-view">Show</label><select id="rows-view"><option value="saved">Filled</option><option value="complete">Completed</option><option value="partial">Partial</option><option value="pending">Pending</option><option value="all">All NICs</option><option value="invalid">Invalid</option><option value="error">Error</option><option value="review">Needs review</option></select><input id="rows-search" type="search" placeholder="Search NIC or name..." aria-label="Search current data"><button id="retry-all-invalid" type="button" class="plain" hidden>Retry invalid / review</button></div>
 <div class="table-wrap results-table" tabindex="0" aria-label="Results, scroll horizontally"><table><thead><tr><th>NIC</th><th>Student Name</th><th>District Rank</th><th>Island Rank</th><th>Z-Score</th><th>Subject Stream</th><th>ICT Grade</th><th>Status</th><th></th></tr></thead><tbody id="rows-body"></tbody></table><p id="rows-empty" hidden>No data.</p></div>
 <div class="pagination"><span id="rows-page"></span><button id="previous-page" class="plain" aria-label="Previous page">←</button><button id="next-page" class="plain" aria-label="Next page">→</button></div></section>
 </div>
 </section>
 </main>
-<dialog id="staff-dialog">
-<form id="staff-form" method="dialog">
-<h2>Start file</h2>
-<label for="staff-input">Staff member name</label>
-<input id="staff-input" maxlength="100" autocomplete="off" required autofocus>
-<div class="actions"><button type="button" class="plain" id="cancel-staff">Cancel</button><button>Start</button></div>
-</form></dialog>
 <dialog id="drive-connect-dialog"><div class="section-head"><h2>Connect OneDrive</h2><button id="close-drive-connect" class="plain" aria-label="Close">×</button></div>
 <p>Run <a href="/api/superadmin/onedrive/setup">setup</a> once on your computer with <code>py connect_onedrive.py</code>, then upload its connection file. <a href="https://rclone.org/downloads/" target="_blank" rel="noopener">rclone</a> must be installed.</p>
 <p id="drive-connect-status" class="muted" role="status" aria-live="polite" hidden></p>

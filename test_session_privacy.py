@@ -96,6 +96,19 @@ class SessionPrivacyTests(unittest.TestCase):
         with self.store.transaction() as conn:
             self.assertEqual(conn.execute('SELECT count(*) AS n FROM result_nonecap_keys').fetchone()['n'],0)
 
+    def test_tab_credentials_removed_after_logout_and_expiry(self):
+        for sid in ('active','ended','expired'):
+            self.session(sid)
+            with self.store.transaction() as conn:
+                conn.execute("INSERT INTO result_nonecap_worker_keys(sid,worker_id,encrypted_key) VALUES (%s,'tab','opaque')",(sid,))
+        self.store.end_session('ended')
+        with self.store.transaction() as conn:
+            self.assertIsNone(conn.execute("SELECT sid FROM result_nonecap_worker_keys WHERE sid='ended'").fetchone())
+            conn.execute("UPDATE result_sessions SET expires_at=now()-interval '1 minute' WHERE sid='expired'")
+        self.session('new')
+        with self.store.transaction() as conn:
+            self.assertEqual(conn.execute('SELECT sid FROM result_nonecap_worker_keys').fetchall(),[{'sid':'active'}])
+
     def test_logout_and_concurrent_key_save_cannot_leave_a_revoked_key(self):
         for _ in range(3):
             sid=uuid4().hex;self.session(sid);barrier=threading.Barrier(2)

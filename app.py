@@ -18,7 +18,7 @@ import psycopg
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictBool, field_validator
+from pydantic import BaseModel, Field, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from web import csv_results, reports, history, cleanup
@@ -235,7 +235,7 @@ def workbook_type(name):
 
 
 def publish_snapshot(store, blobs, file_id):
-    with store.workbook_update(file_id) as (file, records, conn):
+    with store.workbook_update(file_id, for_blob=True) as (file, records, conn):
         if file.get('blob_removed_at'):
             return True
         # Existing deployments may still point at a generated result snapshot.
@@ -305,9 +305,10 @@ async def preview_upload(file: UploadFile=File(...), session=Depends(admin_sessi
     seen = set()
     for record in imported.records:
         nic = record.get('NIC', '')
-        if nic in seen and valid_nic(nic):
+        if nic and nic in seen:
             continue
-        seen.add(nic)
+        if nic:
+            seen.add(nic)
         if record.get('_invalid') or not valid_nic(nic):
             invalid += 1
             if len(invalid_preview) < 10:
@@ -323,18 +324,18 @@ async def preview_upload(file: UploadFile=File(...), session=Depends(admin_sessi
     return {
         'filename': name,
         'format': fmt,
-        'total': len(seen),
+        'total': complete + partial + pending + invalid,
         'complete': complete,
         'partial': partial,
         'pending': pending,
         'invalid': invalid,
         'invalid_preview': invalid_preview,
+        'missing_rows': imported.missing_rows,
     }
 
 
 @app.post('/api/admin/files')
 async def upload_file(tasks: BackgroundTasks, file: UploadFile=File(...), year: str | None = Form(None),
-                      staff_name: str = Form('', max_length=100),
                       session=Depends(admin_session),store=Depends(get_store),blobs=Depends(get_blobs)):
     name=(file.filename or 'input.xlsx').replace('\\','/').split('/')[-1][:200]
     extension=Path(name).suffix.lower()
@@ -346,7 +347,6 @@ async def upload_file(tasks: BackgroundTasks, file: UploadFile=File(...), year: 
         raise HTTPException(400, 'Invalid year.')
     content=await file.read(MAX_UPLOAD_BYTES+1)
     try:
-        staff_name = reports.staff_name(staff_name) if staff_name.strip() else None
         if extension == '.csv':
             imported = await run_in_threadpool(csv_results.read_ids, content)
             name = name[:-4] + '.xlsx'
@@ -366,15 +366,14 @@ async def upload_file(tasks: BackgroundTasks, file: UploadFile=File(...), year: 
     except Exception:
         raise HTTPException(503,'Could not save upload to Blob.') from None
     try:
-        result=await run_in_threadpool(store.create_file,file_id,name,year,source,imported.records,has_title_row=imported.has_title_row,
-                                         **({'staff_name':staff_name} if staff_name else {}))
+        result=await run_in_threadpool(store.create_file,file_id,name,year,source,imported.records,has_title_row=imported.has_title_row)
     except Exception:
         try: await run_in_threadpool(blobs.delete,source['pathname'])
         except Exception: pass
         raise
     tasks.add_task(cleanup.schedule,file_id)
     synced=await run_in_threadpool(try_snapshot,store,blobs,file_id)
-    return {**result,'excel_synced':synced}
+    return {**result,'excel_synced':synced,'missing_rows':imported.missing_rows}
 
 
 class DeleteFile(BaseModel):
@@ -396,19 +395,20 @@ def restore_file(file_id: UUID,session=Depends(superadmin_session),store=Depends
     return {'ok':True}
 
 
+@app.delete('/api/superadmin/files/{file_id}/permanent')
+def purge_file(file_id: UUID, body: DeleteFile, session=Depends(superadmin_session),
+               store=Depends(get_store), blobs=Depends(get_blobs)):
+    if not body.confirmed:
+        raise HTTPException(400, 'Confirm permanent deletion.')
+    try:
+        history.purge(store, blobs, file_id)
+    except history.CleanupFailed:
+        raise HTTPException(503, 'Storage cleanup failed. File kept in the recycle bin.') from None
+    return {'ok': True}
+
+
 class Worker(BaseModel):
     worker_id: UUID
-
-
-class RunStart(Worker):
-    staff_name: str | None = Field(default=None, max_length=100)
-
-    @field_validator('staff_name')
-    @classmethod
-    def validate_name(cls, value):
-        if value is None or not value.strip():
-            return None
-        return reports.staff_name(value)
 
 
 class Assignment(Worker):
@@ -421,11 +421,11 @@ class Verification(Assignment):
 
 
 @app.post('/api/files/{file_id}/claim')
-def claim(file_id: UUID, body: RunStart, tasks: BackgroundTasks, session=Depends(authenticated),
+def claim(file_id: UUID, body: Worker, tasks: BackgroundTasks, session=Depends(authenticated),
           store=Depends(get_store), blobs=Depends(get_blobs)):
     key_hash = resolve_own_key_hash(session, store, worker_id=str(body.worker_id))
     kwargs = {'key_hash': key_hash} if key_hash else {}
-    item=store.claim(file_id, owner(session, body.worker_id), staff_name=body.staff_name, **kwargs)
+    item=store.claim(file_id, owner(session, body.worker_id), **kwargs)
     if item is None:
         file=store.get_file(file_id)
         if file.get('reused'):
@@ -486,7 +486,7 @@ async def lookup(file_id: UUID,body: Verification,background_tasks: BackgroundTa
 
 @app.get('/api/files/{file_id}/rows')
 def saved_rows(file_id: UUID, offset: int=Query(0,ge=0,le=MAX_ROWS),
-               view: Literal['saved','complete','partial','pending','all','invalid','error']='saved',
+               view: Literal['saved','complete','partial','pending','all','invalid','error','review']='saved',
                q: str = Query('', max_length=160),
                session=Depends(authenticated),store=Depends(get_store)):
     rows=store.rows(file_id,offset,51,view=view,search=q)
@@ -497,7 +497,7 @@ def saved_rows(file_id: UUID, offset: int=Query(0,ge=0,le=MAX_ROWS),
 def retry_item(file_id: UUID, item_id: UUID, session=Depends(authenticated), store=Depends(get_store)):
     retried = store.retry_items(file_id, item_id=item_id)
     if not retried:
-        raise HTTPException(409, 'Only invalid or error rows can be retried.')
+        raise HTTPException(409, 'Retry requires an idle invalid or review row with a correctly formatted NIC.')
     return {'retried': retried, 'file': store.get_file(file_id)}
 
 
@@ -512,14 +512,14 @@ def file_rows(file_id: UUID,offset:int=0,session=Depends(admin_session),store=De
     return {'rows':store.rows(file_id,max(0,offset),50)}
 
 
-def reconstructed(store,file_id):
-    file,records=store.snapshot(file_id)
+def reconstructed(store,file_id, snapshot=None):
+    file,records=snapshot or store.snapshot(file_id)
     content=csv_results.render(records,report=True)
     name=Path(file['name']).stem+'.xlsx'
     history.audit(store,'Download rebuilt',[file_id])
     return StreamingResponse(io.BytesIO(content),media_type=XLSX_TYPE,
         headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(name,safe=''),
-                 'X-Excel-Synced':'true','X-Reconstructed':'true'})
+                 'X-Excel-Synced':str(bool(file.get('blob_removed_at'))).lower(),'X-Reconstructed':'true'})
 
 
 @app.get('/api/files/{file_id}/excel')
@@ -539,8 +539,11 @@ def download_excel(file_id: UUID,session=Depends(authenticated),store=Depends(ge
                 _, records = store.snapshot(file_id)
                 content = update_workbook(content, records, has_title_row=file['has_title_row'])
     except Exception:
-        if store.metadata(file_id).get('blob_removed_at'):
-            return reconstructed(store,file_id)
+        # A Blob can disappear before its expiry transaction commits. Keep
+        # the saved report downloadable even when the original is offline.
+        snapshot = store.snapshot(file_id)
+        if snapshot[1]:
+            return reconstructed(store, file_id, snapshot)
         raise HTTPException(503,'Workbook unavailable.') from None
     history.audit(store,'Download',[file_id])
     return StreamingResponse(io.BytesIO(content),media_type=workbook_type(file['name']),
@@ -580,16 +583,24 @@ def sync_excel(file_id: UUID,session=Depends(admin_session),store=Depends(get_st
     return {'ok':True}
 
 
+def shared_pool_allowed(session, settings):
+    # Pooled keys are shared credentials and must obey the common-key permission.
+    return session['role'] == 'superadmin' or bool(
+        settings.get('nonecap_enabled') and settings.get('nonecap_common_key_allowed'))
+
+
 @app.get('/api/nonecap/settings')
 def nonecap_settings(worker_id: str | None = Query(None, max_length=128),
                      session=Depends(authenticated), store=Depends(get_store)):
     settings = store.get_nonecap_settings()
-    own_key = store.get_nonecap_key(session['sid'], worker_id=worker_id) if worker_id else store.get_nonecap_key(session['sid'])
+    is_superadmin = session['role'] == 'superadmin'
+    own_key = None
+    if is_superadmin or (settings.get('nonecap_enabled') and settings.get('nonecap_user_keys_allowed')):
+        own_key = store.get_nonecap_key(session['sid'], worker_id=worker_id) if worker_id else store.get_nonecap_key(session['sid'])
     has_own_key = bool(own_key)
     common_key = os.environ.get('NONECAP_API') or os.environ.get('NONECAP_API_KEY')
     is_common_key = bool(has_own_key and common_key and api_key_fingerprint(own_key) == api_key_fingerprint(common_key))
     key_suffix = own_key[-4:] if isinstance(own_key, str) and len(own_key) >= 4 else ''
-    is_superadmin = session['role'] == 'superadmin'
     common_configured = bool(common_key)
     enabled = is_superadmin or bool(settings.get('nonecap_enabled'))
     user_keys_allowed = is_superadmin or bool(settings.get('nonecap_user_keys_allowed'))
@@ -601,6 +612,7 @@ def nonecap_settings(worker_id: str | None = Query(None, max_length=128),
             'has_own_key': has_own_key,
             'is_common_key': is_common_key,
             'key_suffix': key_suffix,
+            'pool_count': int(store.pool_key_count()) if shared_pool_allowed(session, settings) else 0,
             'nonecap_enabled': bool(settings.get('nonecap_enabled')),
             'nonecap_user_keys_allowed': bool(settings.get('nonecap_user_keys_allowed')),
             'nonecap_common_key_allowed': bool(settings.get('nonecap_common_key_allowed'))}
@@ -651,6 +663,43 @@ def delete_nonecap_key(worker_id: str | None = Query(None, max_length=128),
         store.delete_nonecap_key(session['sid'])
     return {'ok': True}
 
+class PoolKeyCreate(BaseModel):
+    api_key: str = Field(min_length=1, max_length=512)
+    label: str = Field(default='', max_length=80)
+
+
+class PoolKeyUpdate(BaseModel):
+    enabled: StrictBool
+
+
+@app.get('/api/superadmin/nonecap/keys')
+def list_pool_keys(session=Depends(superadmin_session), store=Depends(get_store)):
+    return {'keys': store.list_key_pool()}
+
+
+@app.post('/api/superadmin/nonecap/keys')
+def create_pool_key(body: PoolKeyCreate, session=Depends(superadmin_session), store=Depends(get_store)):
+    key = body.api_key.strip()
+    if not key:
+        raise HTTPException(400, 'Enter an API key.')
+    return {'key': store.add_pool_key(key, label=body.label)}
+
+
+@app.patch('/api/superadmin/nonecap/keys/{key_id}')
+def patch_pool_key(key_id: UUID, body: PoolKeyUpdate, session=Depends(superadmin_session), store=Depends(get_store)):
+    updated = store.update_pool_key(key_id, body.enabled)
+    if not updated:
+        raise HTTPException(404, 'API key not found.')
+    return {'key': updated}
+
+
+@app.delete('/api/superadmin/nonecap/keys/{key_id}')
+def remove_pool_key(key_id: UUID, session=Depends(superadmin_session), store=Depends(get_store)):
+    if not store.delete_pool_key(key_id):
+        raise HTTPException(404, 'API key not found.')
+    return {'ok': True}
+
+
 
 def resolve_own_key_hash(session, store, worker_id=None):
     settings = store.get_nonecap_settings()
@@ -688,8 +737,8 @@ class AutoSolve(Assignment):
     pass
 
 
-class AutoSolveBatch(RunStart):
-    count: int = Field(default=5, ge=1, le=5)
+class AutoSolveBatch(Worker):
+    count: int = Field(default=5, ge=1, le=150)
     item_id: UUID | None = None
     lease_token: UUID | None = None
 
@@ -743,12 +792,20 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
     if (body.item_id is None) != (body.lease_token is None):
         raise HTTPException(422, 'Provide both item_id and lease_token.')
     settings = await run_in_threadpool(store.get_nonecap_settings)
-    api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=str(body.worker_id))
+    pool_keys = []
+    if shared_pool_allowed(session, settings) and hasattr(store, 'active_pool_keys'):
+        maybe_pool = await run_in_threadpool(store.active_pool_keys)
+        if isinstance(maybe_pool, list):
+            pool_keys = maybe_pool
+    if pool_keys:
+        api_key = pool_keys[0]['api_key']
+    else:
+        api_key = await run_in_threadpool(resolve_nonecap_api_key, session, settings, store, worker_id=str(body.worker_id))
     key_hash = api_key_fingerprint(api_key)
     actor = owner(session, body.worker_id)
     items = await run_in_threadpool(
         store.claim_batch, file_id, actor, body.count,
-        item_id=body.item_id, lease_token=body.lease_token, key_hash=key_hash, staff_name=body.staff_name,
+        item_id=body.item_id, lease_token=body.lease_token, key_hash=key_hash,
     )
     file = await run_in_threadpool(store.get_file, file_id)
     if not items:
@@ -761,22 +818,28 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
             'excel_synced': file['excel_synced'], 'file': file,
         }
 
-    async def solve_one(item):
-        try:
-            result = await solve_nonecap(item['nic'], api_key, file['exam_year'])
-            return {'item': item, 'ok': True, 'values': result['values']}
-        except NonecapError as exc:
-            return {
-                'item': item, 'ok': False, 'kind': exc.kind,
-                'message': exc.message, 'retry_after': getattr(exc, 'retry_after', None),
-            }
-        except Exception as exc:
-            return {
-                'item': item, 'ok': False, 'kind': 'captcha_unavailable',
-                'message': f'CAPTCHA service error: {str(exc)[:150]}', 'retry_after': None,
-            }
+    sem = asyncio.Semaphore(max(1, min(len(items), body.count, 150)))
 
-    outcomes = await asyncio.gather(*(solve_one(item) for item in items))
+    async def solve_one(idx, item):
+        chosen = pool_keys[idx % len(pool_keys)] if pool_keys else None
+        key_to_use = chosen['api_key'] if chosen else api_key
+        pool_id = chosen['id'] if chosen else None
+        async with sem:
+            try:
+                result = await solve_nonecap(item['nic'], key_to_use, file['exam_year'])
+                return {'item': item, 'ok': True, 'values': result['values'], 'pool_id': pool_id}
+            except NonecapError as exc:
+                return {
+                    'item': item, 'ok': False, 'kind': exc.kind, 'pool_id': pool_id,
+                    'message': exc.message, 'retry_after': getattr(exc, 'retry_after', None),
+                }
+            except Exception as exc:
+                return {
+                    'item': item, 'ok': False, 'kind': 'captcha_unavailable', 'pool_id': pool_id,
+                    'message': f'CAPTCHA service error: {str(exc)[:150]}', 'retry_after': None,
+                }
+
+    outcomes = await asyncio.gather(*(solve_one(idx, item) for idx, item in enumerate(items)))
 
     def commit_outcomes():
         solved = partial = invalid = errors = released = 0
@@ -796,6 +859,8 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
             if outcome['ok']:
                 try:
                     saved = store.finish(file_id, item_uuid, item_owner, item_token, outcome['values'])
+                    if outcome.get('pool_id') and hasattr(store, 'record_pool_key_outcome'):
+                        store.record_pool_key_outcome(outcome['pool_id'], used=True)
                     changed = True
                     if saved['status'] == 'complete':
                         solved += 1
@@ -831,10 +896,15 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
                 errors += 1
                 kind = outcome['kind']
                 if kind == 'key':
+                    if outcome.get('pool_id') and hasattr(store, 'record_pool_key_outcome'):
+                        store.record_pool_key_outcome(outcome['pool_id'], error=outcome['message'], cooldown_seconds=300)
                     has_key_error = True
                     if not key_error_msg:
                         key_error_msg = outcome['message']
                 elif kind == 'rate_limit':
+                    if outcome.get('pool_id') and hasattr(store, 'record_pool_key_outcome'):
+                        wait = max(int(outcome.get('retry_after') or 15), 5)
+                        store.record_pool_key_outcome(outcome['pool_id'], error=outcome['message'], cooldown_seconds=wait)
                     has_rate_limit = True
                     if not rate_error_msg:
                         rate_error_msg = outcome['message']
@@ -849,8 +919,10 @@ async def auto_solve_batch(file_id: UUID, body: AutoSolveBatch, background_tasks
         updated_file = store.get_file(file_id)
         stop_reason = None
         if has_key_error:
-            stop_reason = 'key'
-            first_error = key_error_msg
+            still_healthy = bool(pool_keys and hasattr(store, 'active_pool_keys') and len(store.active_pool_keys()) > 0 and (solved + partial + invalid) > 0)
+            if not still_healthy:
+                stop_reason = 'key'
+                first_error = key_error_msg
         elif has_rate_limit and (solved + partial + invalid) == 0:
             stop_reason = 'rate_limit'
             first_error = rate_error_msg
@@ -964,7 +1036,7 @@ def link_onedrive_file(body: OneDriveFile,background_tasks: BackgroundTasks,sess
     background_tasks.add_task(cleanup.schedule,file_id)
     synced=try_snapshot(store,blobs,file_id)
     background_tasks.add_task(onedrive.sync, store, file_id)
-    return {**result,'excel_synced':synced}
+    return {**result,'excel_synced':synced,'missing_rows':imported.missing_rows}
 
 
 @app.get('/superadmin/data')
@@ -985,12 +1057,6 @@ def data_search(body: reports.Filters, session=Depends(superadmin_session), stor
 @app.post('/api/superadmin/data/export')
 def data_export(body: reports.Filters, session=Depends(superadmin_session), store=Depends(get_store)):
     return reports.export(store, body)
-
-
-@app.post('/api/superadmin/files/{file_id}/staff')
-def assign_staff(file_id: UUID, body: reports.Staff, session=Depends(superadmin_session), store=Depends(get_store)):
-    store.add_staff(file_id, body.name)
-    return {'ok': True}
 
 
 @app.post('/api/superadmin/compare')

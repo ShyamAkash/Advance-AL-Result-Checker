@@ -61,18 +61,19 @@ def read_ids(content):
     ids = {}
     id_col = district_col = None
     count = 0
+    missing_rows = []
     try:
-        for row in csv.reader(StringIO(text, newline=''), delimiter=delimiter, strict=True):
+        reader = csv.reader(StringIO(text, newline=''), delimiter=delimiter, strict=True)
+        for row in reader:
             if not row or not any(cell.strip() for cell in row):
                 continue
             if id_col is None:
                 id_col, district_col, header = _columns(row)
                 if header:
                     continue
-            if id_col >= len(row):
-                continue
-            nic = core.normalize_nic(row[id_col])
+            nic = core.normalize_nic(row[id_col]) if id_col < len(row) else ''
             if not nic:
+                missing_rows.append(reader.line_num)
                 continue
             if len(nic) > 128:
                 raise ValueError('Check the ID column. An ID is longer than 128 characters.')
@@ -91,7 +92,7 @@ def read_ids(content):
     records = [{**dict.fromkeys(streams.FIELDS, ''), 'NIC': nic, 'Subject Stream': '',
                 'District': district, '_csv_district': district, 'Result Note': '', '_defaults': ''}
                for nic, district in ids.items()]
-    return core.WorkbookImport(records, True)
+    return core.WorkbookImport(records, True, tuple(missing_rows))
 
 
 def _extend(archive, patches, title, xml, rows, last):

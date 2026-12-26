@@ -38,11 +38,12 @@ def classify_error(data):
     # Verification and outages must not be mislabelled as an invalid student.
     if re.search(r'captcha|verification|token|rate.?limit|too many|temporar|unavailable|timed? out|connection|exception|stack trace', message):
         return 'captcha' if re.search(r'captcha|verification|token', message) else 'unavailable'
-    if re.search(r'\bno (?:matching )?(?:results?|records?|candidates?|students?) (?:were )?found\b', message):
-        return 'invalid'
-    identity = r'(?:nic|index(?: number)?|candidate|student|record|result|details)'
-    negative = r'(?:invalid|incorrect|not valid|not found|not exist|doesn.t exist|no matching|no results?|no records?|no candidate|no student|cannot find|could not find)'
-    if re.search(identity+r'.{0,100}'+negative, message) or re.search(negative+r'.{0,100}'+identity, message):
+    # Missing results can mean unpublished marks or a wrong year. Only
+    # explicit identification errors may move a student to a terminal state.
+    if re.fullmatch(r'\s*(?:the |given |entered )?(?:'
+                    r'(?:invalid|incorrect) (?:nic|national identity card)(?: (?:no|number))?'
+                    r'|(?:nic|national identity card)(?: (?:no|number))? (?:is )?(?:invalid|incorrect|not valid)'
+                    r')[.! ]*', message):
         return 'invalid'
     return None
 
@@ -66,12 +67,12 @@ async def fetch_official(nic, token, year):
     # The service can return a NIC error payload with HTTP 500. Inspect that
     # payload before mapping its status to a generic server error.
     kind = classify_error(data)
-    if kind == 'invalid':
+    if response.status_code == 429:
+        raise OfficialError('unavailable', 'Results service busy. Retry later.')
+    if kind == 'invalid' and response.status_code in (200, 400, 422, 500):
         raise OfficialError('invalid', 'Invalid NIC.')
     if kind == 'captcha':
         raise OfficialError('captcha', 'Complete a fresh CAPTCHA.')
-    if response.status_code == 429:
-        raise OfficialError('unavailable', 'Results service busy. Retry later.')
     if not response.is_success or kind == 'unavailable':
         raise OfficialError('unavailable', 'Results service unavailable.')
     if error_text(data):
