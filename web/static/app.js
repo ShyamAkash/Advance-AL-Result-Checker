@@ -447,6 +447,7 @@ async function previewSelectedFile(file){
   if(!prev)return;
   const warning=document.createElement('div');
   warning.className='invalid-sample';
+  warning.setAttribute('role','alert');
   warning.textContent=error.message||'Could not preview file.';
   prev.replaceChildren(warning);
  }

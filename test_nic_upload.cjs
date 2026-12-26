@@ -6,7 +6,7 @@ const assert=require('node:assert/strict');
 test('preview displays scientific notation warning in the upload panel',async()=>{
  const source=fs.readFileSync(__dirname+'/web/static/app.js','utf8');
  const warning='Warning. 1 NIC value uses scientific notation (CSV line 2). Upload blocked.';
- const element=()=>({children:[],replaceChildren(...nodes){this.children=nodes;}});
+ const element=()=>({children:[],setAttribute(){},replaceChildren(...nodes){this.children=nodes;}});
  const label=element(), preview=element();
  const context=vm.createContext({
   $:id=>id==='upload-preview'?preview:label,

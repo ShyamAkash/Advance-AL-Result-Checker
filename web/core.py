@@ -21,11 +21,16 @@ def template_layout(first):
     labels = [text(value).casefold() for value in first]
     if labels[5] == 'nic' or labels[:2] == ['first name', 'last name']:
         return True, True
+    # Warn on a shortened first-row NIC instead of treating it as a title.
+    if scientific_nic(first[0]):
+        return False, False
+    if labels[0] and labels[1] and not valid_nic(normalize_nic(first[0])) and scientific_nic(first[5]):
+        return True, False
     # A headerless roster has names and a phone in A:C, and the NIC in F.
     roster = bool(labels[0] and labels[1] and not valid_nic(normalize_nic(first[0]))
-                  and (valid_nic(normalize_nic(first[5])) or scientific_nic(first[5]) or
+                  and (valid_nic(normalize_nic(first[5])) or
                        re.fullmatch(r'[+()0-9 .-]{7,}', labels[2])))
-    return roster, not roster and not (valid_nic(normalize_nic(first[0])) or scientific_nic(first[0]))
+    return roster, not roster and not valid_nic(normalize_nic(first[0]))
 
 
 MAX_ROWS = 10000
@@ -181,11 +186,11 @@ def import_workbook(content: bytes) -> WorkbookImport:
         if stream_sheets:
             return _import_streams(book, stream_sheets, content)
         records = []
-        scientific = []
         sheet = book.worksheets[0]
         first = next(sheet.iter_rows(min_row=1, max_row=1, max_col=13, values_only=True))
         roster, has_title_row = template_layout(first)
         start_row = 2 if has_title_row else 1
+        scientific = []
         for index, row in enumerate(sheet.iter_rows(min_row=start_row, max_col=13, values_only=True), start_row):
             nic_col = 5 if roster else 0
             if scientific_nic(row[nic_col]):

@@ -58,10 +58,10 @@ def read_ids(content):
     first = next((line for line in StringIO(text, newline='') if line.strip()), '')
     separator = re.search(r'[,;\t]', first)
     delimiter = separator.group() if separator else ','
+    scientific = []
     ids = {}
     id_col = district_col = None
     count = 0
-    scientific = []
     try:
         reader = csv.reader(StringIO(text, newline=''), delimiter=delimiter, strict=True)
         for row in reader:
@@ -73,11 +73,11 @@ def read_ids(content):
                     continue
             if id_col >= len(row):
                 continue
-            if core.scientific_nic(row[id_col]):
-                scientific.append(f'CSV line {reader.line_num}')
-                continue
             nic = core.normalize_nic(row[id_col])
             if not nic:
+                continue
+            if core.scientific_nic(row[id_col]):
+                scientific.append(f'CSV line {reader.line_num}')
                 continue
             if len(nic) > 128:
                 raise ValueError('Check the ID column. An ID is longer than 128 characters.')
