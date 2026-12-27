@@ -534,10 +534,22 @@ class AuthAndApiTests(unittest.TestCase):
 
     def test_service_outage_not_mislabelled_invalid(self):
         self.signin()
-        with patch.object(server,'fetch_official',AsyncMock(side_effect=OfficialError('unavailable','Results service unavailable.'))):
+        detail = 'DoE HTTP 503 Service Unavailable. The results service returned an unsuccessful HTTP response.'
+        with patch.object(server,'fetch_official',AsyncMock(side_effect=OfficialError('unavailable',detail,503))):
             response=self.client.post(f'/api/files/{self.file_id}/lookup',json=self.assignment(captcha_token='human-token'))
         self.assertEqual(response.status_code,502);self.assertNotIn('Invalid NIC',response.text)
         self.assertFalse(self.store.finish.call_args.args[-1])
+        self.assertEqual(response.json()['detail'], detail)
+        self.assertEqual(self.store.finish.call_args.args[-2], detail)
+
+    def test_manual_timeout_reports_upstream_status_without_saving_result(self):
+        self.signin()
+        detail = 'DoE HTTP 408 Request Timeout. Results service timed out.'
+        with patch.object(server,'fetch_official',AsyncMock(side_effect=official.OfficialTimeout(detail,408))):
+            response=self.client.post(f'/api/files/{self.file_id}/lookup',json=self.assignment(captcha_token='human-token'))
+        self.assertEqual(response.status_code,504)
+        self.assertEqual(response.json()['detail'],detail)
+        self.store.finish.assert_not_called()
 
     def test_status_responses_uncached(self):
         self.signin();self.assertEqual(self.client.get('/api/files').headers['cache-control'],'no-store')

@@ -250,7 +250,7 @@ async function fetchResult(verification){
   if(error.status===504 && current){
    healthy=false;
    nextRenewAt=0;
-   workMessage('Lookup timed out. Checking your assignment before you retry.',true);
+   workMessage((error.message||'Lookup timed out.')+' Checking your assignment before you retry.',true);
   }else{
    if(error.status!==422){current=null;healthy=true;}
    workMessage(error.message,true);

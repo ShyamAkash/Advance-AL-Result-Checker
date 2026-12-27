@@ -466,8 +466,10 @@ async def lookup(file_id: UUID,body: Verification,background_tasks: BackgroundTa
             fetch_official(assigned['nic'], body.captcha_token, file['exam_year']),
             timeout=MANUAL_LOOKUP_TIMEOUT_SECONDS,
         )
-    except (asyncio.TimeoutError, OfficialTimeout):
-        raise HTTPException(504, 'Lookup timed out. Complete a fresh CAPTCHA to retry this NIC.') from None
+    except OfficialTimeout as exc:
+        raise HTTPException(504, exc.message) from None
+    except asyncio.TimeoutError:
+        raise HTTPException(504, 'Lookup exceeded its time limit. No upstream HTTP status available.') from None
     except OfficialError as exc:
         if exc.kind=='captcha':
             raise HTTPException(422,exc.message) from None
