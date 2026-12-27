@@ -6,10 +6,10 @@ const columns=[
  ['stream','Subject Stream'],['district','District'],['island','Island Rank'],
  ['rank','District Rank'],['z','Z-Score'],['subject1','Subject 1'],['mark1','Mark 1'],
  ['subject2','Subject 2'],['mark2','Mark 2'],['year','Year','exam_year'],
- ['status','Status','status'],['file','File','filename'],['staff','Staff','staff'],
+ ['status','Status','status'],['file','File','filename'],
  [null,'Reused from','reused_from'],['updated','Updated','updated_at'],[null,'Note','note']
 ];
-let files=[],page=1,sort='updated',descending=true,revision=0,applied=null,target=null;
+let files=[],page=1,sort='updated',descending=true,revision=0,applied=null;
 function el(tag,text){
  const node=document.createElement(tag);
  if(text!=null)node.textContent=text;
@@ -39,21 +39,16 @@ function selection(){
 }
 function visible(){
  const q=$('find').value.toLowerCase();
- return files.filter(f=>[f.name,f.exam_year,...(f.names||[])].join(' ').toLowerCase().includes(q));
+ return files.filter(f=>[f.name,f.exam_year].join(' ').toLowerCase().includes(q));
 }
 function renderFiles(){
  selection();
  $('choices').replaceChildren(...visible().map(f=>{
-  const row=el('div'),label=el('label'),check=el('input'),add=el('button','Add staff');
+  const row=el('div'),label=el('label'),check=el('input');
   check.type='checkbox';check.checked=selected.has(f.id);
   check.onchange=()=>{if(check.checked)selected.add(f.id);else selected.delete(f.id);selection();changed();};
-  label.append(check,el('span',[f.name,f.exam_year,new Date(f.created_at).toLocaleString(),...(f.names||[])].join(' · ')));
-  add.className='plain';add.type='button';
-  add.onclick=()=>{
-   target=f.id;$('target').textContent=f.name;$('staff').value='';$('staff-error').textContent='';
-   $('assign').showModal();
-  };
-  row.append(label,add);return row;
+  label.append(check,el('span',[f.name,f.exam_year,new Date(f.created_at).toLocaleString()].join(' · ')));
+  row.append(label);return row;
  }));
 }
 async function options(){
@@ -61,10 +56,10 @@ async function options(){
  files=data.files;
  populateYears();
  if(view==='compare')showActivity(1);
- const choices={...data.choices,year:files.map(f=>f.exam_year),staff:files.flatMap(f=>f.names||[])};
+ const choices={...data.choices,year:files.map(f=>f.exam_year)};
  for(const [name,values] of Object.entries(choices)){
   const input=form.elements.namedItem(name),previous=input.value,first=input.options[0];
-  const distinct=new Map((values||[]).filter(Boolean).map(v=>[name==='staff'?v.toLowerCase():v,v]));
+  const distinct=new Map((values||[]).filter(Boolean).map(v=>[v,v]));
   input.replaceChildren(first,...[...distinct.values()].sort().map(v=>new Option(v,v)));
   if(previous){
    if(![...input.options].some(o=>o.value===previous))input.add(new Option(previous,previous));
@@ -152,15 +147,6 @@ $('reset').onclick=()=>{form.reset();selected.clear();sort='updated';descending=
 $('refresh').onclick=()=>load(1,true);
 $('previous').onclick=()=>load(page-1);
 $('next').onclick=()=>load(page+1);
-$('cancel').onclick=()=>$('assign').close();
-$('add').onsubmit=async e=>{
- e.preventDefault();
- const name=$('staff').value.trim();if(!name){$('staff').focus();return;}
- try{
-  await request('/api/superadmin/files/'+target+'/staff',{name});
-  $('assign').close();load(1,true);
- }catch(error){$('staff-error').textContent=error.message;}
-};
 $('export').onclick=async()=>{
  if(!applied)return;
  const body=applied;
@@ -220,17 +206,25 @@ function drawActivity(headers,rows){
   return tr;
  }));
 }
-function restoreButton(file){
- const button=el('button','Restore');
- button.onclick=async()=>{
-  button.disabled=true;
+function binActions(file){
+ const group=el('div'),restore=el('button','Restore'),purge=el('button','Delete permanently');
+ group.className='bin-actions';
+ purge.className='plain danger';
+ async function change(permanent){
+  if(permanent&&!window.confirm('Permanently delete '+file.name+' ('+file.exam_year+') and its '+file.records+' records? This cannot be undone.'))return;
+  restore.disabled=purge.disabled=true;
   try{
-   await request('/api/superadmin/files/'+file.id+'/restore',{});
+   const path='/api/superadmin/files/'+file.id;
+   if(permanent)await request(path+'/permanent',{confirmed:true},'DELETE');
+   else await request(path+'/restore',{});
    if(view==='bin')await showActivity(1);
-   await load(1,true);
-  }catch(e){$('activity-status').textContent=e.message;button.disabled=false;}
- };
- return button;
+   if(!permanent)await load(1,true);
+  }catch(e){$('activity-status').textContent=e.message;restore.disabled=purge.disabled=false;}
+ }
+ restore.onclick=()=>change(false);
+ purge.onclick=()=>change(true);
+ group.append(restore,purge);
+ return group;
 }
 function comparisonBody(page){
  return {start:Number($('first-year').value),end:Number($('last-year').value),
@@ -255,7 +249,7 @@ async function showActivity(next){
    const data=await(await request(path)).json();
    if(current!==historyVersion)return;
    more=data.more;msg.textContent=data.rows.length?'':'No matching records.';
-   if(view==='bin')drawActivity(['File','Year','Records','Deleted',''],data.rows.map(r=>[r.name,r.exam_year,r.records,new Date(r.deleted_at).toLocaleString(),restoreButton(r)]));
+   if(view==='bin')drawActivity(['File','Year','Records','Deleted',''],data.rows.map(r=>[r.name,r.exam_year,r.records,new Date(r.deleted_at).toLocaleString(),binActions(r)]));
    if(view==='audit')drawActivity(['Time','Role / session','Action','File','File ID','Details'],data.rows.map(r=>[new Date(r.occurred_at).toLocaleString(),r.actor,r.action,r.filename,r.file_id,r.detail]));
    if(view==='duplicates')drawActivity(['NIC','Year','Files','ICT grades','Reused','Source files'],data.rows.map(r=>[r.nic,r.exam_year,r.files,r.grades,r.reused,r.names]));
   }
@@ -275,7 +269,7 @@ for(const tab of $('views').children)tab.onclick=()=>{
   compare:'ICT only. F → S → C → B → A. Each move is one step. Net compares the first and last selected years. Counts cover all changes matching the search.',
   duplicates:'Matching NICs in different files for the same exam year.',
   audit:'Times are shown in your local time zone.',
-  bin:'Restoring a file brings back its records and staff assignments.'
+  bin:'Permanent deletion removes the file and its saved records. Audit history is kept.'
  }[view];
  showActivity(1);
 };

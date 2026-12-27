@@ -117,12 +117,41 @@ def reuse(conn,file_id,*,owner=None,item_id=None):
             updates.append((Jsonb(data),data.get('Result Note',''),origin,key))
     if updates:
         with conn.cursor() as cur:
-            cur.executemany("""UPDATE result_items SET status='complete',data=%s,note=%s,
+            cur.executemany("""UPDATE result_items SET status='complete',needs_review=FALSE,data=%s,note=%s,
                 reused_from=%s,lease_owner=NULL,lease_until=NULL,lease_token=NULL,updated_at=now()
                 WHERE id=%s""",updates)
         conn.execute('UPDATE result_files SET revision=revision+1 WHERE id=%s',(file_id,))
         log(conn,'Reuse',file_id,str(len(updates))+' records')
     return {u[-1] for u in updates}
+
+
+class CleanupFailed(Exception):
+    pass
+
+
+def _remove_objects(blobs, file_id, file):
+    paths = {file['source_path'], file['excel_path']} - {None, ''}
+    prefixes = (f'uploads/{file_id}/', f'results/{file_id}/')
+    if not all(path.startswith(prefixes) and '..' not in path.split('/') for path in paths):
+        raise ValueError('Unexpected storage path')
+    blobs.delete_file(file_id, sorted(paths))
+
+
+def purge(store, blobs, file_id):
+    """Serialize with restore, cleanup and workbook updates. Retain the audit trail."""
+    from web.store import MissingFile
+    with store.transaction() as conn:
+        file = conn.execute('''SELECT source_path, excel_path, blob_removed_at FROM result_files
+            WHERE id=%s AND deleted_at IS NOT NULL FOR UPDATE''', (file_id,)).fetchone()
+        if not file:
+            raise MissingFile
+        if file['blob_removed_at'] is None:
+            try:
+                _remove_objects(blobs, file_id, file)
+            except Exception as exc:
+                raise CleanupFailed from exc
+        log(conn, 'Permanent delete', file_id)
+        conn.execute('DELETE FROM result_files WHERE id=%s AND deleted_at IS NOT NULL', (file_id,))
 
 
 def expire(store, blobs, file_id):
@@ -138,10 +167,7 @@ def expire(store, blobs, file_id):
                 AND NOT EXISTS (SELECT 1 FROM result_file_rows r
                     WHERE r.file_id=i.file_id AND r.nic=i.nic) LIMIT 1''',(file_id,)).fetchone():
             raise ValueError('Missing database row mapping')
-        paths={v for v in file.values() if v}
-        if not all(p.startswith((f'uploads/{file_id}/',f'results/{file_id}/')) for p in paths):
-            raise ValueError('Unexpected storage path')
-        blobs.delete_file(file_id,sorted(paths))
+        _remove_objects(blobs, file_id, file)
         conn.execute("""UPDATE result_files SET blob_removed_at=now(),source_url='',source_path='',
             excel_url=NULL,excel_path=NULL,excel_revision=revision WHERE id=%s""",(file_id,))
         log(conn,'Blob expired',file_id)

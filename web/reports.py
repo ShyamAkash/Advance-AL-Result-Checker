@@ -11,20 +11,8 @@ from web.blobs import XLSX_TYPE
 PAGE_SIZE = 50
 
 
-def staff_name(value):
-    value = ' '.join(value.split())
-    if not value or len(value) > 100 or '\x00' in value:
-        raise ValueError('Enter a staff member name.')
-    return value
-
-
-class Staff(BaseModel):
-    name: str
-    validate_name = field_validator('name')(staff_name)
-
-
 COLUMNS = {
-    'file': 'lower(filename)', 'year': 'exam_year', 'staff': 'lower(staff)',
+    'file': 'lower(filename)', 'year': 'exam_year',
     'status': 'status', 'updated': 'updated_at', 'stream': 'stream',
     'district': 'district', 'grade': 'grade', 'island': 'island',
     'rank': 'district_rank', 'z': 'z', 'name': "lower(data->>'Student Name')",
@@ -37,7 +25,6 @@ COLUMNS = {
 class Filters(BaseModel):
     model_config = ConfigDict(extra='forbid', str_max_length=256, str_strip_whitespace=True)
     files: list[UUID] = Field(default_factory=list, max_length=5000)
-    staff: str = ''
     year: str = ''
     district: str = ''
     stream: str = ''
@@ -65,14 +52,10 @@ class Filters(BaseModel):
         return value
 
 
-# One record per file and NIC. Aggregate staff before joining to avoid
-# multiplying grades and rank counts for files with several contributors.
-STAFF = """SELECT file_id, array_agg(name ORDER BY lower(name)) AS names
-           FROM result_file_staff GROUP BY file_id"""
 BASE = f"""
 WITH records AS (
     SELECT i.id,i.file_id,i.reused_from,i.position,i.status,i.updated_at,i.data,i.note,
-           f.name AS filename,f.exam_year,array_to_string(s.names,', ') AS staff,
+           f.name AS filename,f.exam_year,
            nullif(i.data->>'District','') AS district,
            nullif(i.data->>'Subject Stream','') AS stream,
            coalesce(nullif(upper(i.data->>'ICT Grade'),''),
@@ -85,15 +68,15 @@ WITH records AS (
            CASE WHEN i.data->>'Z-Score' ~ '^-?[0-9]{{1,4}}([.][0-9]{{1,15}})?$'
                 THEN (i.data->>'Z-Score')::numeric END AS z
     FROM result_items i JOIN result_files f ON f.id=i.file_id
-    LEFT JOIN ({STAFF}) s ON s.file_id=i.file_id WHERE f.deleted_at IS NULL
+    WHERE f.deleted_at IS NULL
 )
 """
 
 
 def options(store):
     with store.transaction(snapshot=True) as conn:
-        files = conn.execute(f"""SELECT f.id,f.name,f.exam_year,f.created_at,s.names
-            FROM result_files f LEFT JOIN ({STAFF}) s ON s.file_id=f.id WHERE f.deleted_at IS NULL
+        files = conn.execute("""SELECT f.id,f.name,f.exam_year,f.created_at
+            FROM result_files f WHERE f.deleted_at IS NULL
             ORDER BY f.created_at DESC,f.id""").fetchall()
         choices = conn.execute(BASE + """SELECT array_agg(DISTINCT stream ORDER BY stream) AS stream,
             array_agg(DISTINCT district ORDER BY district) AS district,
@@ -112,11 +95,8 @@ def query(filters):
     if filters.files:
         where.append('file_id=ANY(%s::uuid[])')
         args.append(filters.files)
-    if filters.staff:
-        where.append('file_id IN (SELECT file_id FROM result_file_staff WHERE lower(name)=lower(%s))')
-        args.append(filters.staff)
     if filters.search:
-        where.append("""strpos(lower(concat_ws(' ',filename,staff,data->>'NIC',data->>'Student Name',
+        where.append("""strpos(lower(concat_ws(' ',filename,data->>'NIC',data->>'Student Name',
             data->>'Index Number',district,stream,data->>'Subject 1',data->>'Subject 2',
             data->>'Result Note',note)),lower(%s))>0""")
         args.append(filters.search)
@@ -155,7 +135,7 @@ GROUPS = """SELECT CASE WHEN grouping(grade)=0 THEN 'grade'
             FROM filtered WHERE status<>'invalid'
             GROUP BY GROUPING SETS ((grade),(stream),(district))
             ORDER BY category,n DESC,label"""
-ROWS = """SELECT file_id,reused_from,filename,exam_year,staff,status,updated_at,note,
+ROWS = """SELECT file_id,reused_from,filename,exam_year,status,updated_at,note,
           data - '_defaults' - '_csv_district' AS data FROM filtered"""
 
 

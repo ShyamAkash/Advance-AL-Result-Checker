@@ -7,7 +7,7 @@ function extract(start,end){return source.slice(source.indexOf(start),source.ind
 function context(){
  const elements=new Map();const c=vm.createContext({Date,JSON,encodeURIComponent,setTimeout,clearTimeout});
  c.$=id=>{if(!elements.has(id))elements.set(id,{disabled:false,textContent:'',style:{},hidden:false,children:[],classList:{toggle(){}},replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);},addEventListener(){},setAttribute(){},close(){this.open=false;}});return elements.get(id);};
- c.queueDriveSync=()=>{};c.superView=false;c.manager=()=>c.role==='admin'||c.role==='superadmin';c.home=()=>c.role==='superadmin'?'/superadmin':c.role==='admin'?'/admin':'/';c.sendPresence=()=>{};c.filesKey='';c.rowsKey='';c.config={columns:['NIC','Student Name','District Rank','Island Rank','Z-Score','Subject Stream','ICT Grade']};c.dataOnly=false;c.offset=0;c.rowView='saved';c.rowsRequest=0;c.filesRequest=0;c.listView='active';c.staffName='Sam';c.current={id:'item',nic:'200012345678',lease_token:'lease',status:'pending',values:{}};c.workerId='worker';c.fileId='file';c.fileInfo={remaining:1,done:0,total:1};c.busy=false;c.healthy=true;c.token='human-token';c.polling=false;c.renewing=false;c.nextRenewAt=0;c.role='user';c.document={hidden:false,createElement:()=>({children:[],append(...items){this.children.push(...items);},addEventListener(type,fn){this[type]=fn;}})};c.renderControls=()=>{};c.renderProgress=()=>{};c.loadRows=async()=>{};c.resetCaptcha=()=>{c.token='';};c.ensureCaptcha=()=>{};c.workMessage=message=>{c.message=message;};c.notify=()=>{};c.claim=async()=>{};c.post=body=>({body:JSON.stringify(body)});
+ c.filesSearch='';c.filesYear='';c.resetUploadPreview=()=>{};c.previewVersion=0;c.queueDriveSync=()=>{};c.superView=false;c.manager=()=>c.role==='admin'||c.role==='superadmin';c.home=()=>c.role==='superadmin'?'/superadmin':c.role==='admin'?'/admin':'/';c.sendPresence=()=>{};c.filesKey='';c.rowsKey='';c.config={columns:['NIC','Student Name','District Rank','Island Rank','Z-Score','Subject Stream','ICT Grade']};c.dataOnly=false;c.offset=0;c.rowView='saved';c.rowsRequest=0;c.filesRequest=0;c.listView='active';c.current={id:'item',nic:'200012345678',lease_token:'lease',status:'pending',values:{}};c.workerId='worker';c.fileId='file';c.fileInfo={remaining:1,done:0,total:1};c.busy=false;c.healthy=true;c.token='human-token';c.polling=false;c.renewing=false;c.nextRenewAt=0;c.role='user';c.document={hidden:false,createElement:()=>({children:[],append(...items){this.children.push(...items);},addEventListener(type,fn){this[type]=fn;}})};c.renderControls=()=>{};c.renderProgress=()=>{};c.loadRows=async()=>{};c.resetCaptcha=()=>{c.token='';};c.ensureCaptcha=()=>{};c.workMessage=message=>{c.message=message;};c.notify=()=>{};c.claim=async()=>{};c.post=body=>({body:JSON.stringify(body)});
  vm.runInContext(extract('function assignment()','function showLogin()'),c);return c;
 }
 test('fetch controls reject stale or disconnected assignments',()=>{
@@ -90,17 +90,17 @@ test('the retired official page controls and bridge are absent',()=>{
  assert.doesNotMatch(html+source,/helper-extension|helper-dialog|mode-helper|official-page-enabled|ict-results-helper/);
 });
 test('opening a file continues directly without prompting for staff name',async()=>{
- const c=context();c.history={replaceState(){}};c.fileId=null;c.staffName='';
+ const c=context();c.history={replaceState(){}};c.fileId=null;
  let claimed=false;c.api=async path=>{if(path.endsWith('/claim'))claimed=true;return {json:async()=>({remaining:1,total:2,done:1,rows:[],has_more:false})};};
  vm.runInContext(extract('async function openFile(','async function claim()'),c);
  c.release=async()=>{};c.claim=async()=>{claimed=true;};
  await c.openFile('one');assert.equal(c.fileId,'one');assert.equal(claimed,true);
 });
-test('a claim includes the current staff name',async()=>{
+test('a claim sends only the worker identity',async()=>{
  const c=context();c.current=null;let body;
  c.api=async(path,options)=>{body=JSON.parse(options.body);return {json:async()=>({item:{id:'x'}})};};
  vm.runInContext(extract('async function claim()','async function renew()'),c);
- await c.claim();assert.equal(body.staff_name,'Sam');
+ await c.claim();assert.deepEqual(body,{worker_id:'worker'});
 });
 test('unchanged live polling keeps file action buttons in place',async()=>{
  const c=context();c.fileId=null;c.api=async()=>({json:async()=>({files:[{id:'partial',name:'Class.xlsx',remaining:1,done:1,total:2,status:'partial'}]})});
@@ -167,21 +167,18 @@ test('nonecap UI displays only when enabled and hides custom key button if disal
  c.renderNonecap();
  assert.equal(c.$('nonecap-panel').hidden,false);
  assert.equal(c.$('nonecap-key-btn').hidden,true);
- assert.equal(c.$('auto-solve').disabled,false);
- assert.equal(c.$('auto-solve-5').disabled,false);
+ assert.equal(c.$('auto-solve-all').disabled,false);
 
  c.nonecapConfig={enabled:true,user_keys_allowed:true,common_key_allowed:false,has_own_key:false};
  c.renderNonecap();
  assert.equal(c.$('nonecap-panel').hidden,false);
  assert.equal(c.$('nonecap-key-btn').hidden,false);
- assert.equal(c.$('auto-solve').disabled,true);
- assert.equal(c.$('auto-solve-5').disabled,true);
+ assert.equal(c.$('auto-solve-all').disabled,true);
  assert.match(c.$('auto-solve-message').textContent,/Enter your API key/);
 
  c.nonecapConfig={enabled:true,user_keys_allowed:true,common_key_allowed:false,has_own_key:true};
  c.renderNonecap();
- assert.equal(c.$('auto-solve').disabled,false);
- assert.equal(c.$('auto-solve-5').disabled,false);
+ assert.equal(c.$('auto-solve-all').disabled,false);
  assert.equal(c.$('auto-solve-message').textContent,'');
 
  c.autoSolveAll=true;
@@ -260,12 +257,36 @@ test('automatic OneDrive sync waits until the server retry deadline',async()=>{
  await c.queueDriveSync([file]);assert.equal(requests,1);
 });
 test('fully filled uploads open Completed and show imported counts',async()=>{
- const c=context();let handler,selected,message;c.$('upload-form').addEventListener=(event,fn)=>{handler=fn;};c.$('file').files=[{}];c.$('year').value='2025';c.$('upload-staff').value='';c.FormData=class{append(){}};
+ const c=context();let handler,selected,message;c.$('upload-form').addEventListener=(event,fn)=>{handler=fn;};c.selectedUploads=[{name:'completed.xlsx'}];c.resetUploadPreview=()=>{};c.missingRows=()=>'';c.$('year').value='2025';c.FormData=class{append(){}};
  c.api=async()=>({json:async()=>({complete:3,partial:0,remaining:0})});c.setListView=async value=>{selected=value;};c.notify=value=>{message=value;};
  vm.runInContext(extract("$('upload-form').addEventListener", "$('back').addEventListener"),c);c.role='admin';await handler({preventDefault(){}});
  assert.equal(selected,'completed');assert.match(message,/3 complete/);assert.equal(c.busy,false);
 });
 
+test('uploading several files isolates failures and never repeats successes',async()=>{
+ const c=context();let handler,view;const sent=[];
+ c.$('upload-form').addEventListener=(event,fn)=>{handler=fn;};
+ c.role='admin';c.$('year').value='2026';
+ c.FormData=class{append(k,v){this[k]=v;}};
+ c.api=async(path,{body})=>{
+  sent.push(body.file.name);assert.equal(body.year,'2026');
+  if(body.file.name==='broken.csv')throw Error('Invalid data');
+  return {json:async()=>({complete:1,partial:0,remaining:body.file.name==='last.csv'?1:0})};
+ };
+ c.setListView=async v=>{view=v;};
+ vm.runInContext(extract('let selectedUploads=',"$('copy-nic').addEventListener"),c);
+ vm.runInContext("selectedUploads=[{name:'first.csv'},{name:'broken.csv'},{name:'last.csv'}]",c);
+ await handler({preventDefault(){}});
+ await handler({preventDefault(){}});
+ assert.deepEqual(sent,['first.csv','broken.csv','last.csv']);
+ assert.equal(view,'active');assert.match(c.$('upload-report').textContent,/2 of 3 uploaded/);
+ assert.match(c.$('upload-report').textContent,/broken.csv.*Invalid data/);
+});
+test('file screen keeps only Solve all and supports multiple uploads',()=>{
+ const html=fs.readFileSync(__dirname+'/web/static/index.html','utf8');
+ assert.doesNotMatch(html+source,/staff[_-]|id="auto-solve(?:-5)?"/i);
+ assert.match(html,/id="auto-solve-all"/);assert.match(html,/id="file"[^>]+multiple/);
+});
 function driveSetupContext(){
  const c=context();c.driveReady=false;c.driveConnecting=false;c.driveSetup={ready:false,issues:[]};
  vm.runInContext(extract('function renderDriveSetup(','async function loadDashboard()'),c);return c;

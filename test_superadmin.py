@@ -41,6 +41,16 @@ class SuperadminApiTests(unittest.TestCase):
         self.assertEqual(self.client.get('/superadmin').status_code,200)
         self.assertNotIn('password',result.json())
 
+    def test_permanent_delete_requires_explicit_confirmation(self):
+        self.super_signin()
+        url=f'/api/superadmin/files/{self.file_id}/permanent'
+        with patch.object(server.history,'purge') as purge:
+            for body,code in [({},422),({'confirmed':'true'},422),({'confirmed':False},400)]:
+                self.assertEqual(self.client.request('DELETE',url,json=body).status_code,code)
+            purge.assert_not_called()
+            self.assertEqual(self.client.request('DELETE',url,json={'confirmed':True}).status_code,200)
+            purge.assert_called_once()
+
     def test_every_privileged_endpoint_rejects_users_and_admins(self):
         routes=[('POST','/api/superadmin/compare',{'start':2025,'end':2026}),
                 ('GET','/api/superadmin/activity/audit',None),('GET','/api/superadmin/activity/bin',None),
@@ -48,7 +58,7 @@ class SuperadminApiTests(unittest.TestCase):
                 ('POST','/api/superadmin/files/'+str(uuid4())+'/restore',{}),
                 ('GET','/superadmin/data',None),('GET','/api/superadmin/data/options',None),
                 ('POST','/api/superadmin/data',{}),('POST','/api/superadmin/data/export',{}),
-                ('POST','/api/superadmin/files/'+str(uuid4())+'/staff',{'name':'Sam'}),
+                ('DELETE','/api/superadmin/files/'+str(uuid4())+'/permanent',{'confirmed':True}),
                 ('GET','/api/superadmin/overview',None),('POST','/api/superadmin/onedrive/connect',{}),
                 ('GET','/api/superadmin/onedrive/callback?state=x&code=x',None),
                 ('DELETE','/api/superadmin/onedrive/connections/'+str(uuid4()),{'confirmed':True}),

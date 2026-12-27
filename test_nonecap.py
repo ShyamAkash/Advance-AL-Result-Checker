@@ -330,7 +330,6 @@ class NoneCapTests(unittest.TestCase):
         }
 
         res = self.client.post(f'/api/files/{file_id}/auto-solve-batch', json={
-            'staff_name': 'Sam',
             'worker_id': str(worker),
             'count': 5,
         })
@@ -374,7 +373,6 @@ class NoneCapTests(unittest.TestCase):
         mock_solve.side_effect = NonecapError('key', 'NoneCap API key has insufficient credits.')
 
         res = self.client.post(f'/api/files/{file_id}/auto-solve-batch', json={
-            'staff_name': 'Sam',
             'worker_id': str(uuid4()),
             'count': 5,
         })
@@ -432,12 +430,12 @@ class NoneCapTests(unittest.TestCase):
         self.store.get_nonecap_key.return_value = None
         self.store.claim.return_value = None
         file_id = uuid4()
-        self.assertEqual(self.client.post(f'/api/files/{file_id}/claim', json={'staff_name':'Sam','worker_id': str(uuid4())}).status_code, 200)
+        self.assertEqual(self.client.post(f'/api/files/{file_id}/claim', json={'worker_id': str(uuid4())}).status_code, 200)
         self.assertNotIn('key_hash', self.store.claim.call_args.kwargs)
 
         # Own key saved: claim passes its hashed fingerprint.
         self.store.get_nonecap_key.return_value = 'nc_live_user_one'
-        self.assertEqual(self.client.post(f'/api/files/{file_id}/claim', json={'staff_name':'Sam','worker_id': str(uuid4())}).status_code, 200)
+        self.assertEqual(self.client.post(f'/api/files/{file_id}/claim', json={'worker_id': str(uuid4())}).status_code, 200)
         self.assertEqual(self.store.claim.call_args.kwargs['key_hash'], api_key_fingerprint('nc_live_user_one'))
 
     @patch('app.solve_nonecap', new_callable=AsyncMock)
@@ -452,7 +450,6 @@ class NoneCapTests(unittest.TestCase):
         self.store.get_nonecap_key.return_value = 'nc_live_batch_key'
         self.store.claim_batch.side_effect = RunBusy('This API key is already running another file.', reason='key_busy')
         res = self.client.post(f'/api/files/{uuid4()}/auto-solve-batch', json={
-            'staff_name': 'Sam',
             'worker_id': str(uuid4()),
             'count': 5,
         })

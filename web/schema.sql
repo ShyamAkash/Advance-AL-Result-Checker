@@ -15,15 +15,6 @@ CREATE TABLE IF NOT EXISTS result_files (
 -- Adding the column backfills TRUE once; reruns preserve headerless uploads.
 ALTER TABLE result_files ADD COLUMN IF NOT EXISTS has_title_row BOOLEAN NOT NULL DEFAULT TRUE;
 
--- Keep earlier contributors when a different staff member resumes a file.
-CREATE TABLE IF NOT EXISTS result_file_staff (
-    file_id UUID NOT NULL REFERENCES result_files(id) ON DELETE CASCADE,
-    name TEXT NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 100),
-    added_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-CREATE UNIQUE INDEX IF NOT EXISTS result_staff_name_file ON result_file_staff(lower(name),file_id);
-CREATE INDEX IF NOT EXISTS result_staff_file ON result_file_staff(file_id);
-
 -- Each file can have one active run, and each API key can run only one file at a time.
 CREATE TABLE IF NOT EXISTS result_active_run (
     file_id UUID PRIMARY KEY REFERENCES result_files(id) ON DELETE CASCADE,
@@ -87,6 +78,17 @@ CREATE TABLE IF NOT EXISTS result_items (
     CHECK ((lease_owner IS NULL AND lease_token IS NULL AND lease_until IS NULL)
         OR (lease_owner IS NOT NULL AND lease_token IS NOT NULL AND lease_until IS NOT NULL))
 );
+-- Hold uncertain outcomes for explicit review. Imported partials have zero attempts.
+DO $review$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+        WHERE table_schema=current_schema() AND table_name='result_items' AND column_name='needs_review') THEN
+        ALTER TABLE result_items ADD COLUMN needs_review BOOLEAN NOT NULL DEFAULT FALSE;
+        UPDATE result_items SET needs_review=TRUE
+            WHERE status IN ('pending','partial','error') AND attempts>0 AND lease_owner IS NULL;
+    END IF;
+END
+$review$;
 CREATE UNIQUE INDEX IF NOT EXISTS result_one_lease_per_worker
     ON result_items(lease_owner) WHERE lease_owner IS NOT NULL;
 CREATE INDEX IF NOT EXISTS result_work_queue ON result_items(file_id,status,next_attempt_at,position);
@@ -194,3 +196,19 @@ CREATE TABLE IF NOT EXISTS result_nonecap_worker_keys (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY(sid, worker_id)
 );
+
+CREATE TABLE IF NOT EXISTS result_nonecap_key_pool (
+    id UUID PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    encrypted_key TEXT NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    last_error TEXT NOT NULL DEFAULT '',
+    cooldown_until TIMESTAMPTZ,
+    usage_count BIGINT NOT NULL DEFAULT 0,
+    last_used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS result_items_available_idx
+    ON result_items(file_id, status, position)
+    WHERE status IN ('pending','partial','error');

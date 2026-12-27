@@ -53,24 +53,104 @@ class PostgresQueueTests(unittest.TestCase):
         self.store.create_file(file_id,'test.xlsx','2025',{'url':'https://test/original','pathname':'original'},records or [record(n) for n in nics])
         return file_id
 
-    def test_staff_history_only_for_successful_runs_and_handoffs(self):
-        from web import reports
-        file=self.file(['200012345678','912345678V'])
-        self.store.claim(file,'a',staff_name='Kamal')
-        with self.assertRaises(RunBusy):
-            self.store.claim(file,'b',staff_name='Rejected')
-        self.store.stop_run(file,'a')
-        self.store.claim_batch(file,'b',staff_name='Nimali')
-        self.store.add_staff(file,'NIMALI')
-        names=reports.options(self.store)['files'][0]['names']
-        self.assertCountEqual(names,['Kamal','Nimali'])
-        for name in ('kamal','Nimali'):
-            result=reports.search(self.store,reports.Filters(staff=name))
-            self.assertEqual(result['stats']['total'],2)
-        self.assertEqual(reports.search(self.store,reports.Filters(staff='Rejected'))['stats']['total'],0)
-        self.store.delete_file(file,MagicMock())
+    def test_retire_assignments_keeps_other_events_and_results(self):
+        from web import history
+        file=self.file(records=[complete('200012345678')])
         with self.store.transaction() as conn:
-            self.assertIsNone(conn.execute('SELECT 1 FROM result_file_staff').fetchone())
+            conn.execute('CREATE TABLE result_file_staff (file_id UUID, name TEXT)')
+            conn.execute("INSERT INTO result_file_staff VALUES (%s,'Example')",(file,))
+            history.log(conn,'Staff assigned',file,'Example')
+        with patch.dict(os.environ,{'VERCEL_ENV':'preview'}):
+            PostgresStore(self.store.dsn).initialize()
+            with self.store.transaction() as conn:
+                self.assertIsNotNone(conn.execute('SELECT 1 FROM result_file_staff').fetchone())
+        with patch.dict(os.environ,{'VERCEL_ENV':'production'}):
+            for _ in range(2):
+                PostgresStore(self.store.dsn).initialize()
+        with self.store.transaction() as conn:
+            self.assertIsNone(conn.execute("SELECT to_regclass('result_file_staff') AS table_name").fetchone()['table_name'])
+            self.assertEqual(conn.execute("SELECT action FROM result_audit WHERE file_id=%s",(file,)).fetchall(),[{'action':'Upload'}])
+        self.assertEqual(self.store.get_file(file)['complete'],1)
+
+    def test_purge_after_blob_expiry_does_not_need_storage(self):
+        from web import history
+        file=self.import_year(2026,[complete('200012345678')])
+        with self.store.transaction() as conn:
+            conn.execute("UPDATE result_files SET blob_removed_at=now(),source_path='',source_url='' WHERE id=%s",(file,))
+        history.recycle(self.store,file)
+        blobs=MagicMock()
+        history.purge(self.store,blobs,file)
+        blobs.delete_file.assert_not_called()
+
+    def test_presence_cannot_revive_signed_out_session(self):
+        self.store.record_session('signed-out','admin',int(time.time())+3600)
+        worker=uuid4()
+        self.assertTrue(self.store.presence('signed-out','admin',int(time.time())+3600,worker,None,'files',True))
+        self.store.end_session('signed-out')
+        self.assertFalse(self.store.presence('signed-out','admin',int(time.time())+3600,worker,None,'files',True))
+        with self.store.transaction() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM result_presence WHERE sid='signed-out'").fetchone())
+
+    def test_purge_only_from_bin_and_rolls_back_on_blob_failure(self):
+        from web import history
+        file=self.import_year(2026,[complete('200012345678')])
+        other=self.import_year(2026,[record('200012345678')])
+        blobs=MagicMock()
+        with self.assertRaises(MissingFile):
+            history.purge(self.store,blobs,file)
+        blobs.delete_file.assert_not_called()
+        history.recycle(self.store,file)
+        blobs.delete_file.side_effect=RuntimeError('offline')
+        with self.assertRaises(history.CleanupFailed):
+            history.purge(self.store,blobs,file)
+        history.recycle(self.store,file,restore=True)
+        self.assertEqual(self.store.get_file(file)['complete'],1)
+        history.recycle(self.store,file)
+        blobs.delete_file.side_effect=None
+        history.purge(self.store,blobs,file)
+        blobs.delete_file.assert_called_with(file,[f'uploads/{file}/original.xlsx'])
+        with self.assertRaises(MissingFile):
+            history.recycle(self.store,file,restore=True)
+        with self.store.transaction() as conn:
+            for table in ('result_items','result_file_rows'):
+                self.assertIsNone(conn.execute(f'SELECT 1 FROM {table} WHERE file_id=%s',(file,)).fetchone())
+            self.assertIsNotNone(conn.execute("SELECT 1 FROM result_audit WHERE file_id=%s AND action='Permanent delete'",(file,)).fetchone())
+        self.assertEqual(self.store.get_file(other)['complete'],1)
+
+    def test_retry_keeps_malformed_ids_out_of_queue(self):
+        file=self.file(['bad','', '200012345678'])
+        self.assertEqual(self.store.retry_items(file),0)
+        self.assertEqual(self.store.get_file(file)['invalid'],2)
+        self.assertEqual(self.store.claim(file,'a')['nic'],'200012345678')
+
+    def test_duplicate_waits_for_other_file_then_reuses_result(self):
+        nic='200012345678'
+        first=self.file([nic])
+        second=self.file([nic])
+        a,b=self.key('a','first'),self.key('b','second')
+        item=self.store.claim(first,'a:tab',key_hash=a)
+        self.assertIsNone(self.store.claim(second,'b:tab',key_hash=b))
+        self.assertEqual(self.store.claim_batch(second,'b:tab',key_hash=b),[])
+        self.assertEqual(self.store.get_file(second)['remaining'],1)
+        self.store.finish(first,item['id'],'a:tab',item['lease_token'],complete(nic))
+        self.assertIsNone(self.store.claim(second,'b:tab',key_hash=b))
+        self.assertEqual(self.store.get_file(second)['reused'],1)
+
+    def test_retry_skips_live_lease_and_never_resets_completed_rows(self):
+        nic='200012345678'
+        file=self.file([nic,'912345678V'])
+        item=self.store.claim(file,'a')
+        self.store.finish(file,item['id'],'a',item['lease_token'],complete(nic))
+        item=self.store.claim(file,'a')
+        self.store.finish(file,item['id'],'a',item['lease_token'],error='temporary')
+        with self.store.transaction() as conn:
+            conn.execute('UPDATE result_items SET needs_review=FALSE WHERE id=%s',(item['id'],))
+        item=self.store.claim(file,'a')
+        self.assertEqual(self.store.retry_items(file),0)
+        self.assertEqual(self.store.retry_items(file,item['id']),0)
+        self.store.finish(file,item['id'],'a',item['lease_token'],error='temporary')
+        self.assertEqual(self.store.retry_items(file),1)
+        self.assertEqual(self.store.snapshot(file)[1][0],complete(nic))
 
     def test_completed_workbook_upload_and_filtered_report(self):
         from web import core,csv_results,reports
@@ -93,14 +173,14 @@ class PostgresQueueTests(unittest.TestCase):
               app.superadmin_session:lambda:{'role':'superadmin'},app.admin_session:lambda:{'role':'admin'}}
         with patch.dict(app.app.dependency_overrides,deps),TestClient(app.app) as client:
             result=client.post('/api/admin/files',files={'file':('done.xlsx',original)},
-                               data={'year':'2026','staff_name':'  Sam   Dev '})
+                               data={'year':'2026'})
             self.assertEqual(result.status_code,200,result.text)
             self.assertEqual(result.json()['complete'],5)
             self.assertEqual(result.json()['remaining'],0)
             file=result.json()['id']
             self.assertEqual(self.store.list_files(completed=True)[0]['id'],file)
             other=self.file(records=[data[0],record('BAD'),record('200012345678')])
-            params={'staff':'sam dev','sort':'island','descending':False}
+            params={'year':'2026','sort':'island','descending':False}
             report=client.post('/api/superadmin/data',json=params).json()
             stats=report['stats']
             self.assertEqual([stats[k] for k in ('total','complete','passes','graded','island_top','district_top')],[5,5,4,5,2,2])
@@ -142,7 +222,7 @@ class PostgresQueueTests(unittest.TestCase):
         pending=self.import_year(2026,csv)
         self.assertEqual(self.store.get_file(pending)['remaining'],1)
         source=self.import_year(2026,[original])
-        self.assertIsNone(self.store.claim(pending,'a',staff_name='Sam'))
+        self.assertIsNone(self.store.claim(pending,'a'))
         self.assertEqual(self.store.get_file(pending)['reused'],1)
         self.assertEqual(self.store.snapshot(pending)[1][0]['District'],'Galle')
         target=self.import_year(2026,csv)
@@ -182,7 +262,6 @@ class PostgresQueueTests(unittest.TestCase):
         original=csv_results.render([saved('200012345678','Maths'),saved('200112345678','ET',('ET','SFT'))])
         records=core.import_records(original)
         file=self.import_year(2026,records)
-        self.store.add_staff(file,'Sam')
         blobs=MagicMock()
         self.assertFalse(history.expire(self.store,blobs,file))
         history.recycle(self.store,file)
@@ -209,8 +288,8 @@ class PostgresQueueTests(unittest.TestCase):
         blobs.get.assert_not_called()
         log=reports.activity(self.store,'audit',1,str(file))
         self.assertEqual([r['action'] for r in log['rows']],
-            ['Download rebuilt','Restore','Blob expired','Delete','Staff assigned','Upload'])
-        self.assertEqual(reports.search(self.store,reports.Filters(staff='Sam'))['stats']['complete'],2)
+            ['Download rebuilt','Restore','Blob expired','Delete','Upload'])
+        self.assertEqual(reports.search(self.store,reports.Filters())['stats']['complete'],2)
 
     def test_compare_ict_three_years_deduplicates_and_flags_conflict(self):
         from web import reports
@@ -274,7 +353,7 @@ class PostgresQueueTests(unittest.TestCase):
         self.assertTrue(self.store.stop_run(key_winners[0][0],key_winners[0][1]))
 
     def test_multiple_files_can_run_concurrently_with_distinct_keys(self):
-        files=[self.file(['200012345678','912345678V']) for _ in range(3)]
+        files=[self.file([f'20001234567{i}','912345678V']) for i in range(3)]
         workers=[(files[i],f'session-{i}:tab',self.key(f'session-{i}',f'key-{i}')) for i in range(3)]
         claimed=[self.store.claim(f,w,key_hash=k) for f,w,k in workers]
         self.assertTrue(all(claimed))
@@ -415,7 +494,7 @@ class PostgresQueueTests(unittest.TestCase):
         item=self.store.claim(file,'a',key_hash=key)
         self.store.release(file,item['id'],'a',item['lease_token'],defer=True)
         with self.assertRaises(RunBusy):self.store.claim(other,'b',key_hash=other_key)
-        self.assertIsNone(self.store.claim(file,'a'))
+        self.assertIsNone(self.store.claim(file,'a',key_hash=key))
         self.assertIsNotNone(self.store.claim(other,'b',key_hash=other_key))
 
     def test_existing_assignment_blocks_same_file_and_same_worker_after_schema_upgrade(self):
@@ -566,12 +645,27 @@ class PostgresQueueTests(unittest.TestCase):
         self.assertEqual(self.store.get_file(file)['remaining'],0)
         self.assertEqual(self.store.snapshot(file)[1][0]['NIC'],'200012345678')
 
-    def test_failure_cooldown_then_retry(self):
+    def test_failure_requires_explicit_retry_even_after_cooldown(self):
         file=self.file(['200012345678']);item=self.store.claim(file,'a')
         self.store.finish(file,item['id'],'a',item['lease_token'],error='Service unavailable.')
         self.assertIsNone(self.store.claim(file,'a'))
         with self.store.transaction() as conn:conn.execute("UPDATE result_items SET next_attempt_at=now()-interval '1 second'")
+        self.assertIsNone(self.store.claim(file,'b'))
+        self.assertEqual(self.store.get_file(file)['review'],1)
+        self.assertEqual(self.store.rows(file,view='review')[0]['nic'],item['nic'])
+        self.assertEqual(self.store.retry_items(file,item['id']),1)
         self.assertEqual(self.store.claim(file,'b')['nic'],item['nic'])
+
+    def test_partial_result_waits_for_review_but_imported_partial_is_available(self):
+        file=self.file(records=[record('200012345678',**{'Student Name':'Saved'})])
+        item=self.store.claim(file,'a')
+        self.store.finish(file,item['id'],'a',item['lease_token'],{'ICT Grade':'A'})
+        self.assertIsNone(self.store.claim(file,'a'))
+        self.assertEqual(self.store.get_file(file)['remaining'],1)
+        self.assertEqual(self.store.rows(file,view='review')[0]['values']['ICT Grade'],'A')
+        self.assertEqual(self.store.retry_items(file),1)
+        self.assertEqual(self.store.get_file(file)['review'],0)
+        self.assertEqual(self.store.claim(file,'a')['values']['Student Name'],'Saved')
 
     def test_switching_file_requires_stopping_first(self):
         first=self.file(['200012345678']);second=self.file(['912345678V'])
