@@ -1,6 +1,6 @@
 # Results
 
-A FastAPI app for Sri Lankan A/L ICT results. One operator can manage files and review saved records. User, admin and superadmin access remain separate.
+A FastAPI app for Sri Lankan A/L ICT results. One operator can manage files and review saved records.
 
 ## setup
 
